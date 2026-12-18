@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import type { PipelineStep } from "../pipeline";
-import type { SfmReconstruction, SfmStats } from "../types";
+import type { CameraPoseExport, SfmReconstruction, SfmStats } from "../types";
 
 export type ProjectState = "cameras" | "trained";
 
@@ -48,6 +48,16 @@ export interface ProjectReport {
   up: [number, number, number] | null;
 }
 
+/** The placed cameras of a project. The photos are read from storage when something uses them. */
+export interface ProjectCameras {
+  stats: SfmStats;
+  cameras: CameraPoseExport[];
+  photos: File[];
+  camerasBin: Uint8Array;
+  imagesBin: Uint8Array;
+  points3dBin: Uint8Array;
+}
+
 /** Projects in the browser's own storage (OPFS). Nothing leaves the computer. */
 export interface ProjectStore {
   list(): Promise<ProjectMeta[]>;
@@ -60,7 +70,10 @@ export interface ProjectStore {
   saveThumbnail(id: string, image: Blob): Promise<void>;
   thumbnail(id: string): Promise<Blob | null>;
   openSfm(id: string): Promise<SfmReconstruction | null>;
-  openModel(id: string): Promise<Uint8Array | null>;
+  /** Like `openSfm`, without loading the photos. */
+  openCameras(id: string): Promise<ProjectCameras | null>;
+  /** The trained `.ply`. It is read from storage when something uses it, and gone once the model is saved again. */
+  openModel(id: string): Promise<File | null>;
   openReport(id: string): Promise<ProjectReport | null>;
   rename(id: string, name: string): Promise<void>;
   remove(id: string): Promise<void>;
