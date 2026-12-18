@@ -22,6 +22,7 @@ glam.workspace = true
 image.workspace = true
 log.workspace = true
 rand.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -39,4 +40,7 @@ getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] 
 wgpu = { workspace = true, features = ["webgpu"] }
 
 [dev-dependencies]
-sfm-core = { path = "../sfm-core" }
+assert_approx_eq = "1.1"
+wasm-bindgen-test = "0.3"
+tokio = { version = "1.42", default-features = false, features = ["macros", "rt-multi-thread", "sync"] }
+pomap-core = { path = "../pomap-core" }

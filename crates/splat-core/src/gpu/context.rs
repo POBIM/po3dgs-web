@@ -14,6 +14,8 @@ pub struct AdapterSummary {
     pub driver: String,
     pub max_buffer_size: u64,
     pub max_storage_buffer_binding_size: u64,
+    pub max_storage_buffers_per_shader_stage: u32,
+    pub subgroups: bool,
 }
 
 #[derive(Clone)]
@@ -39,6 +41,12 @@ pub fn preferred_device() -> WgpuDevice {
 }
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
+
+/// Whether kernels may use subgroup operations. Every native backend has them; browsers
+/// only when the adapter offers the `subgroups` feature.
+pub(crate) fn subgroups() -> bool {
+    !cfg!(target_family = "wasm") || CONTEXT.get().is_some_and(|c| c.adapter.subgroups)
+}
 
 /// Initialize the shared Burn + CubeCL + wgpu device asynchronously.
 /// Safe to call multiple times; subsequent calls return the cached context.
@@ -77,6 +85,8 @@ pub async fn initialize() -> Result<Context> {
             driver: info.driver_info,
             max_buffer_size: limits.max_buffer_size,
             max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            max_storage_buffers_per_shader_stage: limits.max_storage_buffers_per_shader_stage,
+            subgroups: setup.device.features().contains(wgpu::Features::SUBGROUP),
         },
     };
     let _ = CONTEXT.set(ctx.clone());

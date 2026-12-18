@@ -17,41 +17,16 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      BASE_PATH: /po3dgs-web
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain & wasm32 target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install npm dependencies
-        run: npm ci
-
-      - name: Build WASM packages
-        run: npm run build:wasm
-
-      - name: Build static web studio for GitHub Pages
-        env:
-          VITE_BASE: /po3dgs-web/
-        run: npm run build:web
+      - uses: ./.github/actions/build-app
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: apps/web-demo/dist
+          path: apps/web-demo/out
 
   deploy:
     needs: build

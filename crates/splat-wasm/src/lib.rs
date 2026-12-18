@@ -2,10 +2,50 @@
 
 use js_sys::{Array, Uint8Array};
 use splat_core::dataset::{ColmapBytes, parse_colmap_memory};
-use splat_core::{TrainConfig, WebTrainerCore};
+use splat_core::WebTrainerCore;
+use splat_core::training::{Plan, TrainSettings};
 use std::collections::HashMap;
 use std::sync::Once;
 use wasm_bindgen::prelude::*;
+
+#[cfg(target_family = "wasm")]
+unsafe extern "C" {
+    fn __wasm_call_ctors();
+}
+
+/// Run the module's static constructors exactly once, when it loads.
+///
+/// CubeCL's compiler registers its passes through `inventory` constructors. Unless the
+/// module calls `__wasm_call_ctors` itself, wasm-ld wraps every export, including the
+/// wasm-bindgen externref helpers used by each WebGPU call, to run all of them again.
+/// That took more than half of every training step.
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen(start)]
+pub fn start() {
+    // SAFETY: provided by wasm-ld; nothing else calls it, and this runs before any export.
+    unsafe { __wasm_call_ctors() }
+}
+
+// WGSL that uses subgroup operations must say so, and CubeCL's does not (2a3c997), so
+// browsers refuse those kernels. Remove this once CubeCL writes the directive itself.
+// Its uniformity check is off because CubeCL's control flow is uniform only in ways the
+// browser cannot prove.
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen(inline_js = r#"
+export function enable_subgroups_in_shaders() {
+  const proto = globalThis.GPUDevice?.prototype;
+  if (!proto || proto.createShaderModule.po3dgs) return;
+  const create = proto.createShaderModule;
+  proto.createShaderModule = function (d) {
+    const add = /\bsubgroup/.test(d.code) && !/^\s*enable\s[^;]*\bsubgroups\b/m.test(d.code);
+    return create.call(this, add ? { ...d, code: "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n" + d.code } : d);
+  };
+  proto.createShaderModule.po3dgs = true;
+}
+"#)]
+extern "C" {
+    fn enable_subgroups_in_shaders();
+}
 
 static INIT_HOOKS: Once = Once::new();
 
@@ -13,6 +53,8 @@ fn install_hooks() {
     INIT_HOOKS.call_once(|| {
         console_error_panic_hook::set_once();
         wasm_logger::init(wasm_logger::Config::new(log::Level::Warn));
+        #[cfg(target_family = "wasm")]
+        enable_subgroups_in_shaders();
     });
 }
 
@@ -20,11 +62,27 @@ fn to_js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&format!("{err:#}"))
 }
 
-fn parse_config(config_json: Option<String>) -> Result<TrainConfig, JsValue> {
+fn parse_settings(config_json: Option<String>) -> Result<TrainSettings, JsValue> {
     match config_json {
         Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).map_err(to_js_err),
-        _ => Ok(TrainConfig::default()),
+        _ => Ok(TrainSettings::default()),
     }
+}
+
+/// `names[i]` -> `blobs[i]` as owned bytes.
+fn named_files(names: &Array, blobs: &Array) -> Result<HashMap<String, Vec<u8>>, JsValue> {
+    let count = names.length().min(blobs.length());
+    (0..count)
+        .map(|i| {
+            let name = names.get(i).as_string().ok_or_else(|| JsValue::from_str("File names must be strings"))?;
+            Ok((name, Uint8Array::new(&blobs.get(i)).to_vec()))
+        })
+        .collect()
+}
+
+/// Plain JS objects, also for JSON maps.
+fn to_js(value: &impl serde::Serialize) -> Result<JsValue, JsValue> {
+    value.serialize(&serde_wasm_bindgen::Serializer::json_compatible()).map_err(to_js_err)
 }
 
 /// Initialize the browser WebGPU adapter and return adapter metadata as a JS object.
@@ -46,6 +104,7 @@ pub async fn run_smoke_test() -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub struct WebTrainer {
     inner: WebTrainerCore,
+    plan: Plan,
 }
 
 #[wasm_bindgen]
@@ -60,14 +119,17 @@ impl WebTrainer {
     ) -> Result<WebTrainer, JsValue> {
         install_hooks();
         let ctx = splat_core::initialize().await.map_err(to_js_err)?;
-        let cfg = parse_config(config_json)?;
-        let inner = WebTrainerCore::create_synthetic(ctx.device, num_views, width, height, cfg)
+        let plan = parse_settings(config_json)?
+            .plan(num_views as usize, width % 4 == 0 && height % 4 == 0, ctx.adapter.max_storage_buffer_binding_size)
+            .map_err(to_js_err)?;
+        let inner = WebTrainerCore::create_synthetic(ctx.device, num_views, width, height, plan.options.clone())
             .await
             .map_err(to_js_err)?;
-        Ok(Self { inner })
+        Ok(Self { inner, plan })
     }
 
-    /// Create a trainer from in-memory COLMAP files (`cameras`, `images`, `points3D`) and raw image bytes.
+    /// Create a trainer from in-memory COLMAP files (`cameras`, `images`, `points3D`) and raw image
+    /// bytes. Masks share their image's name: 255 trains, 64 is sky, anything else is ignored.
     #[wasm_bindgen(js_name = createFromColmap)]
     #[allow(clippy::too_many_arguments)]
     pub async fn create_from_colmap(
@@ -81,23 +143,15 @@ impl WebTrainer {
         image_blobs: Array,
         max_dim: u32,
         config_json: Option<String>,
+        mask_names: Option<Array>,
+        mask_blobs: Option<Array>,
     ) -> Result<WebTrainer, JsValue> {
         install_hooks();
         let ctx = splat_core::initialize().await.map_err(to_js_err)?;
-        let cfg = parse_config(config_json)?;
-
-        let count = image_names.length().min(image_blobs.length());
-        let mut image_files = HashMap::with_capacity(count as usize);
-        for i in 0..count {
-            let name = image_names
-                .get(i)
-                .as_string()
-                .ok_or_else(|| JsValue::from_str("image_names must contain strings"))?;
-            let bytes = Uint8Array::new(&image_blobs.get(i)).to_vec();
-            image_files.insert(name, bytes);
-        }
-
-        let max_points = (cfg.max_splats as usize / 2).max(50_000);
+        let settings = parse_settings(config_json)?;
+        let max_binding = ctx.adapter.max_storage_buffer_binding_size;
+        let image_files = named_files(&image_names, &image_blobs)?;
+        let mask_files = named_files(&mask_names.unwrap_or_default(), &mask_blobs.unwrap_or_default())?;
         let dataset = parse_colmap_memory(
             ColmapBytes {
                 cameras,
@@ -107,14 +161,22 @@ impl WebTrainer {
                 points3d,
                 points3d_is_text,
                 image_files: &image_files,
+                mask_files: &mask_files,
                 max_dim,
             },
-            max_points,
+            settings.seed_limit(max_binding).map_err(to_js_err)?,
         )
         .map_err(to_js_err)?;
 
-        let inner = WebTrainerCore::from_dataset(ctx.device, dataset, cfg).map_err(to_js_err)?;
-        Ok(Self { inner })
+        let divisible = dataset.views.iter().all(|v| v.width % 4 == 0 && v.height % 4 == 0);
+        let plan = settings.plan(dataset.views.len(), divisible, max_binding).map_err(to_js_err)?;
+        let inner = WebTrainerCore::from_dataset(ctx.device, dataset, plan.options.clone()).map_err(to_js_err)?;
+        Ok(Self { inner, plan })
+    }
+
+    /// The options this run trains with, and notes on where they differ from the settings.
+    pub fn plan(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.plan)
     }
 
     #[wasm_bindgen(js_name = numViews)]
@@ -130,6 +192,12 @@ impl WebTrainer {
     #[wasm_bindgen(js_name = stepCount)]
     pub fn step_count(&self) -> u32 {
         self.inner.step_count()
+    }
+
+    /// The step this run ends at; earlier than the target once growth has saturated.
+    #[wasm_bindgen(js_name = totalSteps)]
+    pub fn total_steps(&self) -> u32 {
+        self.inner.total_steps()
     }
 
     #[wasm_bindgen(js_name = viewWidth)]
@@ -157,10 +225,14 @@ impl WebTrainer {
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 
-    /// Run one async training step on WebGPU and return `{ step, loss, num_splats, view_index, step_ms }`.
+    /// Run one async training step on WebGPU and return its `StepStats`.
     pub async fn step(&mut self) -> Result<JsValue, JsValue> {
-        let stats = self.inner.step().await.map_err(to_js_err)?;
-        serde_wasm_bindgen::to_value(&stats).map_err(to_js_err)
+        to_js(&self.inner.step().await.map_err(to_js_err)?)
+    }
+
+    /// PSNR and SSIM of the views kept out of training by `holdout_every`.
+    pub async fn evaluate(&self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.evaluate().await.map_err(to_js_err)?)
     }
 
     /// Render a dataset view as RGBA8 bytes (`width * height * 4`).

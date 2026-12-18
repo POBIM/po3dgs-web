@@ -3,46 +3,34 @@ import initSplatWasm, {
   runSmokeTest as wasmRunSmokeTest,
   WebTrainer as WasmWebTrainer,
 } from "../pkg/splat_wasm.js";
-import initSfmWasm, {
-  reconstructFromImages as wasmReconstructFromImages,
-  reconstructFromExternalFeatures as wasmReconstructFromExternalFeatures,
-} from "../pkg-sfm/sfm_wasm.js";
-import type { SfmWorkerRequest, SfmWorkerResponse } from "./sfm.worker.js";
 import type {
   AdapterSummary,
-  CameraPoseExport,
-  ExternalFeaturesPayload,
-  SfmConfig,
+  Evaluation,
   SfmReconstruction,
-  SfmStats,
   StepStats,
   TrainConfig,
-} from "./types.js";
-import { extractSharpFramesFromVideo, type VideoExtractOptions } from "./video.js";
-import type { FeatureMatcherFrontend } from "./onnx-frontend.js";
+  TrainPlan,
+} from "./types";
+import { reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
+import { extractSharpFramesFromVideo, type VideoExtractOptions } from "./video";
+import { DEVICE_PROFILES, unsupportedReason } from "./profile";
 
-export * from "./types.js";
-export * from "./video.js";
-export * from "./opfs.js";
-export * from "./profile.js";
-export * from "./onnx-frontend.js";
+export * from "./types";
+export * from "./video";
+export * from "./opfs";
+export * from "./profile";
+export { reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
+
+/** Long side of the training photos when the caller does not choose one. */
+const DEFAULT_MAX_DIM = DEVICE_PROFILES.balanced.trainMaxDim;
 
 let splatWasmReady: Promise<void> | null = null;
-let sfmWasmReady: Promise<void> | null = null;
-let nextWorkerReqId = 1;
 
 export async function ensureWasmInitialized(): Promise<void> {
   if (!splatWasmReady) {
     splatWasmReady = initSplatWasm().then(() => undefined);
   }
   await splatWasmReady;
-}
-
-export async function ensureSfmWasmInitialized(): Promise<void> {
-  if (!sfmWasmReady) {
-    sfmWasmReady = initSfmWasm().then(() => undefined);
-  }
-  await sfmWasmReady;
 }
 
 export async function initWebGpu(): Promise<AdapterSummary> {
@@ -52,7 +40,10 @@ export async function initWebGpu(): Promise<AdapterSummary> {
     );
   }
   await ensureWasmInitialized();
-  return (await wasmInitWebGpu()) as AdapterSummary;
+  const adapter = (await wasmInitWebGpu()) as AdapterSummary;
+  const reason = unsupportedReason(adapter);
+  if (reason) throw new Error(reason);
+  return adapter;
 }
 
 export async function runSmokeTest(): Promise<void> {
@@ -60,211 +51,14 @@ export async function runSmokeTest(): Promise<void> {
   await wasmRunSmokeTest();
 }
 
-function runSfmInWorker(
-  req: SfmWorkerRequest,
-  transfers: Transferable[],
-  options?: {
-    signal?: AbortSignal;
-    onProgress?: (stage: string, progress: number) => void;
-  }
-): Promise<{
-  camerasBin: Uint8Array;
-  imagesBin: Uint8Array;
-  points3dBin: Uint8Array;
-  stats: SfmStats;
-  cameras: CameraPoseExport[];
-}> {
-  return new Promise((resolve, reject) => {
-    if (options?.signal?.aborted) {
-      reject(new DOMException("SfM cancelled", "AbortError"));
-      return;
-    }
-
-    const worker = new Worker(new URL("./sfm.worker.ts", import.meta.url), {
-      type: "module",
-    });
-
-    const cleanup = () => {
-      options?.signal?.removeEventListener("abort", onAbort);
-      worker.terminate();
-    };
-
-    const onAbort = () => {
-      cleanup();
-      reject(new DOMException("SfM cancelled by user", "AbortError"));
-    };
-
-    options?.signal?.addEventListener("abort", onAbort, { once: true });
-
-    worker.onmessage = (event: MessageEvent<SfmWorkerResponse>) => {
-      const msg = event.data;
-      if (msg.id !== req.id) return;
-      if (msg.type === "progress") {
-        options?.onProgress?.(msg.stage, msg.progress);
-      } else if (msg.type === "result") {
-        cleanup();
-        resolve({
-          camerasBin: new Uint8Array(msg.camerasBin),
-          imagesBin: new Uint8Array(msg.imagesBin),
-          points3dBin: new Uint8Array(msg.points3dBin),
-          stats: msg.stats,
-          cameras: msg.cameras,
-        });
-      } else if (msg.type === "error") {
-        cleanup();
-        reject(new Error(msg.message));
-      }
-    };
-
-    worker.onerror = (err) => {
-      cleanup();
-      reject(new Error(err.message || "SfM Web Worker crashed"));
-    };
-
-    worker.postMessage(req, transfers);
-  });
-}
-
-/**
- * Run in-browser Structure-from-Motion (SIFT-128 + 5-point RANSAC + P3P + Schur Bundle Adjustment)
- * directly on raw photo files (JPG/PNG/WebP). Runs in a Dedicated Web Worker by default so the UI
- * stays responsive and cancellable.
- */
-export async function reconstructFromPhotoFiles(
-  files: FileList | File[],
-  options?: {
-    sfmConfig?: SfmConfig;
-    useWorker?: boolean;
-    frontend?: FeatureMatcherFrontend;
-    signal?: AbortSignal;
-    onProgress?: (stage: string, progress: number) => void;
-  }
-): Promise<SfmReconstruction> {
-  const imageExt = /\.(jpe?g|png|webp)$/i;
-  const imgFiles = Array.from(files)
-    .filter((f) => imageExt.test(f.name))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  if (imgFiles.length < 2) {
-    throw new Error("Please select at least 2 photos (JPG, PNG, or WebP) with overlapping views.");
-  }
-
-  options?.onProgress?.(`Reading ${imgFiles.length} photo files…`, 0.02);
-  const imageNames: string[] = [];
-  const imageBlobs: Uint8Array[] = [];
-  for (const file of imgFiles) {
-    if (options?.signal?.aborted) {
-      throw new DOMException("SfM cancelled", "AbortError");
-    }
-    imageNames.push(file.name);
-    imageBlobs.push(new Uint8Array(await file.arrayBuffer()));
-  }
-
-  // Optional external ONNX / neural feature frontend (e.g. XFeat / LightGlue / LoMa).
-  if (options?.frontend) {
-    const payload = await options.frontend.extractAndMatch(
-      imageNames,
-      imageBlobs,
-      (stage, p) => options.onProgress?.(`[${options.frontend!.name}] ${stage}`, p * 0.55)
-    );
-    return await reconstructFromExternalFeatures(payload, imageNames, imageBlobs, {
-      sfmConfig: options.sfmConfig,
-      useWorker: options.useWorker,
-      signal: options.signal,
-      onProgress: (stage, p) => options.onProgress?.(stage, 0.55 + p * 0.45),
-    });
-  }
-
-  const useWorker = (options?.useWorker ?? true) && typeof Worker !== "undefined";
-  if (useWorker) {
-    // Send cloned buffers to the worker so we keep `imageBlobs` intact for 3DGS training.
-    const workerBuffers = imageBlobs.map((u8) => {
-      const copy = new Uint8Array(u8.byteLength);
-      copy.set(u8);
-      return copy.buffer;
-    });
-    const res = await runSfmInWorker(
-      {
-        id: nextWorkerReqId++,
-        kind: "images",
-        imageNames,
-        imageBlobs: workerBuffers,
-        config: options?.sfmConfig,
-      },
-      workerBuffers,
-      { signal: options?.signal, onProgress: options?.onProgress }
-    );
-    return { ...res, imageNames, imageBlobs };
-  }
-
-  await ensureSfmWasmInitialized();
-  const cfg = options?.sfmConfig ? JSON.stringify(options.sfmConfig) : undefined;
-  const output = wasmReconstructFromImages(imageNames, imageBlobs, cfg, options?.onProgress);
-  try {
-    return {
-      camerasBin: output.camerasBin(),
-      imagesBin: output.imagesBin(),
-      points3dBin: output.points3dBin(),
-      stats: output.stats() as SfmStats,
-      cameras: output.cameras() as CameraPoseExport[],
-      imageNames,
-      imageBlobs,
-    };
-  } finally {
-    output.free();
-  }
-}
-
-/**
- * Run in-browser SfM from externally extracted features & matches
- * (e.g. `onnxruntime-web` running LoMa, XFeat, or SuperPoint+LightGlue).
- */
-export async function reconstructFromExternalFeatures(
-  payload: ExternalFeaturesPayload,
-  imageNames: string[],
-  imageBlobs: Uint8Array[],
-  options?: {
-    sfmConfig?: SfmConfig;
-    useWorker?: boolean;
-    signal?: AbortSignal;
-    onProgress?: (stage: string, progress: number) => void;
-  }
-): Promise<SfmReconstruction> {
-  const useWorker = (options?.useWorker ?? true) && typeof Worker !== "undefined";
-  if (useWorker) {
-    const res = await runSfmInWorker(
-      {
-        id: nextWorkerReqId++,
-        kind: "external",
-        payload,
-        config: options?.sfmConfig,
-      },
-      [],
-      { signal: options?.signal, onProgress: options?.onProgress }
-    );
-    return { ...res, imageNames, imageBlobs };
-  }
-
-  await ensureSfmWasmInitialized();
-  const cfg = options?.sfmConfig ? JSON.stringify(options.sfmConfig) : undefined;
-  const output = wasmReconstructFromExternalFeatures(
-    JSON.stringify(payload),
-    cfg,
-    options?.onProgress
-  );
-  try {
-    return {
-      camerasBin: output.camerasBin(),
-      imagesBin: output.imagesBin(),
-      points3dBin: output.points3dBin(),
-      stats: output.stats() as SfmStats,
-      cameras: output.cameras() as CameraPoseExport[],
-      imageNames,
-      imageBlobs,
-    };
-  } finally {
-    output.free();
-  }
+export interface PhotoPipelineOptions {
+  /** Long edge of the training photos. */
+  maxDim?: number;
+  trainConfig?: TrainConfig;
+  /** How the cameras are placed, e.g. where the LoMa models are. */
+  sfm?: Pick<SfmOptions, "lomaModelUrl" | "photoMaxDim">;
+  signal?: AbortSignal;
+  onProgress?: (stage: string, progress: number) => void;
 }
 
 export class GaussianTrainer {
@@ -307,75 +101,47 @@ export class GaussianTrainer {
       false,
       sfm.imageNames,
       sfm.imageBlobs,
-      options?.maxDim ?? 512,
-      cfg
+      options?.maxDim ?? DEFAULT_MAX_DIM,
+      cfg,
+      sfm.maskNames ?? [],
+      sfm.maskBlobs ?? []
     );
     return new GaussianTrainer(inner);
   }
 
-  /**
-   * Full Photo-to-3DGS Pipeline in 1 call:
-   * Raw Photos -> SfM Web Worker (sfm-wasm) -> WebGPU 3DGS Trainer (splat-wasm).
-   */
+  /** Photos to a trainer that is ready to step: places the cameras, then uploads everything. */
   static async createFromPhotos(
     files: FileList | File[],
-    options?: {
-      maxDim?: number;
-      sfmConfig?: SfmConfig;
-      trainConfig?: TrainConfig;
-      useWorker?: boolean;
-      frontend?: FeatureMatcherFrontend;
-      signal?: AbortSignal;
-      onProgress?: (stage: string, progress: number) => void;
-    }
+    options: PhotoPipelineOptions = {}
   ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
+    const { maxDim, trainConfig, signal, onProgress, sfm: sfmOptions } = options;
     const sfm = await reconstructFromPhotoFiles(files, {
-      sfmConfig: options?.sfmConfig,
-      useWorker: options?.useWorker,
-      frontend: options?.frontend,
-      signal: options?.signal,
-      onProgress: options?.onProgress,
+      photoMaxDim: Math.max(1920, maxDim ?? 0),
+      ...sfmOptions,
+      signal,
+      onProgress: (stage, p) => onProgress?.(stage, p * 0.98),
     });
-    options?.onProgress?.("Uploading views & seeds to WebGPU…", 0.98);
-    const trainer = await GaussianTrainer.createFromSfm(sfm, {
-      maxDim: options?.maxDim ?? 512,
-      config: options?.trainConfig,
-    });
-    options?.onProgress?.("Ready to train on WebGPU!", 1.0);
+    onProgress?.("Uploading photos and points to the GPU…", 0.98);
+    const trainer = await GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig });
+    onProgress?.("Ready to train", 1);
     return { trainer, sfm };
   }
 
-  /**
-   * Full Video-to-3DGS Pipeline in 1 call:
-   * Local MP4/MOV/WebM -> Sharp Frame Sampling -> SfM Web Worker -> WebGPU 3DGS Trainer.
-   */
+  /** A video to a trainer: takes sharp photos from the clip, then goes on as with photos. */
   static async createFromVideo(
     videoFile: File,
-    options?: {
-      video?: Omit<VideoExtractOptions, "signal" | "onProgress">;
-      maxDim?: number;
-      sfmConfig?: SfmConfig;
-      trainConfig?: TrainConfig;
-      useWorker?: boolean;
-      frontend?: FeatureMatcherFrontend;
-      signal?: AbortSignal;
-      onProgress?: (stage: string, progress: number) => void;
-    }
+    options: PhotoPipelineOptions & { video?: Omit<VideoExtractOptions, "signal" | "onProgress"> } = {}
   ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
-    const extracted = await extractSharpFramesFromVideo(videoFile, {
-      ...options?.video,
-      signal: options?.signal,
-      onProgress: (stage, p) => options?.onProgress?.(stage, p * 0.25),
+    const { video, signal, onProgress } = options;
+    const share = 0.06;
+    const { files } = await extractSharpFramesFromVideo(videoFile, {
+      ...video,
+      signal,
+      onProgress: (stage, p) => onProgress?.(stage, p * share),
     });
-
-    return await GaussianTrainer.createFromPhotos(extracted.files, {
-      maxDim: options?.maxDim ?? 512,
-      sfmConfig: options?.sfmConfig,
-      trainConfig: options?.trainConfig,
-      useWorker: options?.useWorker,
-      frontend: options?.frontend,
-      signal: options?.signal,
-      onProgress: (stage, p) => options?.onProgress?.(stage, 0.25 + p * 0.75),
+    return GaussianTrainer.createFromPhotos(files, {
+      ...options,
+      onProgress: (stage, p) => onProgress?.(stage, share + p * (1 - share)),
     });
   }
 
@@ -408,7 +174,9 @@ export class GaussianTrainer {
     }
 
     const imageExt = /\.(jpe?g|png|webp)$/i;
-    const imgFiles = list.filter((f) => imageExt.test(f.name));
+    const path = (f: File) => (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+    const masks = list.filter((f) => imageExt.test(f.name) && path(f).includes("/masks/"));
+    const imgFiles = list.filter((f) => imageExt.test(f.name) && !path(f).includes("/masks/"));
     if (imgFiles.length === 0) {
       throw new Error("No JPG/PNG/WebP images found in the selected folder.");
     }
@@ -419,15 +187,19 @@ export class GaussianTrainer {
       points3d.file.arrayBuffer(),
     ]);
 
-    const imageNames: string[] = [];
-    const imageBlobs: Uint8Array[] = [];
-    for (const file of imgFiles) {
-      const rel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-      const parts = rel.split("/images/");
-      const key = parts.length > 1 ? parts[parts.length - 1] : file.name;
-      imageNames.push(key);
-      imageBlobs.push(new Uint8Array(await file.arrayBuffer()));
-    }
+    // COLMAP names photos relative to the images folder, and masks follow the same names.
+    const read = async (files: File[], folder: string) => {
+      const names: string[] = [];
+      const blobs: Uint8Array[] = [];
+      for (const file of files) {
+        const parts = path(file).split(folder);
+        names.push(parts.length > 1 ? parts[parts.length - 1] : file.name);
+        blobs.push(new Uint8Array(await file.arrayBuffer()));
+      }
+      return { names, blobs };
+    };
+    const photos = await read(imgFiles, "/images/");
+    const masked = await read(masks, "/masks/");
 
     const cfg = options?.config ? JSON.stringify(options.config) : undefined;
     const inner = await WasmWebTrainer.createFromColmap(
@@ -437,12 +209,29 @@ export class GaussianTrainer {
       images.isText,
       new Uint8Array(ptsBuf),
       points3d.isText,
-      imageNames,
-      imageBlobs,
-      options?.maxDim ?? 512,
-      cfg
+      photos.names,
+      photos.blobs,
+      options?.maxDim ?? DEFAULT_MAX_DIM,
+      cfg,
+      masked.names,
+      masked.blobs
     );
     return new GaussianTrainer(inner);
+  }
+
+  /** The options this run trains with, and where they differ from the settings. */
+  plan(): TrainPlan {
+    return this.inner.plan() as TrainPlan;
+  }
+
+  /** The step this run ends at; earlier than planned once growth has saturated. */
+  get totalSteps(): number {
+    return this.inner.totalSteps();
+  }
+
+  /** Score the photos kept out of training by `advanced.holdout_every`. */
+  async evaluate(): Promise<Evaluation> {
+    return (await this.inner.evaluate()) as Evaluation;
   }
 
   get numViews(): number {

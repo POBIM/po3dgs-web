@@ -8,13 +8,12 @@
     "apps/*"
   ],
   "scripts": {
-    "build:wasm:splat": "wasm-pack build crates/splat-wasm --target web --release --no-opt --out-dir ../../packages/sdk/pkg",
-    "build:wasm:sfm": "wasm-pack build crates/sfm-wasm --target web --release --no-opt --out-dir ../../packages/sdk/pkg-sfm",
-    "build:wasm": "npm run build:wasm:splat && npm run build:wasm:sfm",
-    "build:wasm:dev": "wasm-pack build crates/splat-wasm --target web --dev --out-dir ../../packages/sdk/pkg",
-    "dev": "npm --workspace apps/web-demo run dev",
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:wasm:dev": "node scripts/build-wasm.mjs --dev",
+    "build:models": "node scripts/build-models.mjs",
     "build:web": "npm --workspace apps/web-demo run build",
+    "dev": "npm run build:wasm && npm run build:models && npm --workspace apps/web-demo run dev",
     "typecheck": "npm --workspace apps/web-demo run typecheck",
-    "build": "npm run build:wasm && npm run build:web"
+    "build": "npm run build:wasm && npm run build:models && npm run build:web"
   }
 }

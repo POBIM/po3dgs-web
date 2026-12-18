@@ -1,6 +1,6 @@
-import type { CameraPoseExport, SfmReconstruction, SfmStats } from "./types.js";
+import type { CameraPoseExport, SfmReconstruction, SfmStats } from "./types";
 
-const CACHE_DIR = "po3dgs-web-session-v1";
+const CACHE_DIR = "po3dgs-web-session-v2";
 
 export interface CachedSessionMeta {
   savedAtIso: string;
@@ -8,6 +8,7 @@ export interface CachedSessionMeta {
   stats: SfmStats;
   cameras: CameraPoseExport[];
   imageNames: string[];
+  maskNames: string[];
 }
 
 export function isOpfsSupported(): boolean {
@@ -73,6 +74,7 @@ export async function saveSfmSessionToOpfs(
     stats: sfm.stats,
     cameras: sfm.cameras,
     imageNames: sfm.imageNames,
+    maskNames: sfm.maskNames ?? [],
   };
 
   await writeFileBytes(dir, "meta.json", JSON.stringify(meta));
@@ -83,6 +85,9 @@ export async function saveSfmSessionToOpfs(
   const imgDir = await dir.getDirectoryHandle("images", { create: true });
   for (let i = 0; i < sfm.imageNames.length; i++) {
     await writeFileBytes(imgDir, `img_${i}.bin`, sfm.imageBlobs[i]);
+  }
+  for (let i = 0; i < meta.maskNames.length; i++) {
+    await writeFileBytes(imgDir, `mask_${i}.bin`, sfm.maskBlobs![i]);
   }
   return true;
 }
@@ -117,6 +122,10 @@ export async function loadSfmSessionFromOpfs(): Promise<{
     for (let i = 0; i < meta.imageNames.length; i++) {
       imageBlobs.push(await readFileBytes(imgDir, `img_${i}.bin`));
     }
+    const maskBlobs: Uint8Array[] = [];
+    for (let i = 0; i < meta.maskNames.length; i++) {
+      maskBlobs.push(await readFileBytes(imgDir, `mask_${i}.bin`));
+    }
     return {
       meta,
       sfm: {
@@ -127,6 +136,8 @@ export async function loadSfmSessionFromOpfs(): Promise<{
         cameras: meta.cameras,
         imageNames: meta.imageNames,
         imageBlobs,
+        maskNames: meta.maskNames,
+        maskBlobs,
       },
     };
   } catch {

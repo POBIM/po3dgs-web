@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>po3dgs-web browser bench</title>
+<script type="module">
+  // Trains a COLMAP folder through the real WASM package and reports over console.log.
+  const q = new URLSearchParams(location.search);
+  const say = (o) => console.log("BENCH " + JSON.stringify(o));
+  const bytes = async (u) => new Uint8Array(await (await fetch(u)).arrayBuffer());
+  function psnr(a, b) {
+    let e = 0, n = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      if (b[i + 3] < 128) continue;
+      for (let c = 0; c < 3; c++) { const d = (a[i + c] - b[i + c]) / 255; e += d * d; n++; }
+    }
+    return -10 * Math.log10(Math.max(e / Math.max(n, 1), 1e-12));
+  }
+  try {
+    const t0 = performance.now();
+    if (q.get("no-subgroups")) {
+      const { get } = Object.getOwnPropertyDescriptor(GPUAdapter.prototype, "features");
+      Object.defineProperty(GPUAdapter.prototype, "features", { get() { return new Set([...get.call(this)].filter((f) => f !== "subgroups")); } });
+    }
+    const prof = q.get("profile") ? (await import("/profile.js")).installProfiler() : null;
+    const m = await import("/pkg/splat_wasm.js");
+    await m.default();
+    const adapter = await m.initWebGpu();
+    const gpu = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    say({ event: "ready", ms: Math.round(performance.now() - t0), adapter,
+      storageBuffers: gpu.limits.maxStorageBuffersPerShaderStage,
+      subgroups: gpu.features.has("subgroups"), f16: gpu.features.has("shader-f16"),
+      timestamps: gpu.features.has("timestamp-query") });
+    if (q.get("smoke")) { await m.runSmokeTest(); say({ event: "smoke", ok: true }); }
+    const steps = Number(q.get("steps") ?? 300), every = Math.max(100, Math.round(steps / 20 / 100) * 100);
+    // Plain `posplats train` options, or with --settings the desktop app's plan.
+    const splats = Number(q.get("splats") ?? 300000), app = q.get("settings");
+    const config = JSON.stringify({
+      max_splats: splats,
+      ...(app ? { iterations: steps, ...JSON.parse(app) } : { compact_sharp: false }),
+      advanced: { holdout_every: Number(q.get("holdout") ?? 0),
+        ...(app ? {} : { total_steps: steps, max_splats: splats, pose_lr: 0 }), ...JSON.parse(q.get("config") ?? "{}") },
+    });
+    const names = await (await fetch("/scene/list")).json();
+    const [cams, imgs, pts] = await Promise.all(["cameras", "images", "points3D"].map((n) => bytes(`/scene/sparse/0/${n}.bin`)));
+    const blobs = await Promise.all(names.map((n) => bytes(`/scene/images/${n}`)));
+    const trainer = await m.WebTrainer.createFromColmap(cams, false, imgs, false, pts, false, names, blobs, Number(q.get("dim") ?? 0), config);
+    say({ event: "loaded", views: trainer.numViews(), splats: trainer.numSplats(), size: [trainer.viewWidth(0), trainer.viewHeight(0)], ms: Math.round(performance.now() - t0) });
+    const plan = trainer.plan();
+    say({ event: "plan", steps: plan.options.total_steps, max_splats: plan.options.max_splats, target_splats: plan.options.target_splats, notes: plan.notes });
+    for (let i = 0; i < 20; i++) await trainer.step();
+    prof?.reset();
+    let start = performance.now(), mark = start, marked = 20, last, refines = 0, refineMs = 0;
+    do {
+      last = await trainer.step();
+      if (last.refine) { refines++; refineMs += last.step_ms; }
+      if (last.saturation) say({ event: "saturation", ...last.saturation });
+      if (last.step % every === 0 || last.step === last.total) {
+        const now = performance.now();
+        say({ event: "step", step: last.step, phase: last.phase, loss: +last.loss.toFixed(4), psnr: last.psnr && +last.psnr.toFixed(2),
+          splats: last.num_splats, msPerStep: +((now - mark) / (last.step - marked)).toFixed(1) });
+        mark = now; marked = last.step;
+      }
+    } while (last.step < last.total);
+    const ms = performance.now() - start;
+    say({ event: "trained" });
+    if (prof) say({ event: "profile", ...(await prof.report(last.step - 20)) });
+    let score = 0; const n = Math.min(6, trainer.numViews());
+    for (let v = 0; v < n; v++) score += psnr(await trainer.renderViewRgba(v), trainer.viewGroundTruthRgba(v));
+    const ply = await trainer.exportPly();
+    if (q.get("holdout")) { const { held_out, training } = await trainer.evaluate(); say({ event: "held-out", held_out, training }); }
+    say({ event: "done", steps: last.step, splats: trainer.numSplats(), msPerStep: +(ms / (last.step - 20)).toFixed(1),
+      refines, msPerRefine: +(refineMs / Math.max(refines, 1)).toFixed(0), trainPsnr: +(score / n).toFixed(2), plyBytes: ply.byteLength });
+  } catch (e) {
+    say({ event: "failed", error: String(e?.stack ?? e) });
+  }
+</script>

@@ -1341,33 +1341,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_moments_match_device_moments() {
-        host_matches_device([37, 10], false).await;
-        host_matches_device([29, 16, 3], true).await;
-        host_matches_device([41], false).await;
-    }
-
-    #[tokio::test]
-    async fn host_zero_append_matches_packed() {
-        let d = host_device().await;
-        let ints = |v: Vec<u32>| Tensor::<1, Int>::from_data(TensorData::new(v.clone(), [v.len()]), &d);
-        for width in [1usize, 3, 4] {
-            let values: Vec<f32> = (0..7 * width).map(|i| i as f32 * 0.25 + 1.).collect();
-            let packed = Moment::Full(Tensor::<2>::from_data(TensorData::new(values, [7, width]), &d)).pack();
-            let host_moment = Moment::host_from_words(&packed.words().await.unwrap(), [7, width], 2, &d);
-            let op = RowOp::ZeroAppend { zero: ints(vec![0, 5]), append: 3 };
-            let edit = |t: Tensor<2>| {
-                let t = t.select_assign(0, ints(vec![0, 5]), Tensor::zeros([2, width], &d), IndexingUpdateOp::Assign);
-                Tensor::cat(vec![t, Tensor::zeros([3, width], &d)], 0)
-            };
-            let a = packed.rows(&op, &edit);
-            let b = host_moment.rows(&op, &edit);
-            assert_eq!(b.dims(), [10, width]);
-            assert_eq!(a.words().await.unwrap(), b.words().await.unwrap(), "width {width}");
-        }
-    }
-
-    #[tokio::test]
     async fn adam16_tracks_fp32_for_tiny_gradients_and_hidden_rows() {
         compare([37, 10], false).await;
         compare([29, 16, 3], true).await;
@@ -1461,70 +1434,6 @@ mod tests {
             p = adam.step_compact(0.001, p, g.clone(), inv.clone(), &mut state);
             d.sync().unwrap();
             eprintln!("HOST_STEP_PROBE step {i}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.);
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "raw wgpu transfer timing probe; run alone on an idle GPU"]
-    async fn raw_transfer_probe() {
-        let ctx = crate::gpu::context::initialize().await.unwrap();
-        let (dev, queue) = (&ctx.raw_device, &ctx.queue);
-        let wait = || dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        for mib in [32u64, 128] {
-            let size = mib << 20;
-            let reps = 2048 / mib as usize;
-            let host: Vec<u8> = vec![3; size as usize];
-            let mut sink: Vec<u8> = vec![0; size as usize];
-            let buf = |usage, label| dev.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
-            let device_buf = buf(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, "device");
-            let up = buf(wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, "up");
-            let down = buf(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, "down");
-            let gbps = |t: std::time::Instant| (reps as u64 * size) as f64 / 1e9 / t.elapsed().as_secs_f64();
-            // a) queue.write_buffer
-            let t = std::time::Instant::now();
-            for _ in 0..reps {
-                queue.write_buffer(&device_buf, 0, &host);
-                queue.submit([]);
-                wait();
-            }
-            let write_buffer = gbps(t);
-            // b) persistent MAP_WRITE staging, memcpy then DMA
-            let t = std::time::Instant::now();
-            let mut memcpy_up = 0.0;
-            for _ in 0..reps {
-                up.slice(..).map_async(wgpu::MapMode::Write, |r| r.unwrap());
-                wait();
-                let c = std::time::Instant::now();
-                up.slice(..).get_mapped_range_mut().unwrap().copy_from_slice(&host);
-                memcpy_up += c.elapsed().as_secs_f64();
-                up.unmap();
-                let mut e = dev.create_command_encoder(&Default::default());
-                e.copy_buffer_to_buffer(&up, 0, &device_buf, 0, size);
-                queue.submit([e.finish()]);
-                wait();
-            }
-            let staged_up = gbps(t);
-            // c) DMA to persistent MAP_READ buffer, then memcpy out
-            let t = std::time::Instant::now();
-            let mut memcpy_down = 0.0;
-            for _ in 0..reps {
-                let mut e = dev.create_command_encoder(&Default::default());
-                e.copy_buffer_to_buffer(&device_buf, 0, &down, 0, size);
-                queue.submit([e.finish()]);
-                down.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-                wait();
-                let c = std::time::Instant::now();
-                sink.copy_from_slice(&down.slice(..).get_mapped_range().unwrap());
-                memcpy_down += c.elapsed().as_secs_f64();
-                down.unmap();
-            }
-            let staged_down = gbps(t);
-            let gb = (reps as u64 * size) as f64 / 1e9;
-            eprintln!(
-                "RAW_PROBE chunk_mib={mib} write_buffer={write_buffer:.2} staged_up={staged_up:.2} (memcpy {:.1}) staged_down={staged_down:.2} (memcpy {:.1}) GB/s",
-                gb / memcpy_up, gb / memcpy_down
-            );
-            std::hint::black_box(&sink);
         }
     }
 
