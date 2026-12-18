@@ -90,6 +90,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "approx"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0e60b75072ecd4168020818c0107f2857bb6c4e64252d8d3983f6263b40a5c3"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "approx"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -105,6 +123,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "arrayvec"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b62fc65de8e4e7f52534fb52b0f3ed04746ae267519eef2a83941e8085068b"
 
 [[package]]
 name = "arrayvec"
@@ -165,9 +189,9 @@ dependencies = [
  "aligned",
  "anyhow",
  "arg_enum_proc_macro",
- "arrayvec",
+ "arrayvec 0.7.9",
  "log",
- "num-rational",
+ "num-rational 0.4.2",
  "num-traits",
  "pastey",
  "rayon",
@@ -183,10 +207,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cfddb07216410377231960af4fcab838eaa12e013417781b78bd95ee22077f8"
 dependencies = [
  "anyhow",
- "arrayvec",
+ "arrayvec 0.7.9",
  "log",
  "nom",
- "num-rational",
+ "num-rational 0.4.2",
  "v_frame",
 ]
 
@@ -196,7 +220,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7178fe5f7d460b13895ebb9dcb28a3a6216d2df2574a0806cb51b555d297f38"
 dependencies = [
- "arrayvec",
+ "arrayvec 0.7.9",
 ]
 
 [[package]]
@@ -379,7 +403,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
- "generic-array",
+ "generic-array 0.14.7",
 ]
 
 [[package]]
@@ -611,7 +635,7 @@ dependencies = [
  "burn-ndarray",
  "burn-remote",
  "burn-tch",
- "paste",
+ "paste 1.0.15",
  "portable-atomic",
 ]
 
@@ -691,7 +715,7 @@ dependencies = [
  "matrixmultiply",
  "ndarray 0.17.2",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "rand 0.10.5",
 ]
 
@@ -1131,6 +1155,12 @@ checksum = "136d3e02915a2cea4d74caa8681e2d44b1c3254bdbf17d11d41d587ff858832c"
 
 [[package]]
 name = "convert_case"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6245d59a3e82a7fc217c5828a6692dbc6dfb63a0c8c90495621f7b9d79704a0e"
+
+[[package]]
+name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
@@ -1217,7 +1247,7 @@ version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
- "generic-array",
+ "generic-array 0.14.7",
  "typenum",
 ]
 
@@ -1248,7 +1278,7 @@ dependencies = [
  "cfg_aliases",
  "cubecl-environment",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "float4",
  "float8",
  "half",
@@ -1277,15 +1307,15 @@ dependencies = [
  "cubecl-runtime",
  "cubecl-zspace",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "float-ord",
  "half",
  "hashbrown 0.17.2",
  "itertools 0.15.0",
  "log",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "pliron",
  "serde",
  "serde_json",
@@ -1304,12 +1334,12 @@ dependencies = [
  "cubecl-opt",
  "cubecl-runtime",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "half",
  "itertools 0.15.0",
  "log",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "pliron",
  "sanitize-filename",
  "thiserror 2.0.21",
@@ -1406,7 +1436,7 @@ dependencies = [
  "derive-new",
  "half",
  "log",
- "paste",
+ "paste 1.0.15",
  "serde",
 ]
 
@@ -1431,17 +1461,17 @@ dependencies = [
  "cubecl-environment",
  "cubecl-macros-internal",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "float-ord",
  "foldhash 0.2.0",
  "half",
  "hashbrown 0.17.2",
  "internment",
  "itertools 0.15.0",
- "num-complex",
+ "num-complex 0.4.6",
  "num-integer",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "pliron",
  "portable-atomic",
  "rustc_apfloat",
@@ -1478,7 +1508,7 @@ source = "git+https://github.com/tracel-ai/cubecl?rev=2a3c997dafc43081d58c141711
 dependencies = [
  "darling 0.24.1",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "ident_case",
  "inflections",
  "itertools 0.15.0",
@@ -1533,7 +1563,7 @@ dependencies = [
  "cubecl-environment",
  "cubecl-ir",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "downcast-rs",
  "foldhash 0.2.0",
  "hashbrown 0.17.2",
@@ -1558,7 +1588,7 @@ dependencies = [
  "cubecl-ir",
  "cubecl-zspace",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "foldhash 0.2.0",
  "futures-util",
  "hashbrown 0.17.2",
@@ -1588,7 +1618,7 @@ dependencies = [
  "cubecl-runtime",
  "cubecl-zspace",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "foldhash 0.2.0",
  "futures-util",
  "hashbrown 0.17.2",
@@ -1612,7 +1642,7 @@ dependencies = [
  "cubecl-runtime",
  "half",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "serde",
  "spin",
  "variadics_please",
@@ -1634,7 +1664,7 @@ dependencies = [
  "cubecl-opt",
  "cubecl-server",
  "derive-new",
- "derive_more",
+ "derive_more 2.1.1",
  "half",
  "hashbrown 0.17.2",
  "itertools 0.15.0",
@@ -1823,6 +1853,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cv-core"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6615281229e05151670257a1dc2bcc46720fe53a533093d9c4f7e534b82a9c88"
+dependencies = [
+ "derive_more 0.99.20",
+ "nalgebra 0.21.1",
+ "num-traits",
+ "sample-consensus",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1945,6 +1987,19 @@ checksum = "2cdc8d50f426189eef89dac62fabfa0abb27d5cc008f25bf4156a0203325becc"
 dependencies = [
  "proc-macro2",
  "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "derive_more"
+version = "0.99.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6edb4b64a43d977b8e99788fe3a04d483834fba1215a7e02caa415b626497f7f"
+dependencies = [
+ "convert_case 0.4.0",
+ "proc-macro2",
+ "quote",
+ "rustc_version",
  "syn 2.0.119",
 ]
 
@@ -2440,9 +2495,9 @@ dependencies = [
  "gemm-f16",
  "gemm-f32",
  "gemm-f64",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "raw-cpuid",
  "seq-macro",
 ]
@@ -2455,9 +2510,9 @@ checksum = "086936dbdcb99e37aad81d320f98f670e53c1e55a98bee70573e83f95beb128c"
 dependencies = [
  "dyn-stack",
  "gemm-common",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "raw-cpuid",
  "seq-macro",
 ]
@@ -2470,9 +2525,9 @@ checksum = "20c8aeeeec425959bda4d9827664029ba1501a90a0d1e6228e48bef741db3a3f"
 dependencies = [
  "dyn-stack",
  "gemm-common",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "raw-cpuid",
  "seq-macro",
 ]
@@ -2487,10 +2542,10 @@ dependencies = [
  "dyn-stack",
  "half",
  "libm",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
  "once_cell",
- "paste",
+ "paste 1.0.15",
  "pulp",
  "raw-cpuid",
  "seq-macro",
@@ -2507,9 +2562,9 @@ dependencies = [
  "gemm-common",
  "gemm-f32",
  "half",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "raw-cpuid",
  "seq-macro",
 ]
@@ -2522,9 +2577,9 @@ checksum = "02e0b8c9da1fbec6e3e3ab2ce6bc259ef18eb5f6f0d3e4edf54b75f9fd41a81c"
 dependencies = [
  "dyn-stack",
  "gemm-common",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "raw-cpuid",
  "seq-macro",
 ]
@@ -2537,11 +2592,20 @@ checksum = "056131e8f2a521bfab322f804ccd652520c79700d81209e9d9275bbdecaadc6a"
 dependencies = [
  "dyn-stack",
  "gemm-common",
- "num-complex",
+ "num-complex 0.4.6",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "raw-cpuid",
  "seq-macro",
+]
+
+[[package]]
+name = "generic-array"
+version = "0.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f797e67af32588215eaaab8327027ee8e71b9dd0b2b26996aedf20c030fce309"
+dependencies = [
+ "typenum",
 ]
 
 [[package]]
@@ -2630,6 +2694,24 @@ checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
 dependencies = [
  "serde_core",
 ]
+
+[[package]]
+name = "glam"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "556f6b2ea90b8d15a74e0e7bb41671c9bdf38cd9f78c284d750b9ce58a2b5be7"
+
+[[package]]
+name = "glam"
+version = "0.32.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f70749695b063ecbf6b62949ccccde2e733ec3ecbbd71d467dca4e5c6c97cca0"
+
+[[package]]
+name = "glam"
+version = "0.33.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
 
 [[package]]
 name = "gloo-timers"
@@ -2959,7 +3041,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "generic-array",
+ "generic-array 0.14.7",
 ]
 
 [[package]]
@@ -3081,6 +3163,17 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
+name = "lambda-twist"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caa1652b730f9f142d2f1fbb7de4aaa4c04ef9de1f51baab388d4821a236f0cb"
+dependencies = [
+ "arrayvec 0.5.2",
+ "cv-core",
+ "num-traits",
+]
 
 [[package]]
 name = "lazy_static"
@@ -3264,7 +3357,7 @@ dependencies = [
  "macerator-macros",
  "moddef",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "rustc_version",
 ]
 
@@ -3395,7 +3488,7 @@ name = "naga"
 version = "30.0.1"
 source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
- "arrayvec",
+ "arrayvec 0.7.9",
  "bit-set",
  "bitflags",
  "cfg-if",
@@ -3427,6 +3520,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "nalgebra"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6b6147c3d50b4f3cdabfe2ecc94a0191fd3d6ad58aefd9664cf396285883486"
+dependencies = [
+ "approx 0.3.2",
+ "generic-array 0.13.3",
+ "num-complex 0.2.4",
+ "num-rational 0.2.4",
+ "num-traits",
+ "rand 0.7.3",
+ "simba 0.1.5",
+ "typenum",
+]
+
+[[package]]
+name = "nalgebra"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adc43a60c217b0c6ff46e47f26911015ad8d2e5a8be1af668c67e370d99a4346"
+dependencies = [
+ "approx 0.5.1",
+ "glam 0.30.10",
+ "glam 0.31.1",
+ "glam 0.32.1",
+ "glam 0.33.12",
+ "matrixmultiply",
+ "nalgebra-macros",
+ "num-complex 0.4.6",
+ "num-rational 0.4.2",
+ "num-traits",
+ "serde",
+ "simba 0.10.2",
+ "typenum",
+]
+
+[[package]]
+name = "nalgebra-macros"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "973e7178a678cfd059ccec50887658d482ce16b0aa9da3888ddeab5cd5eb4889"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "nb"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3448,7 +3589,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "882ed72dce9365842bf196bdeedf5055305f11fc8c03dee7bb0194a6cad34841"
 dependencies = [
  "matrixmultiply",
- "num-complex",
+ "num-complex 0.4.6",
  "num-integer",
  "num-traits",
  "portable-atomic",
@@ -3463,7 +3604,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d"
 dependencies = [
  "matrixmultiply",
- "num-complex",
+ "num-complex 0.4.6",
  "num-integer",
  "num-traits",
  "portable-atomic",
@@ -3531,12 +3672,23 @@ dependencies = [
 
 [[package]]
 name = "num-complex"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6b19411a9719e753aff12e5187b74d60d3dc449ec3f4dc21e3989c3f554bc95"
+dependencies = [
+ "autocfg",
+ "num-traits",
+]
+
+[[package]]
+name = "num-complex"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
 dependencies = [
  "bytemuck",
  "num-traits",
+ "serde",
 ]
 
 [[package]]
@@ -3562,6 +3714,17 @@ version = "0.1.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
 dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-rational"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c000134b5dbf44adc5cb772486d335293351644b801551abe8f75c84cfa4aef"
+dependencies = [
+ "autocfg",
+ "num-integer",
  "num-traits",
 ]
 
@@ -3785,9 +3948,28 @@ dependencies = [
 
 [[package]]
 name = "paste"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45ca20c77d80be666aef2b45486da86238fabe33e38306bd3118fe4af33fa880"
+dependencies = [
+ "paste-impl",
+ "proc-macro-hack",
+]
+
+[[package]]
+name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "paste-impl"
+version = "0.1.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d95a7db200b97ef370c8e6de0088252f7e0dfff7d047a28528e47456c0fc98b6"
+dependencies = [
+ "proc-macro-hack",
+]
 
 [[package]]
 name = "pastey"
@@ -3954,6 +4136,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc-macro-hack"
+version = "0.5.20+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc375e1527247fe1a97d8b7156678dfe7c1af2fc075c9a4db3690ecd2a148068"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3990,8 +4178,8 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "libm",
- "num-complex",
- "paste",
+ "num-complex 0.4.6",
+ "paste 1.0.15",
  "pulp-wasm-simd-flag",
  "raw-cpuid",
  "reborrow",
@@ -4048,6 +4236,17 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a6b1679d49b24bbfe0c803429aa1874472f50d9b363131f0e89fc356b544d03"
+dependencies = [
+ "rand_chacha 0.2.2",
+ "rand_core 0.5.1",
+ "rand_hc",
+]
+
+[[package]]
+name = "rand"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
@@ -4080,6 +4279,16 @@ dependencies = [
 
 [[package]]
 name = "rand_chacha"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c8ed856279c9737206bf725bf36935d8666ead7aa69b52be55af369d193402"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.5.1",
+]
+
+[[package]]
+name = "rand_chacha"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
@@ -4097,6 +4306,12 @@ dependencies = [
  "ppv-lite86",
  "rand_core 0.9.5",
 ]
+
+[[package]]
+name = "rand_core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90bde5296fc891b0cef12a6d03ddccc162ce7b2aff54160af9338f8d40df6d19"
 
 [[package]]
 name = "rand_core"
@@ -4133,6 +4348,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_hc"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca3129af7b92a17112d59ad498c6f81eaf463253766b90396d39ea7a39d6613c"
+dependencies = [
+ "rand_core 0.5.1",
+]
+
+[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4147,7 +4371,7 @@ dependencies = [
  "aligned-vec",
  "arbitrary",
  "arg_enum_proc_macro",
- "arrayvec",
+ "arrayvec 0.7.9",
  "av-scenechange",
  "av1-grain",
  "bitstream-io",
@@ -4163,7 +4387,7 @@ dependencies = [
  "noop_proc_macro",
  "num-derive",
  "num-traits",
- "paste",
+ "paste 1.0.15",
  "profiling",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
@@ -4501,6 +4725,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sample-consensus"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3404fd9b14a035bdff14fc4097e5d7a16435fc4661e80f19ae5204f8bee3c718"
+
+[[package]]
 name = "sanitize-filename"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4601,6 +4831,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "sfm-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cv-core",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.4",
+ "image",
+ "lambda-twist",
+ "log",
+ "nalgebra 0.35.0",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "web-time",
+]
+
+[[package]]
+name = "sfm-wasm"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "js-sys",
+ "log",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "sfm-core",
+ "wasm-bindgen",
+ "wasm-logger",
+ "web-time",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4636,6 +4901,30 @@ checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",
+]
+
+[[package]]
+name = "simba"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb931b1367faadea6b1ab1c306a860ec17aaa5fa39f367d0c744e69d971a1fb2"
+dependencies = [
+ "approx 0.3.2",
+ "num-complex 0.2.4",
+ "num-traits",
+ "paste 0.1.18",
+]
+
+[[package]]
+name = "simba"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1a7200d82ff1c7b4235efd12f11e2537a402c91cf83a5cb97ce80eef787fde7"
+dependencies = [
+ "approx 0.5.1",
+ "num-complex 0.4.6",
+ "num-traits",
+ "wide",
 ]
 
 [[package]]
@@ -4709,12 +4998,13 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.4",
- "glam",
+ "glam 0.30.10",
  "image",
  "log",
  "rand 0.10.5",
  "serde",
  "serde_json",
+ "sfm-core",
  "tracing",
  "web-time",
  "wgpu",
@@ -5242,7 +5532,7 @@ version = "3.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92498c67ea3511b37eccff13b573ed871faf0ce9c4056ab032bd01a681f445a0"
 dependencies = [
- "arrayvec",
+ "arrayvec 0.7.9",
 ]
 
 [[package]]
@@ -5463,7 +5753,7 @@ name = "wgpu"
 version = "30.0.1"
 source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
- "arrayvec",
+ "arrayvec 0.7.9",
  "bitflags",
  "bytemuck",
  "cfg-if",
@@ -5492,7 +5782,7 @@ name = "wgpu-core"
 version = "30.0.1"
 source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
- "arrayvec",
+ "arrayvec 0.7.9",
  "bit-set",
  "bit-vec",
  "bitflags",
@@ -5550,7 +5840,7 @@ version = "30.0.1"
 source = "git+https://github.com/ArthurBrussee/wgpu?rev=de4d137a5303486913156e094ccf68491fe745af#de4d137a5303486913156e094ccf68491fe745af"
 dependencies = [
  "android_system_properties",
- "arrayvec",
+ "arrayvec 0.7.9",
  "ash",
  "bit-set",
  "bitflags",

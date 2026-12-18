@@ -3,14 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>po3dgs-web — Rust WASM + WebGPU 3DGS Trainer (MVP 1)</title>
+    <title>po3dgs-web — Full Photo-to-3DGS Pipeline (Rust WASM + WebGPU)</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
         <h1>po3dgs-web</h1>
-        <span class="pill">MVP 1 · Rust WASM + WebGPU</span>
+        <span class="pill">Phase 2 · Photos → SfM → WebGPU 3DGS</span>
       </div>
       <div class="gpu-bar">
         <span id="gpuStatus" class="status-badge">WebGPU: Initializing…</span>
@@ -21,33 +21,53 @@
     <main class="layout">
       <section class="sidebar">
         <div class="card">
-          <h2>1. Load Scene</h2>
+          <h2>1. Load Real Photos or Scene</h2>
           <p class="hint">
-            Start immediately with a WebGPU-generated synthetic 3D scene, or select a local
-            COLMAP folder (<code>sparse/0</code> + <code>images/</code>).
+            Select <strong>5–40 overlapping photos</strong> (JPG/PNG/WebP) to run in-browser
+            <strong>SfM (SIFT + 5-pt + P3P + BA)</strong> and train 3D Gaussians directly on
+            WebGPU—or load an existing COLMAP folder / synthetic scene.
           </p>
           <div class="field-grid">
             <label>
               <span>Total Steps</span>
-              <input id="totalSteps" type="number" value="600" min="50" max="30000" step="50" />
+              <input id="totalSteps" type="number" value="800" min="50" max="30000" step="50" />
             </label>
             <label>
               <span>Max Splats</span>
-              <input id="maxSplats" type="number" value="100000" min="2000" max="1000000" step="10000" />
+              <input id="maxSplats" type="number" value="150000" min="2000" max="1000000" step="10000" />
             </label>
             <label>
-              <span>Max Image Size (px)</span>
+              <span>Train Size (px)</span>
               <input id="maxDim" type="number" value="512" min="128" max="1600" step="64" />
             </label>
           </div>
           <div class="btn-row">
-            <button id="syntheticBtn" class="btn primary">Load Synthetic 3D Scene</button>
+            <label id="photosLabel" class="btn primary file-btn">
+              Upload Real Photos (Full Pipeline)…
+              <input id="photosInput" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
+            </label>
           </div>
           <div class="btn-row">
             <label class="btn secondary file-btn">
               Load COLMAP Folder…
               <input id="colmapInput" type="file" webkitdirectory directory multiple hidden />
             </label>
+            <button id="syntheticBtn" class="btn secondary">Synthetic Demo</button>
+          </div>
+
+          <div id="sfmProgressWrap" class="sfm-progress hidden">
+            <div class="progress-head">
+              <span id="sfmStageText">Running SfM…</span>
+              <strong id="sfmPctText">0%</strong>
+            </div>
+            <div class="progress-track">
+              <div id="sfmProgressBar" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="sfmSummary" class="sfm-summary hidden">
+            <span id="sfmSummaryText"></span>
+            <button id="downloadColmapBtn" class="link-btn">Export COLMAP .bin</button>
           </div>
         </div>
 
@@ -101,7 +121,7 @@
 
         <div id="compareGrid" class="canvas-grid">
           <figure class="canvas-panel">
-            <figcaption>Ground Truth</figcaption>
+            <figcaption>Ground Truth (Input Photo)</figcaption>
             <canvas id="gtCanvas" width="256" height="256"></canvas>
           </figure>
           <figure class="canvas-panel">

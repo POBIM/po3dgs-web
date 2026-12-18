@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sfm-core",
+    "crates/sfm-wasm",
     "crates/splat-core",
     "crates/splat-wasm",
 ]
@@ -14,9 +16,12 @@ license = "MIT AND Apache-2.0"
 anyhow = "1.0.94"
 ball-tree = "0.5.1"
 bytemuck = { version = "1.20", features = ["derive"] }
+cv-core = "0.15"
 glam = { version = "0.30", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+lambda-twist = "0.7"
 log = "0.4.22"
+nalgebra = { version = "0.35", features = ["serde-serialize"] }
 rand = "0.10.0"
 serde = { version = "1.0.215", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.133", default-features = false, features = ["std"] }

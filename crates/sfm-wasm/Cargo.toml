@@ -1,0 +1,21 @@
+[package]
+name = "sfm-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly TypeScript bindings for in-browser Structure-from-Motion (sfm-core)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+log.workspace = true
+serde.workspace = true
+serde-wasm-bindgen = "0.6"
+serde_json.workspace = true
+sfm-core = { path = "../sfm-core" }
+wasm-bindgen = "0.2"
+wasm-logger = "0.2"
+web-time.workspace = true

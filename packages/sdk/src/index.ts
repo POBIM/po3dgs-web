@@ -1,8 +1,12 @@
-import initWasm, {
+import initSplatWasm, {
   initWebGpu as wasmInitWebGpu,
   runSmokeTest as wasmRunSmokeTest,
   WebTrainer as WasmWebTrainer,
 } from "../pkg/splat_wasm.js";
+import initSfmWasm, {
+  reconstructFromImages as wasmReconstructFromImages,
+  reconstructFromExternalFeatures as wasmReconstructFromExternalFeatures,
+} from "../pkg-sfm/sfm_wasm.js";
 
 export interface AdapterSummary {
   name: string;
@@ -36,13 +40,89 @@ export interface StepStats {
   step_ms: number;
 }
 
-let wasmReady: Promise<void> | null = null;
+export interface SfmConfig {
+  max_image_dim?: number;
+  max_features?: number;
+  match_ratio?: number;
+  focal_factor?: number;
+  reproj_thresh_px?: number;
+  min_triangulation_angle_deg?: number;
+  ransac_trials?: number;
+  global_ba_iters?: number;
+  seed?: number;
+}
+
+export interface CameraPoseExport {
+  name: string;
+  width: number;
+  height: number;
+  fx: number;
+  fy: number;
+  cx: number;
+  cy: number;
+  center: [number, number, number];
+  qwxyz: [number, number, number, number];
+  txyz: [number, number, number];
+}
+
+export interface SfmStats {
+  total_images: number;
+  registered_images: number;
+  num_points: number;
+  verified_pairs: number;
+  mean_reproj_error_px: number;
+  elapsed_ms: number;
+}
+
+export interface SfmReconstruction {
+  camerasBin: Uint8Array;
+  imagesBin: Uint8Array;
+  points3dBin: Uint8Array;
+  stats: SfmStats;
+  cameras: CameraPoseExport[];
+  imageNames: string[];
+  imageBlobs: Uint8Array[];
+}
+
+export interface ExternalKeypoint {
+  x: number;
+  y: number;
+  scale: number;
+  orientation: number;
+  response: number;
+  rgb: [number, number, number];
+}
+
+export interface ExternalFeaturesPayload {
+  views: Array<{
+    name: string;
+    width: number;
+    height: number;
+    focal_px?: number;
+    keypoints: ExternalKeypoint[];
+  }>;
+  matches: Array<{
+    view_a: number;
+    view_b: number;
+    matches: Array<{ idx_a: number; idx_b: number; score: number }>;
+  }>;
+}
+
+let splatWasmReady: Promise<void> | null = null;
+let sfmWasmReady: Promise<void> | null = null;
 
 export async function ensureWasmInitialized(): Promise<void> {
-  if (!wasmReady) {
-    wasmReady = initWasm().then(() => undefined);
+  if (!splatWasmReady) {
+    splatWasmReady = initSplatWasm().then(() => undefined);
   }
-  await wasmReady;
+  await splatWasmReady;
+}
+
+export async function ensureSfmWasmInitialized(): Promise<void> {
+  if (!sfmWasmReady) {
+    sfmWasmReady = initSfmWasm().then(() => undefined);
+  }
+  await sfmWasmReady;
 }
 
 export async function initWebGpu(): Promise<AdapterSummary> {
@@ -58,6 +138,87 @@ export async function initWebGpu(): Promise<AdapterSummary> {
 export async function runSmokeTest(): Promise<void> {
   await ensureWasmInitialized();
   await wasmRunSmokeTest();
+}
+
+/**
+ * Run in-browser Structure-from-Motion (SIFT-128 + 5-point RANSAC + P3P + Schur Bundle Adjustment)
+ * directly on raw photo files (JPG/PNG/WebP).
+ */
+export async function reconstructFromPhotoFiles(
+  files: FileList | File[],
+  options?: {
+    sfmConfig?: SfmConfig;
+    onProgress?: (stage: string, progress: number) => void;
+  }
+): Promise<SfmReconstruction> {
+  await ensureSfmWasmInitialized();
+  const imageExt = /\.(jpe?g|png|webp)$/i;
+  const imgFiles = Array.from(files)
+    .filter((f) => imageExt.test(f.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  if (imgFiles.length < 2) {
+    throw new Error("Please select at least 2 photos (JPG, PNG, or WebP) with overlapping views.");
+  }
+
+  options?.onProgress?.(`Reading ${imgFiles.length} photo files…`, 0.02);
+  const imageNames: string[] = [];
+  const imageBlobs: Uint8Array[] = [];
+  for (const file of imgFiles) {
+    imageNames.push(file.name);
+    imageBlobs.push(new Uint8Array(await file.arrayBuffer()));
+  }
+
+  const cfg = options?.sfmConfig ? JSON.stringify(options.sfmConfig) : undefined;
+  const output = wasmReconstructFromImages(imageNames, imageBlobs, cfg, options?.onProgress);
+  try {
+    return {
+      camerasBin: output.camerasBin(),
+      imagesBin: output.imagesBin(),
+      points3dBin: output.points3dBin(),
+      stats: output.stats() as SfmStats,
+      cameras: output.cameras() as CameraPoseExport[],
+      imageNames,
+      imageBlobs,
+    };
+  } finally {
+    output.free();
+  }
+}
+
+/**
+ * Run in-browser SfM from externally extracted features & matches
+ * (e.g. `onnxruntime-web` running LoMa, XFeat, or SuperPoint+LightGlue).
+ */
+export async function reconstructFromExternalFeatures(
+  payload: ExternalFeaturesPayload,
+  imageNames: string[],
+  imageBlobs: Uint8Array[],
+  options?: {
+    sfmConfig?: SfmConfig;
+    onProgress?: (stage: string, progress: number) => void;
+  }
+): Promise<SfmReconstruction> {
+  await ensureSfmWasmInitialized();
+  const cfg = options?.sfmConfig ? JSON.stringify(options.sfmConfig) : undefined;
+  const output = wasmReconstructFromExternalFeatures(
+    JSON.stringify(payload),
+    cfg,
+    options?.onProgress
+  );
+  try {
+    return {
+      camerasBin: output.camerasBin(),
+      imagesBin: output.imagesBin(),
+      points3dBin: output.points3dBin(),
+      stats: output.stats() as SfmStats,
+      cameras: output.cameras() as CameraPoseExport[],
+      imageNames,
+      imageBlobs,
+    };
+  } finally {
+    output.free();
+  }
 }
 
 export class GaussianTrainer {
@@ -80,6 +241,56 @@ export class GaussianTrainer {
     const cfg = options?.config ? JSON.stringify(options.config) : undefined;
     const inner = await WasmWebTrainer.createSynthetic(numViews, width, height, cfg);
     return new GaussianTrainer(inner);
+  }
+
+  static async createFromSfm(
+    sfm: SfmReconstruction,
+    options?: {
+      maxDim?: number;
+      config?: TrainConfig;
+    }
+  ): Promise<GaussianTrainer> {
+    await ensureWasmInitialized();
+    const cfg = options?.config ? JSON.stringify(options.config) : undefined;
+    const inner = await WasmWebTrainer.createFromColmap(
+      sfm.camerasBin,
+      false,
+      sfm.imagesBin,
+      false,
+      sfm.points3dBin,
+      false,
+      sfm.imageNames,
+      sfm.imageBlobs,
+      options?.maxDim ?? 512,
+      cfg
+    );
+    return new GaussianTrainer(inner);
+  }
+
+  /**
+   * Full Photo-to-3DGS Pipeline in 1 call:
+   * Raw Photos -> In-Browser SfM (sfm-wasm) -> WebGPU 3DGS Trainer (splat-wasm).
+   */
+  static async createFromPhotos(
+    files: FileList | File[],
+    options?: {
+      maxDim?: number;
+      sfmConfig?: SfmConfig;
+      trainConfig?: TrainConfig;
+      onProgress?: (stage: string, progress: number) => void;
+    }
+  ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
+    const sfm = await reconstructFromPhotoFiles(files, {
+      sfmConfig: options?.sfmConfig,
+      onProgress: options?.onProgress,
+    });
+    options?.onProgress?.("Uploading views & seeds to WebGPU…", 0.98);
+    const trainer = await GaussianTrainer.createFromSfm(sfm, {
+      maxDim: options?.maxDim ?? 512,
+      config: options?.trainConfig,
+    });
+    options?.onProgress?.("Ready to train on WebGPU!", 1.0);
+    return { trainer, sfm };
   }
 
   static async createFromColmapFiles(

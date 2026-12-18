@@ -1,5 +1,6 @@
 import {
   GaussianTrainer,
+  SfmReconstruction,
   downloadBytes,
   drawRgbaToCanvas,
   initWebGpu,
@@ -8,6 +9,7 @@ import {
 
 const gpuStatus = document.getElementById("gpuStatus") as HTMLSpanElement;
 const smokeBtn = document.getElementById("smokeBtn") as HTMLButtonElement;
+const photosInput = document.getElementById("photosInput") as HTMLInputElement;
 const syntheticBtn = document.getElementById("syntheticBtn") as HTMLButtonElement;
 const colmapInput = document.getElementById("colmapInput") as HTMLInputElement;
 const totalStepsInput = document.getElementById("totalSteps") as HTMLInputElement;
@@ -16,6 +18,14 @@ const maxDimInput = document.getElementById("maxDim") as HTMLInputElement;
 const startPauseBtn = document.getElementById("startPauseBtn") as HTMLButtonElement;
 const stepOnceBtn = document.getElementById("stepOnceBtn") as HTMLButtonElement;
 const exportPlyBtn = document.getElementById("exportPlyBtn") as HTMLButtonElement;
+
+const sfmProgressWrap = document.getElementById("sfmProgressWrap") as HTMLDivElement;
+const sfmStageText = document.getElementById("sfmStageText") as HTMLSpanElement;
+const sfmPctText = document.getElementById("sfmPctText") as HTMLElement;
+const sfmProgressBar = document.getElementById("sfmProgressBar") as HTMLDivElement;
+const sfmSummary = document.getElementById("sfmSummary") as HTMLDivElement;
+const sfmSummaryText = document.getElementById("sfmSummaryText") as HTMLSpanElement;
+const downloadColmapBtn = document.getElementById("downloadColmapBtn") as HTMLButtonElement;
 
 const mStep = document.getElementById("mStep") as HTMLElement;
 const mLoss = document.getElementById("mLoss") as HTMLElement;
@@ -37,6 +47,7 @@ const renderCanvas = document.getElementById("renderCanvas") as HTMLCanvasElemen
 const orbitCanvas = document.getElementById("orbitCanvas") as HTMLCanvasElement;
 
 let trainer: GaussianTrainer | null = null;
+let lastSfm: SfmReconstruction | null = null;
 let running = false;
 let lossHistory: number[] = [];
 let previewMode: "compare" | "orbit" = "compare";
@@ -51,8 +62,8 @@ function log(msg: string): void {
 
 function readConfig() {
   return {
-    total_steps: Number(totalStepsInput.value) || 600,
-    max_splats: Number(maxSplatsInput.value) || 100_000,
+    total_steps: Number(totalStepsInput.value) || 800,
+    max_splats: Number(maxSplatsInput.value) || 150_000,
     sh_degree: 1,
     refine_every: 100,
   };
@@ -138,14 +149,13 @@ async function runOneStep(): Promise<void> {
 }
 
 async function trainLoop(): Promise<void> {
-  const targetSteps = Number(totalStepsInput.value) || 600;
+  const targetSteps = Number(totalStepsInput.value) || 800;
   while (running && trainer && trainer.stepCount < targetSteps) {
     try {
       await runOneStep();
       if (trainer.stepCount === 1 || trainer.stepCount % 10 === 0) {
         await refreshPreview();
       }
-      // Yield to browser paint loop.
       await new Promise((r) => requestAnimationFrame(r));
     } catch (err) {
       running = false;
@@ -189,8 +199,66 @@ smokeBtn.addEventListener("click", async () => {
   }
 });
 
+photosInput.addEventListener("change", async () => {
+  const files = photosInput.files;
+  if (!files || files.length === 0) return;
+
+  sfmProgressWrap.classList.remove("hidden");
+  sfmSummary.classList.add("hidden");
+  sfmStageText.textContent = "Starting in-browser SfM…";
+  sfmPctText.textContent = "0%";
+  sfmProgressBar.style.width = "0%";
+
+  try {
+    log(`Running in-browser SfM on ${files.length} photos…`);
+    // Yield once so progress UI paints before WASM CPU work begins.
+    await new Promise((r) => setTimeout(r, 20));
+
+    const { trainer: next, sfm } = await GaussianTrainer.createFromPhotos(files, {
+      maxDim: Number(maxDimInput.value) || 512,
+      sfmConfig: {
+        max_image_dim: 800,
+        max_features: 1800,
+      },
+      trainConfig: readConfig(),
+      onProgress: (stage, pct) => {
+        const clamped = Math.round(Math.max(0, Math.min(1, pct)) * 100);
+        sfmStageText.textContent = stage;
+        sfmPctText.textContent = `${clamped}%`;
+        sfmProgressBar.style.width = `${clamped}%`;
+      },
+    });
+
+    lastSfm = sfm;
+    sfmSummaryText.textContent =
+      `SfM OK: ${sfm.stats.registered_images}/${sfm.stats.total_images} cameras · ` +
+      `${sfm.stats.num_points.toLocaleString()} pts · ` +
+      `RMSE ${sfm.stats.mean_reproj_error_px.toFixed(2)} px (${(sfm.stats.elapsed_ms / 1000).toFixed(1)}s)`;
+    sfmSummary.classList.remove("hidden");
+    log(sfmSummaryText.textContent);
+
+    await attachTrainer(next, "Reconstructed Photo Scene");
+  } catch (err) {
+    log(`Photo SfM pipeline failed: ${String(err)}`);
+    sfmStageText.textContent = "SfM failed (see log)";
+  } finally {
+    photosInput.value = "";
+  }
+});
+
+downloadColmapBtn.addEventListener("click", () => {
+  if (!lastSfm) return;
+  downloadBytes(lastSfm.camerasBin, "cameras.bin");
+  downloadBytes(lastSfm.imagesBin, "images.bin");
+  downloadBytes(lastSfm.points3dBin, "points3D.bin");
+  log("Downloaded cameras.bin, images.bin, and points3D.bin.");
+});
+
 syntheticBtn.addEventListener("click", async () => {
   syntheticBtn.disabled = true;
+  sfmProgressWrap.classList.add("hidden");
+  sfmSummary.classList.add("hidden");
+  lastSfm = null;
   try {
     log("Generating synthetic 3D scene on WebGPU…");
     const next = await GaussianTrainer.createSynthetic({
@@ -210,6 +278,9 @@ syntheticBtn.addEventListener("click", async () => {
 colmapInput.addEventListener("change", async () => {
   const files = colmapInput.files;
   if (!files || files.length === 0) return;
+  sfmProgressWrap.classList.add("hidden");
+  sfmSummary.classList.add("hidden");
+  lastSfm = null;
   try {
     log(`Parsing COLMAP folder (${files.length} files)…`);
     const next = await GaussianTrainer.createFromColmapFiles(files, {

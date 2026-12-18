@@ -36,3 +36,6 @@ getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 wgpu = { workspace = true, features = ["webgpu"] }
+
+[dev-dependencies]
+sfm-core = { path = "../sfm-core" }

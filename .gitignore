@@ -2,5 +2,6 @@
 **/node_modules
 **/dist
 **/pkg
+**/pkg-sfm
 .DS_Store
 *.log
