@@ -2,7 +2,7 @@
 
 Open-source **Photo-to-3D Gaussian Splatting** full pipeline in **Rust → WebAssembly + WebGPU**, callable from **TypeScript** so **both Structure-from-Motion (SfM) and 3DGS training** run directly in the browser on any machine with WebGPU (macOS, Windows, Linux — zero CUDA, Metal, Python, or COLMAP install required).
 
-> **Status: Phase 2 (Full Pipeline Working)** — Upload overlapping photos (JPG/PNG/WebP) directly in the browser → in-browser SfM (`sfm-wasm`: multi-scale SIFT-128 + 5-point RANSAC + Lambda-Twist P3P + Schur-complement LM Bundle Adjustment) → in-browser WebGPU 3DGS training (`splat-wasm`) → interactive 3D orbit preview & binary `.ply` / COLMAP `.bin` export.
+> **Status: Phase 3 (Full Browser Studio)** — Upload a **video (MP4/MOV/WebM)** or **overlapping photos (JPG/PNG/WebP)** directly in the browser → sharpness-aware frame sampling → non-blocking **Dedicated SfM Web Worker** (`sfm-wasm`: multi-scale SIFT-128 + 5-point RANSAC + Lambda-Twist P3P + Schur LM BA) → automatic **OPFS session cache/resume** → auto GPU presets (`Lite` / `Balanced` / `High`) → live WebGPU 3DGS training (`splat-wasm`) → interactive 3D orbit preview & binary `.ply` / COLMAP `.bin` export.
 
 ## Architecture
 
@@ -26,7 +26,7 @@ po3dgs-web/
 ### Roadmap
 - [x] **MVP 1**: `splat-core` + `splat-wasm` (WebGPU 3DGS training, COLMAP `.bin`/`.txt` loader, synthetic 3D scene, orbit preview, `.ply` export)
 - [x] **Phase 2**: `sfm-core` + `sfm-wasm` (in-browser SIFT-128 + 5-point + P3P + Schur BA from raw photos → COLMAP `.bin` → WebGPU 3DGS training, plus pluggable `reconstructFromExternalFeatures` API for `onnxruntime-web` LoMa/XFeat/LightGlue)
-- [ ] **Phase 3**: Dedicated Web Worker offloading, WebCodecs video frame extraction, OPFS cache/resume, and optional MIT sky masking
+- [x] **Phase 3**: Dedicated SfM Web Worker + cancellation, sharpness-aware video frame extraction (MP4/MOV/WebM), OPFS session cache/resume, auto WebGPU device profiles (`Lite`/`Balanced`/`High`), and pluggable `FeatureMatcherFrontend` / `MaskFrontend` interfaces for `onnxruntime-web`
 
 ## Prerequisites
 

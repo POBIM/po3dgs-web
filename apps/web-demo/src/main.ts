@@ -1,20 +1,38 @@
 import {
+  DEVICE_PROFILES,
+  DeviceProfile,
+  DeviceProfileId,
   GaussianTrainer,
   SfmReconstruction,
+  clearOpfsSession,
   downloadBytes,
   drawRgbaToCanvas,
+  getOpfsSessionMeta,
   initWebGpu,
+  loadSfmSessionFromOpfs,
+  recommendDeviceProfile,
   runSmokeTest,
+  saveSfmSessionToOpfs,
 } from "@po3dgs/web-sdk";
 
 const gpuStatus = document.getElementById("gpuStatus") as HTMLSpanElement;
 const smokeBtn = document.getElementById("smokeBtn") as HTMLButtonElement;
 const photosInput = document.getElementById("photosInput") as HTMLInputElement;
+const videoInput = document.getElementById("videoInput") as HTMLInputElement;
 const syntheticBtn = document.getElementById("syntheticBtn") as HTMLButtonElement;
 const colmapInput = document.getElementById("colmapInput") as HTMLInputElement;
+
 const totalStepsInput = document.getElementById("totalSteps") as HTMLInputElement;
 const maxSplatsInput = document.getElementById("maxSplats") as HTMLInputElement;
 const maxDimInput = document.getElementById("maxDim") as HTMLInputElement;
+const videoFramesInput = document.getElementById("videoFrames") as HTMLInputElement;
+const presetButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".preset-btn"));
+
+const opfsBanner = document.getElementById("opfsBanner") as HTMLDivElement;
+const opfsText = document.getElementById("opfsText") as HTMLSpanElement;
+const restoreOpfsBtn = document.getElementById("restoreOpfsBtn") as HTMLButtonElement;
+const clearOpfsBtn = document.getElementById("clearOpfsBtn") as HTMLButtonElement;
+
 const startPauseBtn = document.getElementById("startPauseBtn") as HTMLButtonElement;
 const stepOnceBtn = document.getElementById("stepOnceBtn") as HTMLButtonElement;
 const exportPlyBtn = document.getElementById("exportPlyBtn") as HTMLButtonElement;
@@ -23,6 +41,7 @@ const sfmProgressWrap = document.getElementById("sfmProgressWrap") as HTMLDivEle
 const sfmStageText = document.getElementById("sfmStageText") as HTMLSpanElement;
 const sfmPctText = document.getElementById("sfmPctText") as HTMLElement;
 const sfmProgressBar = document.getElementById("sfmProgressBar") as HTMLDivElement;
+const cancelSfmBtn = document.getElementById("cancelSfmBtn") as HTMLButtonElement;
 const sfmSummary = document.getElementById("sfmSummary") as HTMLDivElement;
 const sfmSummaryText = document.getElementById("sfmSummaryText") as HTMLSpanElement;
 const downloadColmapBtn = document.getElementById("downloadColmapBtn") as HTMLButtonElement;
@@ -48,6 +67,8 @@ const orbitCanvas = document.getElementById("orbitCanvas") as HTMLCanvasElement;
 
 let trainer: GaussianTrainer | null = null;
 let lastSfm: SfmReconstruction | null = null;
+let activeAbort: AbortController | null = null;
+let activeProfile: DeviceProfile = DEVICE_PROFILES.balanced;
 let running = false;
 let lossHistory: number[] = [];
 let previewMode: "compare" | "orbit" = "compare";
@@ -60,12 +81,23 @@ function log(msg: string): void {
   logBox.textContent = `[${ts}] ${msg}\n${logBox.textContent ?? ""}`;
 }
 
-function readConfig() {
+function applyProfile(profile: DeviceProfile): void {
+  activeProfile = profile;
+  totalStepsInput.value = String(profile.trainConfig.total_steps);
+  maxSplatsInput.value = String(profile.trainConfig.max_splats);
+  maxDimInput.value = String(profile.trainMaxDim);
+  videoFramesInput.value = String(profile.videoFrames);
+  for (const btn of presetButtons) {
+    btn.classList.toggle("active", btn.dataset.profile === profile.id);
+  }
+}
+
+function readTrainConfig() {
   return {
-    total_steps: Number(totalStepsInput.value) || 800,
-    max_splats: Number(maxSplatsInput.value) || 150_000,
-    sh_degree: 1,
-    refine_every: 100,
+    total_steps: Number(totalStepsInput.value) || activeProfile.trainConfig.total_steps,
+    max_splats: Number(maxSplatsInput.value) || activeProfile.trainConfig.max_splats,
+    sh_degree: activeProfile.trainConfig.sh_degree,
+    refine_every: activeProfile.trainConfig.refine_every,
   };
 }
 
@@ -95,6 +127,16 @@ function setControlsEnabled(enabled: boolean): void {
   stepOnceBtn.disabled = !enabled;
   exportPlyBtn.disabled = !enabled;
   viewSlider.disabled = !enabled;
+}
+
+async function refreshOpfsBanner(): Promise<void> {
+  const meta = await getOpfsSessionMeta();
+  if (meta) {
+    opfsText.textContent = `Cached: ${meta.label} (${meta.stats.registered_images} cams, ${meta.stats.num_points} pts)`;
+    opfsBanner.classList.remove("hidden");
+  } else {
+    opfsBanner.classList.add("hidden");
+  }
 }
 
 async function refreshPreview(): Promise<void> {
@@ -135,6 +177,23 @@ async function attachTrainer(next: GaussianTrainer, label: string): Promise<void
   await refreshPreview();
 }
 
+function showSfmSummary(sfm: SfmReconstruction): void {
+  lastSfm = sfm;
+  sfmSummaryText.textContent =
+    `SfM OK: ${sfm.stats.registered_images}/${sfm.stats.total_images} cams · ` +
+    `${sfm.stats.num_points.toLocaleString()} pts · ` +
+    `RMSE ${sfm.stats.mean_reproj_error_px.toFixed(2)} px (${(sfm.stats.elapsed_ms / 1000).toFixed(1)}s)`;
+  sfmSummary.classList.remove("hidden");
+  log(sfmSummaryText.textContent);
+}
+
+function updateProgress(stage: string, pct: number): void {
+  const clamped = Math.round(Math.max(0, Math.min(1, pct)) * 100);
+  sfmStageText.textContent = stage;
+  sfmPctText.textContent = `${clamped}%`;
+  sfmProgressBar.style.width = `${clamped}%`;
+}
+
 async function runOneStep(): Promise<void> {
   if (!trainer) return;
   const stats = await trainer.step();
@@ -149,7 +208,7 @@ async function runOneStep(): Promise<void> {
 }
 
 async function trainLoop(): Promise<void> {
-  const targetSteps = Number(totalStepsInput.value) || 800;
+  const targetSteps = Number(totalStepsInput.value) || activeProfile.trainConfig.total_steps;
   while (running && trainer && trainer.stepCount < targetSteps) {
     try {
       await runOneStep();
@@ -173,17 +232,32 @@ async function trainLoop(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  await refreshOpfsBanner();
   try {
     const adapter = await initWebGpu();
     const maxMb = Math.round(adapter.max_buffer_size / (1024 * 1024));
-    gpuStatus.textContent = `WebGPU: ${adapter.name || adapter.device_type} (${adapter.backend}, max buf ${maxMb} MiB)`;
+    const rec = recommendDeviceProfile(adapter);
+    applyProfile(rec);
+    gpuStatus.textContent = `WebGPU: ${adapter.name || adapter.device_type} (${adapter.backend}, max buf ${maxMb} MiB · ${rec.label})`;
     gpuStatus.classList.add("ok");
-    log(`Initialized WebGPU adapter: ${adapter.name} (${adapter.backend}, ${adapter.device_type}).`);
+    log(
+      `Initialized WebGPU (${adapter.name}, ${adapter.backend}). Auto-selected "${rec.label}" profile.`
+    );
   } catch (err) {
     gpuStatus.textContent = "WebGPU unavailable";
     gpuStatus.classList.add("err");
     log(`WebGPU init failed: ${String(err)}`);
   }
+}
+
+for (const btn of presetButtons) {
+  btn.addEventListener("click", () => {
+    const id = btn.dataset.profile as DeviceProfileId | undefined;
+    if (id && id in DEVICE_PROFILES) {
+      applyProfile(DEVICE_PROFILES[id]);
+      log(`Switched profile to "${DEVICE_PROFILES[id].label}".`);
+    }
+  });
 }
 
 smokeBtn.addEventListener("click", async () => {
@@ -199,51 +273,134 @@ smokeBtn.addEventListener("click", async () => {
   }
 });
 
+cancelSfmBtn.addEventListener("click", () => {
+  if (activeAbort) {
+    activeAbort.abort();
+    activeAbort = null;
+    log("Cancelled active SfM / video job.");
+  }
+});
+
 photosInput.addEventListener("change", async () => {
   const files = photosInput.files;
   if (!files || files.length === 0) return;
 
+  activeAbort?.abort();
+  const controller = new AbortController();
+  activeAbort = controller;
+
   sfmProgressWrap.classList.remove("hidden");
   sfmSummary.classList.add("hidden");
-  sfmStageText.textContent = "Starting in-browser SfM…";
-  sfmPctText.textContent = "0%";
-  sfmProgressBar.style.width = "0%";
+  updateProgress("Starting SfM Web Worker…", 0);
 
   try {
-    log(`Running in-browser SfM on ${files.length} photos…`);
-    // Yield once so progress UI paints before WASM CPU work begins.
-    await new Promise((r) => setTimeout(r, 20));
-
+    log(`Starting SfM Web Worker on ${files.length} photos…`);
     const { trainer: next, sfm } = await GaussianTrainer.createFromPhotos(files, {
-      maxDim: Number(maxDimInput.value) || 512,
-      sfmConfig: {
-        max_image_dim: 800,
-        max_features: 1800,
-      },
-      trainConfig: readConfig(),
-      onProgress: (stage, pct) => {
-        const clamped = Math.round(Math.max(0, Math.min(1, pct)) * 100);
-        sfmStageText.textContent = stage;
-        sfmPctText.textContent = `${clamped}%`;
-        sfmProgressBar.style.width = `${clamped}%`;
-      },
+      maxDim: Number(maxDimInput.value) || activeProfile.trainMaxDim,
+      sfmConfig: activeProfile.sfmConfig,
+      trainConfig: readTrainConfig(),
+      useWorker: true,
+      signal: controller.signal,
+      onProgress: updateProgress,
     });
 
-    lastSfm = sfm;
-    sfmSummaryText.textContent =
-      `SfM OK: ${sfm.stats.registered_images}/${sfm.stats.total_images} cameras · ` +
-      `${sfm.stats.num_points.toLocaleString()} pts · ` +
-      `RMSE ${sfm.stats.mean_reproj_error_px.toFixed(2)} px (${(sfm.stats.elapsed_ms / 1000).toFixed(1)}s)`;
-    sfmSummary.classList.remove("hidden");
-    log(sfmSummaryText.textContent);
-
+    showSfmSummary(sfm);
+    const saved = await saveSfmSessionToOpfs(sfm, `${files.length} photos`);
+    if (saved) {
+      log("Saved SfM session to browser OPFS cache.");
+      await refreshOpfsBanner();
+    }
     await attachTrainer(next, "Reconstructed Photo Scene");
   } catch (err) {
-    log(`Photo SfM pipeline failed: ${String(err)}`);
-    sfmStageText.textContent = "SfM failed (see log)";
+    if (err instanceof DOMException && err.name === "AbortError") {
+      updateProgress("Cancelled", 0);
+    } else {
+      log(`Photo SfM pipeline failed: ${String(err)}`);
+      sfmStageText.textContent = "SfM failed (see log)";
+    }
   } finally {
+    activeAbort = null;
     photosInput.value = "";
   }
+});
+
+videoInput.addEventListener("change", async () => {
+  const file = videoInput.files?.[0];
+  if (!file) return;
+
+  activeAbort?.abort();
+  const controller = new AbortController();
+  activeAbort = controller;
+
+  sfmProgressWrap.classList.remove("hidden");
+  sfmSummary.classList.add("hidden");
+  updateProgress(`Opening video ${file.name}…`, 0);
+
+  try {
+    const targetFrames = Number(videoFramesInput.value) || activeProfile.videoFrames;
+    log(`Extracting ${targetFrames} sharp frames from ${file.name} and running SfM Worker…`);
+
+    const { trainer: next, sfm } = await GaussianTrainer.createFromVideo(file, {
+      video: {
+        targetFrames,
+        maxDim: Math.max(activeProfile.sfmConfig.max_image_dim, Number(maxDimInput.value) || 768),
+        sharpnessCandidates: 3,
+      },
+      maxDim: Number(maxDimInput.value) || activeProfile.trainMaxDim,
+      sfmConfig: activeProfile.sfmConfig,
+      trainConfig: readTrainConfig(),
+      useWorker: true,
+      signal: controller.signal,
+      onProgress: updateProgress,
+    });
+
+    showSfmSummary(sfm);
+    const saved = await saveSfmSessionToOpfs(sfm, file.name);
+    if (saved) {
+      log("Saved video SfM session to browser OPFS cache.");
+      await refreshOpfsBanner();
+    }
+    await attachTrainer(next, `Video: ${file.name}`);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      updateProgress("Cancelled", 0);
+    } else {
+      log(`Video pipeline failed: ${String(err)}`);
+      sfmStageText.textContent = "Video pipeline failed (see log)";
+    }
+  } finally {
+    activeAbort = null;
+    videoInput.value = "";
+  }
+});
+
+restoreOpfsBtn.addEventListener("click", async () => {
+  restoreOpfsBtn.disabled = true;
+  try {
+    log("Restoring cached SfM session from OPFS…");
+    const restored = await loadSfmSessionFromOpfs();
+    if (!restored) {
+      log("No cached OPFS session found.");
+      await refreshOpfsBanner();
+      return;
+    }
+    showSfmSummary(restored.sfm);
+    const next = await GaussianTrainer.createFromSfm(restored.sfm, {
+      maxDim: Number(maxDimInput.value) || activeProfile.trainMaxDim,
+      config: readTrainConfig(),
+    });
+    await attachTrainer(next, `OPFS: ${restored.meta.label}`);
+  } catch (err) {
+    log(`OPFS restore failed: ${String(err)}`);
+  } finally {
+    restoreOpfsBtn.disabled = false;
+  }
+});
+
+clearOpfsBtn.addEventListener("click", async () => {
+  await clearOpfsSession();
+  await refreshOpfsBanner();
+  log("Cleared OPFS session cache.");
 });
 
 downloadColmapBtn.addEventListener("click", () => {
@@ -265,7 +422,7 @@ syntheticBtn.addEventListener("click", async () => {
       numViews: 16,
       width: 256,
       height: 256,
-      config: readConfig(),
+      config: readTrainConfig(),
     });
     await attachTrainer(next, "Synthetic 3D Torus");
   } catch (err) {
@@ -284,8 +441,8 @@ colmapInput.addEventListener("change", async () => {
   try {
     log(`Parsing COLMAP folder (${files.length} files)…`);
     const next = await GaussianTrainer.createFromColmapFiles(files, {
-      maxDim: Number(maxDimInput.value) || 512,
-      config: readConfig(),
+      maxDim: Number(maxDimInput.value) || activeProfile.trainMaxDim,
+      config: readTrainConfig(),
     });
     await attachTrainer(next, "COLMAP dataset");
   } catch (err) {

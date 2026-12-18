@@ -3,14 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>po3dgs-web — Full Photo-to-3DGS Pipeline (Rust WASM + WebGPU)</title>
+    <title>po3dgs-web — Full Video/Photo-to-3DGS Studio (WASM + WebGPU)</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">
         <h1>po3dgs-web</h1>
-        <span class="pill">Phase 2 · Photos → SfM → WebGPU 3DGS</span>
+        <span class="pill">Phase 3 · Video/Photos → Worker SfM → WebGPU 3DGS</span>
       </div>
       <div class="gpu-bar">
         <span id="gpuStatus" class="status-badge">WebGPU: Initializing…</span>
@@ -21,44 +21,72 @@
     <main class="layout">
       <section class="sidebar">
         <div class="card">
-          <h2>1. Load Real Photos or Scene</h2>
+          <div class="card-head">
+            <h2>1. Input &amp; Device Profile</h2>
+            <div class="preset-group" role="group" aria-label="Device profile preset">
+              <button class="preset-btn" data-profile="lite">Lite</button>
+              <button class="preset-btn" data-profile="balanced">Balanced</button>
+              <button class="preset-btn" data-profile="high">High</button>
+            </div>
+          </div>
           <p class="hint">
-            Select <strong>5–40 overlapping photos</strong> (JPG/PNG/WebP) to run in-browser
-            <strong>SfM (SIFT + 5-pt + P3P + BA)</strong> and train 3D Gaussians directly on
-            WebGPU—or load an existing COLMAP folder / synthetic scene.
+            Drop a <strong>video (MP4/MOV/WebM)</strong> or <strong>5–40 overlapping photos</strong>.
+            SfM runs in a dedicated <strong>Web Worker</strong> (non-blocking), caches to
+            <strong>OPFS</strong>, and trains 3DGS live on WebGPU.
           </p>
-          <div class="field-grid">
+
+          <div class="field-grid four">
             <label>
-              <span>Total Steps</span>
-              <input id="totalSteps" type="number" value="800" min="50" max="30000" step="50" />
+              <span>Steps</span>
+              <input id="totalSteps" type="number" value="1200" min="50" max="30000" step="50" />
             </label>
             <label>
               <span>Max Splats</span>
-              <input id="maxSplats" type="number" value="150000" min="2000" max="1000000" step="10000" />
+              <input id="maxSplats" type="number" value="250000" min="2000" max="1000000" step="10000" />
             </label>
             <label>
-              <span>Train Size (px)</span>
-              <input id="maxDim" type="number" value="512" min="128" max="1600" step="64" />
+              <span>Train px</span>
+              <input id="maxDim" type="number" value="768" min="128" max="1600" step="64" />
+            </label>
+            <label>
+              <span>Video Frames</span>
+              <input id="videoFrames" type="number" value="20" min="6" max="60" step="2" />
             </label>
           </div>
+
           <div class="btn-row">
-            <label id="photosLabel" class="btn primary file-btn">
-              Upload Real Photos (Full Pipeline)…
+            <label class="btn primary file-btn">
+              Upload Photos…
               <input id="photosInput" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
+            </label>
+            <label class="btn primary file-btn">
+              Upload Video…
+              <input id="videoInput" type="file" accept="video/*" hidden />
             </label>
           </div>
           <div class="btn-row">
             <label class="btn secondary file-btn">
-              Load COLMAP Folder…
+              Load COLMAP…
               <input id="colmapInput" type="file" webkitdirectory directory multiple hidden />
             </label>
             <button id="syntheticBtn" class="btn secondary">Synthetic Demo</button>
           </div>
 
+          <div id="opfsBanner" class="opfs-banner hidden">
+            <span id="opfsText">Cached SfM session available</span>
+            <div class="opfs-actions">
+              <button id="restoreOpfsBtn" class="link-btn">Restore</button>
+              <button id="clearOpfsBtn" class="link-btn danger-link">Clear</button>
+            </div>
+          </div>
+
           <div id="sfmProgressWrap" class="sfm-progress hidden">
             <div class="progress-head">
-              <span id="sfmStageText">Running SfM…</span>
-              <strong id="sfmPctText">0%</strong>
+              <span id="sfmStageText">Running SfM Worker…</span>
+              <div class="progress-right">
+                <strong id="sfmPctText">0%</strong>
+                <button id="cancelSfmBtn" class="link-btn danger-link">Cancel</button>
+              </div>
             </div>
             <div class="progress-track">
               <div id="sfmProgressBar" class="progress-fill" style="width: 0%"></div>
@@ -121,7 +149,7 @@
 
         <div id="compareGrid" class="canvas-grid">
           <figure class="canvas-panel">
-            <figcaption>Ground Truth (Input Photo)</figcaption>
+            <figcaption>Ground Truth (Input Photo / Frame)</figcaption>
             <canvas id="gtCanvas" width="256" height="256"></canvas>
           </figure>
           <figure class="canvas-panel">
