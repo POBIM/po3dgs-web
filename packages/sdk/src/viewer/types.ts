@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 import type { MapSnapshot } from "../pipeline";
 
-export { createSceneViewer } from "./scene-viewer";
-
 /** Splats as the trainer packs them for a viewer; see `layout` for what one splat holds. */
 export interface SplatCloud {
   count: number;
