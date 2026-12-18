@@ -657,6 +657,143 @@ button:disabled {
   color: var(--muted);
 }
 
+/* ==================== WELCOME PAGE ==================== */
+
+#page-welcome.page {
+  max-width: 960px;
+  gap: 18px;
+}
+
+#page-welcome p,
+#page-welcome h3 {
+  margin: 0;
+}
+
+.welcome-title {
+  font-size: 32px;
+  text-wrap: balance;
+}
+
+.welcome-subtitle {
+  max-width: 68ch;
+  font-size: 15.5px;
+}
+
+.welcome-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.welcome-steps li {
+  display: flex;
+  gap: 12px;
+}
+
+.welcome-steps .section-title {
+  margin-bottom: 4px;
+}
+
+.welcome-needs {
+  max-width: 78ch;
+}
+
+.license-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border: 1.5px solid var(--teal);
+  background: linear-gradient(var(--teal-tint), var(--teal-tint)) var(--surface);
+  padding: 22px;
+}
+
+.license-headline {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.license-rights {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 20px;
+  font-weight: 600;
+}
+
+.license-rights li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+a.btn-subtle {
+  text-decoration: none;
+}
+
+.parts-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.parts-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.parts-table th,
+.parts-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 8px 14px 8px 0;
+  border-top: 1px solid var(--border);
+}
+
+.parts-table thead th {
+  border-top: none;
+  padding-top: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.parts-table tbody th {
+  font-weight: 600;
+}
+
+.parts-table a {
+  color: inherit;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: 3px;
+}
+
+.parts-table a:hover {
+  text-decoration-color: var(--accent);
+}
+
+.parts-table .parts-license {
+  white-space: nowrap;
+  padding-right: 0;
+}
+
+.parts-note {
+  background: var(--surface-2);
+  border-radius: var(--radius-control);
+  padding: 12px 14px;
+}
+
+.parts-note h3 {
+  font-size: 14px;
+  font-weight: 700;
+}
+
 /* ==================== IMPORT PAGE ==================== */
 
 .drop-zone {
@@ -1737,6 +1874,11 @@ button:disabled {
 
   .kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .welcome-steps,
+  .license-rights {
+    grid-template-columns: 1fr;
   }
 
   .gpu-chip {

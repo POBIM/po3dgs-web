@@ -21,7 +21,7 @@ import type { LossPoint } from "./chart";
 import { translate, type I18nKey, type Lang } from "./i18n";
 import { applyTheme, loadPrefs, onSystemThemeChange, savePrefs, type ThemeChoice } from "./theme";
 
-export type PageId = "import" | "settings" | "process" | "result" | "history";
+export type PageId = "welcome" | "import" | "settings" | "process" | "result" | "history";
 export type JobLifecycle =
   | "idle"
   | "sfm"
@@ -151,7 +151,7 @@ const isAbort = (err: unknown) => err instanceof DOMException && err.name === "A
  */
 class StudioSession {
   state: StudioState = {
-    page: "import",
+    page: "welcome",
     lang: "en",
     theme: "system",
     adapter: null,

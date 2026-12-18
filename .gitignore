@@ -6,6 +6,7 @@
 /apps/*/.next
 /apps/*/out
 /apps/web-demo/public/models
+/apps/web-demo/public/licenses
 /.cache
 next-env.d.ts
 *.tsbuildinfo

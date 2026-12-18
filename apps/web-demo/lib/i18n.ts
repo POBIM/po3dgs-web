@@ -30,6 +30,8 @@ const STRINGS = {
   "rail.result.sub": ["ดู / บันทึก", "View / save"],
   "rail.history": ["ประวัติเซสชัน", "History"],
   "rail.history.sub": ["แคช OPFS / กู้คืน", "OPFS cache / restore"],
+  "rail.welcome": ["เกี่ยวกับแอป", "About"],
+  "rail.welcome.sub": ["ใช้ฟรี / สัญญาอนุญาต", "Free to use / licences"],
   "rail.local_note": [
     "ทำงานในเบราว์เซอร์ล้วนด้วย WebGPU + WASM ข้อมูลไม่ออกไปไหน",
     "Runs locally in your browser via WebGPU + WASM; nothing is uploaded",
@@ -44,6 +46,82 @@ const STRINGS = {
   "common.close": ["ปิด", "Close"],
   "common.refresh": ["รีเฟรช", "Refresh"],
   "unit.steps": ["รอบ", "steps"],
+
+  // Welcome page
+  "welcome.eyebrow": ["ฟรีและเปิดซอร์ส", "Free and open source"],
+  "welcome.title": ["เปลี่ยนรูปหรือวิดีโอเป็นโมเดล 3 มิติ", "Turn photos or a video into a 3D model"],
+  "welcome.subtitle": [
+    "PO3DGS Web หาว่าแต่ละภาพถ่ายจากตรงไหน แล้วเทรนโมเดล 3D Gaussian Splatting ให้ ทุกอย่างทำในเบราว์เซอร์นี้ด้วยการ์ดจอของคุณเอง",
+    "PO3DGS Web works out where each photo was taken, then trains a 3D Gaussian Splatting model. It all happens in this browser, on your own graphics card.",
+  ],
+  "welcome.start": ["เลือกรูปหรือวิดีโอ", "Choose photos or a video"],
+  "welcome.demo": ["ลองฉากตัวอย่าง", "Try the demo scene"],
+  "welcome.step.add": ["ใส่รูปหรือวิดีโอ", "Add photos or a video"],
+  "welcome.step.add.text": [
+    "เดินช้าๆ รอบพื้นที่ ให้ภาพซ้อนทับกันเยอะๆ",
+    "Walk slowly around the place, so that the pictures overlap.",
+  ],
+  "welcome.step.place": ["วางตำแหน่งกล้อง", "Place the cameras"],
+  "welcome.step.place.text": [
+    "จับคู่จุดเดียวกันระหว่างภาพ เพื่อหาว่าแต่ละภาพถ่ายจากตรงไหน",
+    "The same points found in several photos show where each one was taken.",
+  ],
+  "welcome.step.train": ["เทรนโมเดล", "Train the model"],
+  "welcome.step.train.text": [
+    "ดูโมเดลคมขึ้นเรื่อยๆ เทียบกับภาพจริง แล้วดาวน์โหลดเป็นไฟล์ .ply",
+    "Watch it get sharper, compare it with your photos and download a .ply file.",
+  ],
+  "welcome.needs": [
+    "ไฟล์ของคุณอยู่ในเครื่องนี้ ไม่มีการอัปโหลด ใช้ได้กับ Chrome และ Edge บนคอมพิวเตอร์ที่มี WebGPU ครั้งแรกจะดาวน์โหลดโมเดลจับคู่ภาพประมาณ {0} MB",
+    "Your files stay on this computer; nothing is uploaded. Works in Chrome and Edge on computers with WebGPU. The first run downloads about {0} MB of matching models.",
+  ],
+
+  "license.title": ["ใช้ฟรี รวมถึงงานเชิงพาณิชย์", "Free to use, also for commercial work"],
+  "license.text": [
+    "PO3DGS Web เป็นโอเพนซอร์สภายใต้สัญญาอนุญาต MIT และ Apache 2.0 ไม่มีค่าใช้จ่าย ไม่ต้องสมัครสมาชิก ไม่มีลายน้ำ",
+    "PO3DGS Web is open source under the MIT and Apache 2.0 licences. There is no fee, no account and no watermark.",
+  ],
+  "license.can.use": ["ใช้งานส่วนตัวหรือในองค์กร", "Use it at home or at work"],
+  "license.can.sell": ["รับงานและขายผลงานที่ทำจากแอปนี้", "Sell the work you make with it"],
+  "license.can.change": ["แก้ไขโค้ดและต่อยอด", "Change the code and build on it"],
+  "license.can.share": ["แจกจ่ายต่อ หรือใส่ในผลิตภัณฑ์ของคุณ", "Share it or put it in your product"],
+  "license.yours": [
+    "รูปของคุณและโมเดลที่สร้างได้เป็นของคุณ เราไม่อ้างสิทธิ์ใดๆ",
+    "Your photos and the models you make are yours. We claim no rights to them.",
+  ],
+  "license.keep": [
+    "ถ้านำโค้ดไปแจกจ่ายต่อ ให้คงข้อความสัญญาอนุญาตไว้ด้วย ซอฟต์แวร์นี้ให้ใช้ตามสภาพ ไม่มีการรับประกัน",
+    "If you pass the code on, keep its licence notices with it. The software comes as it is, without a warranty.",
+  ],
+  "license.source": ["ซอร์สโค้ดบน GitHub ↗", "Source code on GitHub ↗"],
+  "license.details": ["ไฟล์ไหนใช้สัญญาอนุญาตใด ↗", "Which file has which licence ↗"],
+
+  "parts.title": ["ข้างในมีอะไรของใครบ้าง", "What is inside, and who made it"],
+  "parts.text": [
+    "ส่วนเหล่านี้เป็นผลงานของผู้อื่น แต่ละส่วนใช้สัญญาอนุญาตของตัวเอง และทุกฉบับอนุญาตให้ใช้ฟรี รวมถึงเชิงพาณิชย์",
+    "Others made these parts. Each keeps its own licence, and every one of those licences allows free use, also commercially.",
+  ],
+  "parts.name": ["ส่วน", "Part"],
+  "parts.does": ["ทำหน้าที่", "What it does here"],
+  "parts.license": ["สัญญาอนุญาต", "Licence"],
+  "welcome.part.loma": ["โมเดล AI ที่หาและจับคู่จุดระหว่างภาพ", "AI models that find and match points between photos"],
+  "welcome.part.lightglue": ["โครงสร้างที่ตัวจับคู่ของ LoMa ต่อยอดมา", "The design that LoMa's matcher builds on"],
+  "welcome.part.brush": ["ส่วนเรนเดอร์และเทรน splat ที่เรานำมาดัดแปลง", "Rendering and training code for splats, which we adapted"],
+  "welcome.part.burn": ["คำนวณบนการ์ดจอผ่าน WebGPU", "Computing on the graphics card through WebGPU"],
+  "welcome.part.onnx": ["รันโมเดล AI ในเบราว์เซอร์", "Runs the AI models in the browser"],
+  "welcome.part.twist": ["คำนวณตำแหน่งกล้องจากจุดสามจุด", "Works out a camera's position from three points"],
+  "welcome.part.next": ["หน้าจอของแอป", "The app's pages"],
+  "welcome.part.font": ["ฟอนต์ไทยและอังกฤษ", "The Thai and Latin font"],
+  "parts.loma.title": ["เรื่องที่ควรรู้เกี่ยวกับโมเดล LoMa", "Worth knowing about the LoMa models"],
+  "parts.loma.text": [
+    "ผู้พัฒนาเผยแพร่ LoMa ภายใต้ MIT และมีรุ่นแยกต่างหากที่เทรนด้วยชุดข้อมูลที่อนุญาตเชิงพาณิชย์เท่านั้น รุ่นเล็ก B128 ที่ใช้ในแอปนี้ไม่ใช่รุ่นนั้น ถ้างานของคุณต้องการหลักประกันเรื่องข้อมูลที่ใช้เทรน ควรสอบถามผู้พัฒนาก่อน",
+    "Its authors publish LoMa under MIT. They also offer separate versions trained only on commercially licensed datasets, and the small B128 version used here is not one of those. If your work needs a guarantee about the training data, ask the authors first.",
+  ],
+  "parts.summary": [
+    "หน้านี้เป็นบทสรุป ให้ถือข้อความในสัญญาอนุญาตแต่ละฉบับเป็นหลัก ไฟล์ด้านล่างรวมข้อความเต็มของทุกส่วน รวมถึงไลบรารีเล็กๆ ที่ไม่ได้อยู่ในตาราง และที่อยู่ของซอร์สโค้ด",
+    "This page is a summary; the licence texts are what counts. The file below has the full text for every part, including the small libraries not listed here, and where to find their source code.",
+  ],
+  "parts.all": ["เปิดข้อความสัญญาอนุญาตทั้งหมด ↗", "Open all licence texts ↗"],
 
   // Import page
   "import.eyebrow": ["ขั้นที่ 1", "Step 1"],

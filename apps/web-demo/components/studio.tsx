@@ -8,6 +8,7 @@ import { ImportPage } from "./import-page";
 import { ProcessPage } from "./process-page";
 import { ResultPage } from "./result-page";
 import { SettingsPage } from "./settings-page";
+import { WelcomePage } from "./welcome-page";
 
 const PAGES: Record<PageId, ComponentType> = {
   import: ImportPage,
@@ -15,6 +16,7 @@ const PAGES: Record<PageId, ComponentType> = {
   process: ProcessPage,
   result: ResultPage,
   history: HistoryPage,
+  welcome: WelcomePage,
 };
 
 const STEPS: PageId[] = ["import", "settings", "process", "result"];
@@ -125,6 +127,7 @@ function Rail() {
         ))}
         <hr className="rail-sep" />
         <RailItem page="history" mark="⟲" dot={cached} />
+        <RailItem page="welcome" mark="i" />
       </nav>
       <div className="rail-footer">
         <button
@@ -153,7 +156,7 @@ function RailItem({ page, mark, dot = false }: { page: PageId; mark: string; dot
       aria-current={active ? "page" : undefined}
       onClick={() => studio.navigate(page)}
     >
-      <span className={`rail-mark${page === "history" ? " rail-mark-icon" : ""}`}>{done && !active ? "✓" : mark}</span>
+      <span className={`rail-mark${STEPS.includes(page) ? "" : " rail-mark-icon"}`}>{done && !active ? "✓" : mark}</span>
       <span className="rail-text">
         <span className="rail-title">
           {t(`rail.${page}`)}

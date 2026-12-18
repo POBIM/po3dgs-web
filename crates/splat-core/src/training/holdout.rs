@@ -106,6 +106,13 @@ pub(crate) async fn score(
     Ok(rows)
 }
 
+/// Scores finished `splats` on `views`, for models trained elsewhere or at another photo size.
+pub async fn score_views(splats: &Splats, views: &[View]) -> Result<serde_json::Value> {
+    let rows = score(splats, &views.iter().collect::<Vec<_>>(), |image, _| image).await?;
+    Ok(json!({"views": rows.len(), "psnr": mean(&rows, "psnr"), "psnr_aligned": mean(&rows, "psnr_aligned"),
+        "ssim_aligned": mean(&rows, "ssim_aligned"), "rows": rows}))
+}
+
 pub(crate) fn mean(rows: &[serde_json::Value], key: &str) -> Option<f64> {
     let values: Vec<f64> = rows.iter().filter_map(|r| r[key].as_f64()).collect();
     (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
