@@ -1,6 +1,12 @@
 # po3dgs-web
 
-Open-source **Photo-to-3D Gaussian Splatting** full pipeline in **Rust → WebAssembly + WebGPU**, callable from **TypeScript** so **both Structure-from-Motion (SfM) and 3DGS training** run directly in the browser on any machine with WebGPU (macOS, Windows, Linux — zero CUDA, Metal, Python, or COLMAP install required).
+[![CI](https://github.com/POBIM/po3dgs-web/actions/workflows/ci.yml/badge.svg)](https://github.com/POBIM/po3dgs-web/actions/workflows/ci.yml)
+[![Deploy GitHub Pages](https://github.com/POBIM/po3dgs-web/actions/workflows/pages.yml/badge.svg)](https://pobim.github.io/po3dgs-web/)
+
+Open-source **Photo/Video-to-3D Gaussian Splatting** full pipeline in **Rust → WebAssembly + WebGPU**, callable from **TypeScript** so **both Structure-from-Motion (SfM) and 3DGS training** run directly in the browser on any machine with WebGPU (macOS, Windows, Linux — zero CUDA, Metal, Python, or COLMAP install required).
+
+- **Live WebGPU Studio**: https://pobim.github.io/po3dgs-web/
+- **Repository**: https://github.com/POBIM/po3dgs-web
 
 > **Status: Phase 3 (Full Browser Studio)** — Upload a **video (MP4/MOV/WebM)** or **overlapping photos (JPG/PNG/WebP)** directly in the browser → sharpness-aware frame sampling → non-blocking **Dedicated SfM Web Worker** (`sfm-wasm`: multi-scale SIFT-128 + 5-point RANSAC + Lambda-Twist P3P + Schur LM BA) → automatic **OPFS session cache/resume** → auto GPU presets (`Lite` / `Balanced` / `High`) → live WebGPU 3DGS training (`splat-wasm`) → interactive 3D orbit preview & binary `.ply` / COLMAP `.bin` export.
 
