@@ -98,7 +98,8 @@ pub fn radix_argsort_counted(
             // so we allocate `num_reduce_wgs_count` slots (rounded up to a
             // BLOCK_SIZE boundary so the final chunk's load/store can be gated
             // by a simple `< num_reduce_wgs` check).
-            let reduced_buf_size = num_reduce_wgs_count.div_ceil(BLOCK_SIZE).max(1) * BLOCK_SIZE;
+            let max_chunks = num_reduce_wgs_count.div_ceil(BLOCK_SIZE).max(1);
+            let reduced_buf_size = max_chunks * BLOCK_SIZE;
             let reduced_buf = create_tensor([reduced_buf_size as usize], &device, DType::I32);
 
             kernels::sort_reduce_kernel::launch(
@@ -115,6 +116,7 @@ pub fn radix_argsort_counted(
                 cube_dim,
                 num_keys_buf.clone().into_tensor_arg(),
                 reduced_buf.clone().into_tensor_arg(),
+                max_chunks,
             );
 
             kernels::sort_scan_add_kernel::launch(

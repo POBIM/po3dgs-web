@@ -1099,6 +1099,9 @@ mod tests {
 pub static PIXEL_BACKWARD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub(crate) fn pixel_backward() -> bool {
+    if cfg!(target_family = "wasm") {
+        return false;
+    }
     use std::sync::atomic::Ordering;
     let mut v = PIXEL_BACKWARD.load(Ordering::Relaxed);
     if v == 0 {

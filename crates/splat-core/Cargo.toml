@@ -32,6 +32,7 @@ wgpu.workspace = true
 burn-wgpu = { workspace = true, features = ["metal"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+burn-wgpu = { workspace = true, features = ["webgpu"] }
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }

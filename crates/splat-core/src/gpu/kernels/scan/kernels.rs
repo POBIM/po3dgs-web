@@ -21,55 +21,36 @@ pub const BLOCK_SIZE_USIZE: usize = BLOCK_SIZE as usize;
 /// need this raised.
 pub const MAX_PLANES: usize = 32;
 
-/// Exclusive prefix sum of `value` over the whole cube. Returns the exclusive
-/// prefix for this thread and the cube total (uniform across the cube).
+/// Exclusive prefix sum of `value` over the whole cube (`WG = 256` threads).
+/// Returns `(exclusive_prefix, cube_total)`.
 ///
-/// Plane-scan first, then one plane scans the per-plane totals, with a serial
-/// fallback when there are more planes than one plane has lanes. Uses shared
-/// memory internally, so a caller running this in a loop must `sync_cube()`
-/// between calls to keep one call's reads ahead of the next call's writes.
+/// Uses pure shared-memory Hillis-Steele scan with uniform `sync_cube()` barriers
+/// and zero subgroup (`plane_*`) instructions so it validates on every WebGPU browser
+/// and driver without requiring the `subgroups` extension.
 #[cube]
 pub fn cube_exclusive_sum(value: u32) -> (u32, u32) {
-    let mut partials = Shared::new_slice(MAX_PLANES);
-    let mut total_shared = Shared::new_slice(1usize);
-
-    let plane_id = UNIT_POS / PLANE_DIM;
-    let num_planes = CUBE_DIM / PLANE_DIM;
-
-    let plane_inclusive = plane_inclusive_sum(value);
-    if UNIT_POS_PLANE == PLANE_DIM - 1u32 {
-        partials[plane_id as usize] = plane_inclusive;
-    }
+    let mut buf = Shared::<[u32]>::new_slice(WG as usize);
+    let tid = UNIT_POS;
+    buf[tid as usize] = value;
     sync_cube();
 
-    if num_planes <= PLANE_DIM {
-        let v = select(
-            UNIT_POS_PLANE < num_planes,
-            partials[UNIT_POS_PLANE as usize],
-            0u32,
-        );
-        let scanned = plane_exclusive_sum(v);
-        if plane_id == 0u32 {
-            if UNIT_POS_PLANE < num_planes {
-                partials[UNIT_POS_PLANE as usize] = scanned;
-            }
-            if UNIT_POS_PLANE == num_planes - 1u32 {
-                total_shared[0_usize] = scanned + v;
-            }
-        }
-    } else if UNIT_POS == 0u32 {
-        let mut acc = 0u32;
-        for i in 0u32..num_planes {
-            let v = partials[i as usize];
-            partials[i as usize] = acc;
-            acc += v;
-        }
-        total_shared[0_usize] = acc;
+    let mut offset = 1u32;
+    while offset < WG {
+        let add = if tid >= offset {
+            buf[(tid - offset) as usize]
+        } else {
+            0u32
+        };
+        sync_cube();
+        buf[tid as usize] += add;
+        sync_cube();
+        offset <<= 1u32;
     }
-    sync_cube();
 
-    let exclusive = partials[plane_id as usize] + plane_inclusive - value;
-    (exclusive, total_shared[0_usize])
+    let inclusive = buf[tid as usize];
+    let total = buf[(WG - 1u32) as usize];
+    sync_cube();
+    (inclusive - value, total)
 }
 
 /// Sum of `value` over the whole cube, returned to every thread.

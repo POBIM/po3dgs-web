@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Modified by POSplats; see NOTICE.
+// Modified by POSplats / po3dgs-web (WGSL-uniform barriers, subgroup-free); see NOTICE.
 use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::frontend::CompilationArg;
@@ -17,7 +17,11 @@ pub const BIN_COUNT_USIZE: usize = BIN_COUNT as usize;
 #[cube]
 #[allow(clippy::manual_div_ceil)]
 fn div_ceil(a: u32, b: u32) -> u32 {
-    (a + b - 1u32) / b
+    if a == 0u32 {
+        0u32
+    } else {
+        (a + b - 1u32) / b
+    }
 }
 
 #[cube(launch)]
@@ -28,13 +32,9 @@ pub fn sort_count_kernel(
     shift: u32,
 ) {
     let num_keys = num_keys_arr[0];
-
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
     let group_id = CUBE_POS as u32;
-
-    if group_id >= num_wgs {
-        terminate!();
-    }
+    let active = group_id < num_wgs;
 
     let histogram = Shared::<[Atomic<u32>]>::new_slice(BIN_COUNT_USIZE);
     if UNIT_POS < BIN_COUNT {
@@ -42,20 +42,23 @@ pub fn sort_count_kernel(
     }
     sync_cube();
 
-    let wg_block_start = BLOCK_SIZE * group_id;
-    let mut data_index = wg_block_start + UNIT_POS;
+    if active {
+        let wg_block_start = BLOCK_SIZE * group_id;
+        let mut data_index = wg_block_start + UNIT_POS;
 
-    for _ in 0u32..ELEMENTS_PER_THREAD {
-        if data_index < num_keys {
-            let local_key = (src[data_index as usize] >> shift) & 0xfu32;
-            Atomic::fetch_add(&histogram[local_key as usize], 1u32);
+        for _ in 0u32..ELEMENTS_PER_THREAD {
+            if data_index < num_keys {
+                let local_key = (src[data_index as usize] >> shift) & 0xfu32;
+                Atomic::fetch_add(&histogram[local_key as usize], 1u32);
+            }
+            data_index += WG;
         }
-        data_index += WG;
     }
     sync_cube();
-    if UNIT_POS < BIN_COUNT {
-        let nw = div_ceil(num_keys, BLOCK_SIZE);
-        counts[(UNIT_POS * nw + group_id) as usize] = Atomic::load(&histogram[UNIT_POS as usize]);
+
+    if active && UNIT_POS < BIN_COUNT {
+        counts[(UNIT_POS * num_wgs + group_id) as usize] =
+            Atomic::load(&histogram[UNIT_POS as usize]);
     }
 }
 
@@ -70,32 +73,35 @@ pub fn sort_reduce_kernel(
     let num_reduce_wgs = BIN_COUNT * div_ceil(num_wgs, BLOCK_SIZE);
 
     let group_id = CUBE_POS as u32;
-    if group_id >= num_reduce_wgs {
-        terminate!();
-    }
-
-    let num_reduce_wg_per_bin = num_reduce_wgs / BIN_COUNT;
-    let bin_id = group_id / num_reduce_wg_per_bin;
-
-    let bin_offset = bin_id * num_wgs;
-    let base_index = (group_id % num_reduce_wg_per_bin) * BLOCK_SIZE;
+    let active = group_id < num_reduce_wgs;
 
     let mut sum = 0u32;
-    for i in 0u32..ELEMENTS_PER_THREAD {
-        let data_index = base_index + i * WG + UNIT_POS;
-        if data_index < num_wgs {
-            sum += counts[(bin_offset + data_index) as usize];
+    if active {
+        let num_reduce_wg_per_bin = max(num_reduce_wgs / BIN_COUNT, 1u32);
+        let bin_id = group_id / num_reduce_wg_per_bin;
+        let bin_offset = bin_id * num_wgs;
+        let base_index = (group_id % num_reduce_wg_per_bin) * BLOCK_SIZE;
+
+        for i in 0u32..ELEMENTS_PER_THREAD {
+            let data_index = base_index + i * WG + UNIT_POS;
+            if data_index < num_wgs {
+                sum += counts[(bin_offset + data_index) as usize];
+            }
         }
     }
 
     let total = cube_sum(sum);
-    if UNIT_POS == 0u32 {
+    if active && UNIT_POS == 0u32 {
         reduced[group_id as usize] = total;
     }
 }
 
 #[cube(launch)]
-pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
+pub fn sort_scan_kernel(
+    num_keys_arr: &Tensor<u32>,
+    reduced: &mut Tensor<u32>,
+    max_chunks: u32,
+) {
     let num_keys = num_keys_arr[0];
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
     let num_reduce_wgs = BIN_COUNT * div_ceil(num_wgs, BLOCK_SIZE);
@@ -103,8 +109,8 @@ pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
     let mut lds = Shared::new_slice((WG * ELEMENTS_PER_THREAD) as usize);
 
     let mut carry = 0u32;
-    let mut chunk_start = 0u32;
-    while chunk_start < num_reduce_wgs {
+    for chunk_idx in 0u32..max_chunks {
+        let chunk_start = chunk_idx * BLOCK_SIZE;
         for i in 0u32..ELEMENTS_PER_THREAD {
             let lin = i * WG + UNIT_POS;
             let data_index = chunk_start + lin;
@@ -126,11 +132,9 @@ pub fn sort_scan_kernel(num_keys_arr: &Tensor<u32>, reduced: &mut Tensor<u32>) {
                 reduced[data_index as usize] = lds[lds_index(lin) as usize];
             }
         }
-        // Also orders this chunk's scan reads ahead of the next chunk's writes.
         sync_cube();
 
         carry += chunk_total;
-        chunk_start += BLOCK_SIZE;
     }
 }
 
@@ -145,11 +149,9 @@ pub fn sort_scan_add_kernel(
     let num_reduce_wgs = BIN_COUNT * div_ceil(num_wgs, BLOCK_SIZE);
 
     let group_id = CUBE_POS as u32;
-    if group_id >= num_reduce_wgs {
-        terminate!();
-    }
+    let active = group_id < num_reduce_wgs;
 
-    let num_reduce_wg_per_bin = num_reduce_wgs / BIN_COUNT;
+    let num_reduce_wg_per_bin = max(num_reduce_wgs / BIN_COUNT, 1u32);
     let bin_id = group_id / num_reduce_wg_per_bin;
     let bin_offset = bin_id * num_wgs;
     let base_index = (group_id % num_reduce_wg_per_bin) * ELEMENTS_PER_THREAD * WG;
@@ -159,24 +161,29 @@ pub fn sort_scan_add_kernel(
     for i in 0u32..ELEMENTS_PER_THREAD {
         let lin = i * WG + UNIT_POS;
         let data_index = base_index + lin;
-        // Gate explicitly so a stray OOB read is impossible regardless of
-        // whether the backend implements robust-access clamping.
         let mut v = 0u32;
-        if data_index < num_wgs {
+        if active && data_index < num_wgs {
             v = counts[(bin_offset + data_index) as usize];
         }
         lds[lds_index(lin) as usize] = v;
     }
     sync_cube();
 
-    block_scan(&mut lds, reduced[group_id as usize], false);
+    let base_val = if active {
+        reduced[group_id as usize]
+    } else {
+        0u32
+    };
+    block_scan(&mut lds, base_val, false);
     sync_cube();
 
-    for i in 0u32..ELEMENTS_PER_THREAD {
-        let lin = i * WG + UNIT_POS;
-        let data_index = base_index + lin;
-        if data_index < num_wgs {
-            counts[(bin_offset + data_index) as usize] = lds[lds_index(lin) as usize];
+    if active {
+        for i in 0u32..ELEMENTS_PER_THREAD {
+            let lin = i * WG + UNIT_POS;
+            let data_index = base_index + lin;
+            if data_index < num_wgs {
+                counts[(bin_offset + data_index) as usize] = lds[lds_index(lin) as usize];
+            }
         }
     }
 }
@@ -195,11 +202,7 @@ pub fn sort_scatter_kernel(
     let num_wgs = div_ceil(num_keys, BLOCK_SIZE);
 
     let group_id = CUBE_POS as u32;
-    if group_id >= num_wgs {
-        terminate!();
-    }
-
-    let subgroup_id = UNIT_POS / PLANE_DIM;
+    let active = group_id < num_wgs;
 
     let mut lds_keys = Shared::new_slice(WG_USIZE);
     let mut lds_values = Shared::new_slice(WG_USIZE);
@@ -208,12 +211,18 @@ pub fn sort_scatter_kernel(
     let local_histogram = Shared::<[Atomic<u32>]>::new_slice(BIN_COUNT_USIZE);
 
     if UNIT_POS < BIN_COUNT {
-        bin_offset_cache[UNIT_POS as usize] = counts[(UNIT_POS * num_wgs + group_id) as usize];
+        bin_offset_cache[UNIT_POS as usize] = if active {
+            counts[(UNIT_POS * num_wgs + group_id) as usize]
+        } else {
+            0u32
+        };
     }
     sync_cube();
+
     let wg_block_start = BLOCK_SIZE * group_id;
     let block_index = wg_block_start + UNIT_POS;
     let mut data_index = block_index;
+
     for _ in 0u32..ELEMENTS_PER_THREAD {
         if UNIT_POS < BIN_COUNT {
             Atomic::store(&local_histogram[UNIT_POS as usize], 0u32);
@@ -222,7 +231,7 @@ pub fn sort_scatter_kernel(
         let mut local_key = 0xFFFFFFFFu32;
         let mut local_value = 0u32;
 
-        if data_index < num_keys {
+        if active && data_index < num_keys {
             local_key = src[data_index as usize];
             local_value = values[data_index as usize];
         }
@@ -233,7 +242,6 @@ pub fn sort_scatter_kernel(
             let bit_key = (key_index >> bit_shift) & 3u32;
             let packed_input = 1u32 << (bit_key * 8u32);
 
-            // The packed per-bit-pair counters scan as plain u32 adds.
             let (exclusive_at_thread, total) = cube_exclusive_sum(packed_input);
             let bin_offsets = (total << 8u32) + (total << 16u32) + (total << 24u32);
             let local_sum = bin_offsets + exclusive_at_thread;
@@ -244,6 +252,7 @@ pub fn sort_scatter_kernel(
             sync_cube();
             local_key = lds_keys[UNIT_POS as usize];
             local_value = lds_values[UNIT_POS as usize];
+            sync_cube();
 
             bit_shift += 2u32;
         }
@@ -252,17 +261,8 @@ pub fn sort_scatter_kernel(
         Atomic::fetch_add(&local_histogram[key_index as usize], 1u32);
         sync_cube();
 
-        if PLANE_DIM >= BIN_COUNT {
-            let v = select(
-                UNIT_POS_PLANE < BIN_COUNT,
-                Atomic::load(&local_histogram[UNIT_POS_PLANE as usize]),
-                0u32,
-            );
-            let inclusive = plane_inclusive_sum(v);
-            if subgroup_id == 0u32 && UNIT_POS_PLANE < BIN_COUNT {
-                lds_scratch[UNIT_POS_PLANE as usize] = inclusive;
-            }
-        } else if UNIT_POS == 0u32 {
+        // 16-bin prefix sum on thread 0 (subgroup-free, 100% WGSL uniform).
+        if UNIT_POS == 0u32 {
             let mut acc = 0u32;
             for b in 0u32..BIN_COUNT {
                 acc += Atomic::load(&local_histogram[b as usize]);
@@ -270,16 +270,20 @@ pub fn sort_scatter_kernel(
             }
         }
         sync_cube();
+
         let global_offset = bin_offset_cache[key_index as usize];
         sync_cube();
-        let mut local_offset = UNIT_POS;
-        if key_index > 0u32 {
-            local_offset -= lds_scratch[(key_index - 1u32) as usize];
-        }
-        let total_offset = global_offset + local_offset;
-        if total_offset < num_keys {
-            out[total_offset as usize] = local_key;
-            out_values[total_offset as usize] = local_value;
+
+        if active {
+            let mut local_offset = UNIT_POS;
+            if key_index > 0u32 {
+                local_offset -= lds_scratch[(key_index - 1u32) as usize];
+            }
+            let total_offset = global_offset + local_offset;
+            if total_offset < num_keys {
+                out[total_offset as usize] = local_key;
+                out_values[total_offset as usize] = local_value;
+            }
         }
         if UNIT_POS < BIN_COUNT {
             bin_offset_cache[UNIT_POS as usize] +=
