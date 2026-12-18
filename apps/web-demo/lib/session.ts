@@ -389,7 +389,10 @@ class StudioSession {
       const options = {
         maxDim,
         trainConfig,
-        sfm: { lomaModelUrl: new URL("models/loma/", document.baseURI).href },
+        sfm: {
+          lomaModelUrl: new URL("models/loma/", document.baseURI).href,
+          denseFeatures: DEVICE_PROFILES[this.state.profile].denseFeatures,
+        },
         signal,
         onProgress: (stage: string, progress: number) => {
           if (signal.aborted) return;

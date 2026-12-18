@@ -47,7 +47,7 @@ Training needs 10 storage buffers per shader, which Chrome and Edge offer on des
 
 ### Camera placement
 
-`pomap-core` is the mapper of the desktop app with the same settings: pair planning, geometric verification, focal length search, a coarse pass over all photos and a second pass with the pairs found around the placed cameras. It runs on one thread, because static hosts such as GitHub Pages cannot send the headers that shared memory needs. Not in the browser version yet: masks for moving people, the desktop's extra dense pairs and point completion, and 360 degree cameras.
+`pomap-core` is the mapper of the desktop app with the same settings: pair planning, geometric verification, focal length search, a coarse pass over all photos and a second pass with the pairs found around the placed cameras. With the cameras final, up to 16,384 features per photo are matched along the epipolar lines on the GPU and become extra points, as the desktop app does. The mapper runs on one thread, because static hosts such as GitHub Pages cannot send the headers that shared memory needs. Not in the browser version yet: masks for moving people, the desktop's extra dense pairs, and 360 degree cameras.
 
 ## Prerequisites
 

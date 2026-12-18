@@ -655,6 +655,10 @@
         "source": "POMap/src/coarse_to_fine.rs"
       },
       {
+        "file": "crates/pomap-core/src/completion.rs",
+        "source": "POMap/src/completion.rs"
+      },
+      {
         "file": "crates/pomap-core/src/consistency.rs",
         "source": "POMap/src/consistency.rs"
       },
@@ -741,6 +745,10 @@
       {
         "file": "packages/sdk/src/loma/",
         "source": "POMap/src/loma.rs"
+      },
+      {
+        "file": "packages/sdk/src/sfm/guided.ts",
+        "source": "POMap/shaders/guided_loma.wgsl, src/guided.rs"
       },
       {
         "file": "tools/loma-bench/convert.py",

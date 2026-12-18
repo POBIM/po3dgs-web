@@ -236,6 +236,52 @@ fn a_capture_without_a_known_focal_length_is_reconstructed_and_exported() {
     }
 }
 
+/// The mapper gets a third of the points and completion adds the others where they belong.
+#[test]
+fn completion_adds_the_points_the_mapper_was_not_given() {
+    let _shared = STOPPING.read().unwrap_or_else(|e| e.into_inner());
+    let c = capture();
+    let some = |view: &[(usize, [f64; 2])]| -> Vec<_> { view.iter().filter(|(id, _)| id % 3 == 0).copied().collect() };
+    let sparse = Capture { poses: c.poses.clone(), views: c.views.iter().map(|v| some(v)).collect() };
+    let mut session = Session::new(Options::default()).unwrap();
+    for (i, view) in sparse.views.iter().enumerate() {
+        add(&mut session, i, view, Some(950.)).unwrap();
+        let keypoints: Vec<f32> = c.views[i].iter().flat_map(|(_, p)| p.map(|v| v as f32)).collect();
+        session.add_dense_keypoints(i, &keypoints, &vec![100; c.views[i].len() * 3]).unwrap();
+        assert!(session.add_dense_keypoints(i, &[1080., 5.], &[0; 3]).is_err(), "outside the photo");
+    }
+    let pairs = session.plan_pairs().unwrap();
+    feed(&mut session, &sparse, &pairs);
+    session.reconstruct(quiet).unwrap();
+    let fine = session.plan_fine_pairs().unwrap();
+    feed(&mut session, &sparse, &fine);
+    session.refine(quiet).unwrap();
+    let before = session.stats().unwrap();
+    let cameras = session.export(Lens::Original).unwrap().cameras;
+
+    let pairs = session.plan_completion().unwrap();
+    assert!(pairs.len() >= CAMERAS - 1);
+    for &[a, b] in &pairs {
+        let (m, _) = matches(&c.views[a], &c.views[b]);
+        // The geometry handed to the matcher fits the features that belong together.
+        let (ra, rb, g) = (session.completion_rays(a).unwrap(), session.completion_rays(b).unwrap(), session.completion_geometry(a, b).unwrap());
+        for pair in m.chunks(2) {
+            let (x, y) = (&ra[4 * pair[0] as usize..][..3], &rb[4 * pair[1] as usize..][..3]);
+            let line: Vec<f32> = (0..3).map(|r| (0..3).map(|k| g[4 * r + k] * x[k]).sum()).collect();
+            let miss: f32 = (0..3).map(|k| line[k] * y[k]).sum();
+            assert!(miss.abs() < 0.004, "{miss}");
+        }
+        session.add_completion_matches(a, b, &m, &vec![0.1; m.len() / 2]).unwrap();
+    }
+    let report = session.complete().unwrap();
+    let after = session.stats().unwrap();
+    assert_eq!(after.num_points, before.num_points + report.added);
+    assert!(before.num_points <= POINTS / 3 && after.num_points > POINTS * 8 / 10, "{} -> {}", before.num_points, after.num_points);
+    assert!(after.mean_reproj_error_px < 0.3, "{}", after.mean_reproj_error_px);
+    assert_eq!(session.export(Lens::Original).unwrap().cameras, cameras, "cameras stay");
+    session.export(Lens::Undistorted).unwrap();
+}
+
 #[test]
 fn features_and_matches_may_come_in_any_order_and_bad_ones_are_dropped() {
     let _shared = STOPPING.read().unwrap_or_else(|e| e.into_inner());

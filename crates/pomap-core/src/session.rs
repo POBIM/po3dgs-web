@@ -9,15 +9,19 @@
 //! 3. [`Session::reconstruct`]: focal calibration, mapping and pixel bundle adjustment.
 //! 4. [`Session::plan_fine_pairs`], then [`Session::add_matches`] for each of those pairs.
 //! 5. [`Session::refine`]: mapping again with all pairs, from the coarse poses.
-//! 6. [`Session::export`], [`Session::cameras`] and [`Session::stats`].
+//! 6. Optional, for many more points: [`Session::add_dense_keypoints`] (at any time before),
+//!    [`Session::plan_completion`], matching along the epipolar lines that
+//!    [`Session::completion_geometry`] gives, [`Session::add_completion_matches`] and
+//!    [`Session::complete`].
+//! 7. [`Session::export`], [`Session::cameras`] and [`Session::stats`].
 //!
-//! The desktop goes on after step 5 with dense pairs (12288 features for two pairs a camera) and
-//! point completion (16384 features). Both only add points. They belong between
-//! [`Session::plan_fine_pairs`] and [`Session::refine`] (dense pairs replace the fine pairs they
-//! repeat, see `coarse_to_fine::refine`) and after it (completion keeps the cameras fixed).
+//! The desktop also matches dense pairs (12288 features for two pairs a camera) between
+//! [`Session::plan_fine_pairs`] and [`Session::refine`], where they replace the fine pairs they
+//! repeat, see `coarse_to_fine::refine`. They are missing here; they only add points.
 use crate::{
     ba, coarse_to_fine, colmap, events,
     coarse_to_fine::Planner,
+    completion::{self, Edges, Keypoint},
     features::{Feature, MapFeature, STOP, descriptor_from_f32},
     focal,
     geometry::{self, Pose},
@@ -126,11 +130,12 @@ pub struct StageTimes {
     pub plan_fine: f64,
     pub verify_fine: f64,
     pub refine: f64,
+    pub complete: f64,
 }
 
 impl StageTimes {
     fn total(&self) -> f64 {
-        self.plan + self.verify + self.reconstruct + self.plan_fine + self.verify_fine + self.refine
+        self.plan + self.verify + self.reconstruct + self.plan_fine + self.verify_fine + self.refine + self.complete
     }
 }
 
@@ -174,6 +179,7 @@ enum Step {
     Coarse,
     FinePairs,
     Fine,
+    Completion,
 }
 
 pub struct Session {
@@ -193,6 +199,10 @@ pub struct Session {
     priors: BTreeMap<[u32; 2], Pose>,
     fine_pairs: BTreeMap<[u32; 2], Pair>,
     fine: Option<Solved>,
+    /// Features that only completion uses, per frame.
+    dense: BTreeMap<u32, Vec<Keypoint>>,
+    completion_plan: BTreeSet<[u32; 2]>,
+    completion_edges: BTreeMap<[u32; 2], Edges>,
     plan_report: serde_json::Value,
     warnings: Vec<String>,
     times: StageTimes,
@@ -234,6 +244,9 @@ impl Session {
             priors: BTreeMap::new(),
             fine_pairs: BTreeMap::new(),
             fine: None,
+            dense: BTreeMap::new(),
+            completion_plan: BTreeSet::new(),
+            completion_edges: BTreeMap::new(),
             plan_report: serde_json::Value::Null,
             warnings: vec![],
             times: StageTimes::default(),
@@ -533,6 +546,106 @@ impl Session {
         Ok(())
     }
 
+    /// Gives a photo the features that completion matches: many more than the mapper's, which may
+    /// be among them. `keypoints` and `rgb` are as in [`ImageInput`]; the caller keeps the
+    /// descriptors. Every feature has to lie inside the photo.
+    pub fn add_dense_keypoints(&mut self, image: usize, keypoints: &[f32], rgb: &[u8]) -> Result<()> {
+        ensure!(self.step != Step::Completion, "completion is already planned");
+        let frame = self.scene.frames.get(image).context("no such photo")?;
+        let sensor = self.scene.sensor(frame.views[0].sensor_id)?;
+        let n = keypoints.len() / 2;
+        ensure!(keypoints.len() == 2 * n && rgb.len() == 3 * n, "{n} keypoints need {} colour bytes, got {}", 3 * n, rgb.len());
+        let (w, h) = (sensor.width as f32, sensor.height as f32);
+        ensure!(
+            keypoints.chunks_exact(2).all(|p| (0.0..w).contains(&p[0]) && (0.0..h).contains(&p[1])),
+            "photo {image}: a keypoint lies outside the photo",
+        );
+        let keys = keypoints
+            .chunks_exact(2)
+            .zip(rgb.chunks_exact(3))
+            .map(|(p, c)| Keypoint { u: p[0], v: p[1], rgb: [c[0], c[1], c[2]] })
+            .collect();
+        self.dense.insert(frame.id, keys);
+        Ok(())
+    }
+
+    /// Pairs to match for completion: those of the last pass whose photos both have a place and
+    /// dense features, and stand apart.
+    pub fn plan_completion(&mut self) -> Result<Vec<[usize; 2]>> {
+        ensure!(self.step == Step::Fine, "plan_completion belongs after refine");
+        let poses = &self.result()?.model.poses;
+        let pairs = if self.fine.is_some() { &self.fine_plan } else { &self.plan };
+        let usable = |id: &u32| poses.contains_key(id) && self.dense.get(id).is_some_and(|keys| keys.len() >= 2);
+        let apart = |[a, b]: &[u32; 2]| relative(&poses[a], &poses[b]).translation.norm() >= 1e-8;
+        self.completion_plan = pairs.iter().copied().filter(|p| p.iter().all(usable) && apart(p)).collect();
+        self.step = Step::Completion;
+        Ok(image_pairs(&self.completion_plan))
+    }
+
+    /// Viewing directions of a photo's dense features through the calibrated lens, unit length:
+    /// `x, y, z, 0` each.
+    pub fn completion_rays(&self, image: usize) -> Result<Vec<f32>> {
+        let frame = self.scene.frames.get(image).context("no such photo")?;
+        let sensor = self.result()?.scene.sensor(frame.views[0].sensor_id)?;
+        let keys = self.dense.get(&frame.id).context("the photo has no dense features")?;
+        let mut rays = Vec::with_capacity(4 * keys.len());
+        for key in keys {
+            let ray = sensor.bearing(f64::from(key.u), f64::from(key.v))?;
+            rays.extend([ray.x as f32, ray.y as f32, ray.z as f32, 0.]);
+        }
+        Ok(rays)
+    }
+
+    /// Where photo `b` stands relative to photo `a`, as eight rows of four numbers: the essential
+    /// matrix, the rotation from `a` to `b`, the translation that goes with it, and the centre of
+    /// `b` as `a` sees it. The fourth number of a row is 0.
+    pub fn completion_geometry(&self, a: usize, b: usize) -> Result<[f32; 32]> {
+        ensure!(self.completion_plan.contains(&[body(a), body(b)]), "pair {a}, {b} was not planned");
+        let poses = &self.result()?.model.poses;
+        let pose = relative(&poses[&body(a)], &poses[&body(b)]);
+        let rotation = *pose.rotation.to_rotation_matrix().matrix();
+        let essential = ba::skew(pose.translation.normalize()) * rotation;
+        let mut rows = [0.; 32];
+        for r in 0..3 {
+            for c in 0..3 {
+                rows[4 * r + c] = essential[(r, c)] as f32;
+                rows[12 + 4 * r + c] = rotation[(r, c)] as f32;
+            }
+            rows[24 + r] = pose.translation[r] as f32;
+            rows[28 + r] = pose.center()[r] as f32;
+        }
+        Ok(rows)
+    }
+
+    /// Matches of a planned pair: `a0, b0, a1, b1, ...`, indices of dense features, with the
+    /// squared distance of the unit-length descriptors each.
+    pub fn add_completion_matches(&mut self, a: usize, b: usize, matches: &[u32], distances: &[f32]) -> Result<()> {
+        let key = [body(a), body(b)];
+        ensure!(self.completion_plan.contains(&key), "pair {a}, {b} was not planned");
+        ensure!(matches.len() == 2 * distances.len(), "pair {a}, {b}: {} indices for {} distances", matches.len(), distances.len());
+        let (na, nb) = (self.dense[&key[0]].len() as u32, self.dense[&key[1]].len() as u32);
+        ensure!(
+            matches.chunks_exact(2).all(|m| m[0] < na && m[1] < nb) && distances.iter().all(|d| d.is_finite()),
+            "pair {a}, {b}: a match refers to a missing feature",
+        );
+        let edges = matches.chunks_exact(2).zip(distances).map(|(m, &d)| (m[0], m[1], d)).collect();
+        self.completion_edges.insert(key, edges);
+        Ok(())
+    }
+
+    /// Adds the points that the completion matches support. The cameras stay as they are.
+    pub fn complete(&mut self) -> Result<completion::Report> {
+        ensure!(self.step == Step::Completion, "complete belongs after plan_completion and its matches");
+        let started = Instant::now();
+        let edges = std::mem::take(&mut self.completion_edges);
+        let dense = std::mem::take(&mut self.dense);
+        let Solved { model, scene } = self.fine.as_mut().or(self.coarse.as_mut()).context("nothing is reconstructed yet")?;
+        let report = completion::complete(model, scene, &dense, &edges)?;
+        self.completion_plan.clear();
+        self.times.complete = elapsed_ms(started);
+        Ok(report)
+    }
+
     fn result(&self) -> Result<&Solved> {
         self.fine.as_ref().or(self.coarse.as_ref()).context("nothing is reconstructed yet")
     }
@@ -598,6 +711,12 @@ impl Session {
             stages_ms: self.times,
         })
     }
+}
+
+/// Pose of `b` as seen from `a`.
+fn relative(a: &Pose, b: &Pose) -> Pose {
+    let rotation = b.rotation * a.rotation.inverse();
+    Pose { rotation, translation: b.translation - rotation * a.translation }
 }
 
 fn image_pairs(pairs: &BTreeSet<[u32; 2]>) -> Vec<[usize; 2]> {

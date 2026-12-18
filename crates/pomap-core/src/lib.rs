@@ -22,6 +22,7 @@ pub mod solver;
 
 pub mod ba;
 pub mod coarse_to_fine;
+pub mod completion;
 pub mod consistency;
 pub mod dual_fisheye;
 pub mod features;

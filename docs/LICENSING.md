@@ -11,7 +11,7 @@ upstream code under MIT alone.
 | --- | --- | --- |
 | `crates/pomap-core/` (except `src/sift.rs`), `crates/pomap-wasm/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) at `f4d9086`, or written for it here |
 | `crates/pomap-core/src/sift.rs` | MIT | Original `po3dgs-web` code |
-| `packages/sdk/src/loma/`, `tools/loma-bench/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) |
+| `packages/sdk/src/loma/`, `packages/sdk/src/sfm/guided.ts`, `tools/loma-bench/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) |
 | `crates/splat-core/src/gpu/` (except `context.rs`, `capabilities.rs`), `rendering/`, `objective/loss/`, `model/{splats,bounds,quaternion,initialize}.rs`, `dataset/camera.rs`, `optimization/adam.rs`, `refinement/{statistics,policy,constraints,apply}.rs` | Apache-2.0 | Adapted from POSplats / Brush (`a6abbf42`, `5ee20534`) |
 | `crates/splat-core/src/training/plan.rs` | Apache-2.0 | Adapted from the PO3DGS desktop app (Apache-2.0) |
 | `crates/splat-core/src/gpu/{context,capabilities}.rs`, `config/`, `training/` (except `plan.rs`), the other `refinement/` files, `objective/{mod,metrics}.rs`, `optimization/{adam16,fused_adam,perturbation}.rs`, `storage/ply.rs`, `dataset/{colmap_mem,manifest,mask,pyramid,seeds}.rs`, `telemetry.rs`, `trainer.rs`, `examples/` | MIT | Original POSplats / `po3dgs-web` code |

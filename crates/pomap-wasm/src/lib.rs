@@ -63,7 +63,8 @@ fn reporter(on_progress: Option<Function>) -> impl FnMut(Progress) -> bool + 'st
 
 /// One reconstruction. Call in this order: `addImage` for every photo, `planPairs`, `addMatches`
 /// for every planned pair, `reconstruct`, `planFinePairs`, `addMatches` for those, `refine`,
-/// `output`. Then `free()`.
+/// `output`. Then `free()`. For many more points, `addDenseKeypoints` for every photo and, after
+/// `refine`, `planCompletion`, `addCompletionMatches` and `complete`.
 #[wasm_bindgen]
 pub struct PomapSession {
     inner: Session,
@@ -134,6 +135,42 @@ impl PomapSession {
     /// `stats().warnings` says why.
     pub fn refine(&mut self, #[wasm_bindgen(js_name = onProgress)] on_progress: Option<Function>) -> Result<(), JsValue> {
         self.inner.refine(reporter(on_progress)).map_err(to_js_err)
+    }
+
+    /// Gives a photo the many features that only completion uses; `keypoints` and `rgb` as in
+    /// `addImage`. Their descriptors stay with the caller.
+    #[wasm_bindgen(js_name = addDenseKeypoints)]
+    pub fn add_dense_keypoints(&mut self, image: u32, keypoints: &[f32], rgb: &[u8]) -> Result<(), JsValue> {
+        self.inner.add_dense_keypoints(image as usize, keypoints, rgb).map_err(to_js_err)
+    }
+
+    /// After `refine`: pairs to match along their epipolar lines, like `planPairs`.
+    #[wasm_bindgen(js_name = planCompletion)]
+    pub fn plan_completion(&mut self) -> Result<Vec<u32>, JsValue> {
+        self.inner.plan_completion().map(|p| flat(&p)).map_err(to_js_err)
+    }
+
+    /// Viewing directions of a photo's dense features: x, y, z, 0 each.
+    #[wasm_bindgen(js_name = completionRays)]
+    pub fn completion_rays(&self, image: u32) -> Result<Vec<f32>, JsValue> {
+        self.inner.completion_rays(image as usize).map_err(to_js_err)
+    }
+
+    /// 32 numbers, rows of four: essential matrix, rotation, translation, centre of `b` in `a`.
+    #[wasm_bindgen(js_name = completionGeometry)]
+    pub fn completion_geometry(&self, a: u32, b: u32) -> Result<Vec<f32>, JsValue> {
+        self.inner.completion_geometry(a as usize, b as usize).map(|rows| rows.to_vec()).map_err(to_js_err)
+    }
+
+    /// Matches of a pair of `planCompletion`, with the squared distance of the descriptors each.
+    #[wasm_bindgen(js_name = addCompletionMatches)]
+    pub fn add_completion_matches(&mut self, a: u32, b: u32, matches: &[u32], distances: &[f32]) -> Result<(), JsValue> {
+        self.inner.add_completion_matches(a as usize, b as usize, matches, distances).map_err(to_js_err)
+    }
+
+    /// Adds the points these matches support and returns the numbers.
+    pub fn complete(&mut self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.complete().map_err(to_js_err)?)
     }
 
     /// The model so far, valid after `reconstruct` and better after `refine`. By default its

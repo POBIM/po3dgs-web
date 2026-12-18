@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: MIT
 /**
  * Photos to camera poses, the way the desktop app does it: find features, match the photo pairs
- * the mapper asks for, place the cameras, then match and refine once more around those cameras.
+ * the mapper asks for, place the cameras, match and refine once more around those cameras, then
+ * add many more points along the epipolar lines of the finished cameras.
  */
 import { PomapSession, undistort } from "../../pkg-pomap/pomap_wasm.js";
 import type { LomaFeatures, LomaMatches } from "../loma";
 import type { CameraPoseExport, SfmStats } from "../types";
 import { focal35mm, focalPixels } from "./exif";
+import { matchAlongLines, packDescriptors } from "./guided";
 
 /** What finds and matches features: LoMa on the GPU, or SIFT where LoMa cannot run. */
 export interface FeatureFrontend {
   /** What the mapper has to know about these features, where that differs from LoMa's. */
   readonly mapperOptions?: { max_features: number; feature_long_side: number };
+  /** The mapper gets this many of a photo's features, the best; the rest only add points at the end. */
+  readonly mapperFeatures?: number;
   extract(photo: ImageBitmap): Promise<LomaFeatures>;
   /** Called once all photos are extracted, to free memory. */
   releaseExtractor(): Promise<void>;
@@ -45,7 +49,7 @@ export type Report = (stage: string, progress: number) => void;
 const EXIF_BYTES = 128 * 1024;
 
 /** Share of the whole job at which each step starts, from runs on 200 photos. */
-const STEPS = { extract: 0.1, match: 0.35, map: 0.6, matchFine: 0.66, refine: 0.84, photos: 0.94 } as const;
+const STEPS = { extract: 0.1, match: 0.28, map: 0.58, matchFine: 0.72, refine: 0.77, complete: 0.89, photos: 0.96 } as const;
 
 async function matchPairs(
   session: PomapSession,
@@ -65,6 +69,19 @@ async function matchPairs(
     session.addMatches(pairs[2 * k], pairs[2 * k + 1], found.matches, found.confidence);
     report(k + 1, total);
   }
+}
+
+/** The first `count` features. They are sorted best first. */
+function best(f: LomaFeatures, count: number): LomaFeatures {
+  if (f.count <= count) return f;
+  return {
+    ...f,
+    count,
+    keypoints: f.keypoints.slice(0, 2 * count),
+    scores: f.scores.slice(0, count),
+    descriptors: f.descriptors.slice(0, 128 * count),
+    rgb: f.rgb.slice(0, 3 * count),
+  };
 }
 
 /** The photo as its camera in the finished model sees it, at most `maxDim` pixels long. */
@@ -119,9 +136,11 @@ export async function reconstruct(
   const session = new PomapSession(JSON.stringify(frontend.mapperOptions ?? {}));
   try {
     const features: LomaFeatures[] = [];
+    const dense: Int8Array<ArrayBuffer>[] = [];
     const extracted = during(STEPS.extract, STEPS.match, "Finding features in photo");
     const extract = async (photo: SfmPhoto) => {
-      const bitmap = await createImageBitmap(photo.file);
+      // The values in the file, as the desktop app reads them, whatever the colour profile.
+      const bitmap = await createImageBitmap(photo.file, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
       try {
         return await frontend.extract(bitmap);
       } finally {
@@ -136,11 +155,16 @@ export async function reconstruct(
         task.catch(() => undefined);
         ahead.push(task);
       }
-      const f = await ahead.shift()!;
+      const all = await ahead.shift()!;
+      const f = best(all, frontend.mapperFeatures ?? Infinity);
       const mm = focal35mm(await photos[i].file.slice(0, EXIF_BYTES).arrayBuffer());
       const focal = mm ? focalPixels(mm, f.width, f.height) : undefined;
       session.addImage(photos[i].name, f.width, f.height, f.keypoints, f.scores, f.descriptors, f.rgb, focal);
       features.push(f);
+      if (f !== all) {
+        session.addDenseKeypoints(i, all.keypoints, all.rgb);
+        dense[i] = packDescriptors(all.descriptors);
+      }
       extracted(i + 1, photos.length);
     }
     await frontend.releaseExtractor();
@@ -150,31 +174,59 @@ export async function reconstruct(
     await matchPairs(session, frontend, features, session.planFinePairs(), during(STEPS.matchFine, STEPS.refine, "Matching closer pair"));
     await frontend.dispose();
     features.length = 0;
-    session.refine(mapping(STEPS.refine, STEPS.photos, "Refining cameras"));
+    session.refine(mapping(STEPS.refine, STEPS.complete, "Refining cameras"));
 
+    // The cameras are final, so the photos are straightened while the GPU looks for more points.
     const original = session.output(false);
+    const lenses = original.cameras() as CameraPoseExport[];
+    original.free();
+    const files = new Map(photos.map((p) => [p.name, p]));
+    const written = during(STEPS.photos, 1, "Straightening photo");
+    const straight: StraightPhoto[] = [];
+    let matching = dense.length > 0;
+    const straightened = (async () => {
+      for (const lens of lenses) {
+        straight.push(await straighten(files.get(lens.name)!, lens, options.photoMaxDim));
+        if (!matching) written(straight.length, lenses.length);
+      }
+    })();
+    straightened.catch(() => undefined);
+    const warnings: string[] = [];
+    if (matching) {
+      const pairs = session.planCompletion();
+      const added = during(STEPS.complete, STEPS.photos, "Adding points from photo pair");
+      let done = 0;
+      try {
+        await matchAlongLines(
+          pairs,
+          (i) => ({ rays: session.completionRays(i) as Float32Array<ArrayBuffer>, descriptors: dense[i] }),
+          (a, b) => session.completionGeometry(a, b),
+          (a, b, matches, distances) => {
+            session.addCompletionMatches(a, b, matches, distances);
+            added(++done, pairs.length / 2);
+          }
+        );
+        session.complete();
+      } catch (err) {
+        warnings.push(`No extra points were added (${err instanceof Error ? err.message : String(err)}).`);
+      }
+      matching = false;
+    }
+    await straightened;
+
     const model = session.output(true);
     try {
-      // `k` of the photo as taken; the model itself is given for straightened photos.
-      const lenses = new Map((original.cameras() as CameraPoseExport[]).map((c) => [c.name, c]));
-      const cameras = model.cameras() as CameraPoseExport[];
-      const files = new Map(photos.map((p) => [p.name, p]));
-      const written = during(STEPS.photos, 1, "Straightening photo");
-      const straight: StraightPhoto[] = [];
-      for (const { name } of cameras) {
-        straight.push(await straighten(files.get(name)!, lenses.get(name)!, options.photoMaxDim));
-        written(straight.length, cameras.length);
-      }
+      const stats = model.stats() as SfmStats;
       return {
         camerasBin: model.camerasBin() as Uint8Array<ArrayBuffer>,
         imagesBin: model.imagesBin() as Uint8Array<ArrayBuffer>,
         points3dBin: model.points3dBin() as Uint8Array<ArrayBuffer>,
-        stats: { ...(model.stats() as SfmStats), elapsed_ms: performance.now() - started },
-        cameras,
+        stats: { ...stats, warnings: [...stats.warnings, ...warnings], elapsed_ms: performance.now() - started },
+        // The model is given for straightened photos, in the order of `lenses`.
+        cameras: model.cameras() as CameraPoseExport[],
         photos: straight,
       };
     } finally {
-      original.free();
       model.free();
     }
   } finally {

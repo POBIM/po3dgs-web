@@ -13,5 +13,8 @@
   },
   "scripts": {
     "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.74"
   }
 }

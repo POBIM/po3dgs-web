@@ -9,6 +9,8 @@ export interface SfmRequest {
   photoMaxDim: number;
   /** Folder with the LoMa models; without it SIFT is used. */
   lomaModelUrl?: string;
+  /** Features per photo for the points added at the end; 0 leaves those out. */
+  denseFeatures: number;
 }
 
 export type SfmResponse =
@@ -19,11 +21,15 @@ export type SfmResponse =
 const post = (message: SfmResponse, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
 const megabytes = (bytes: number) => (bytes / 1e6).toFixed(0);
 
-async function run({ photos, photoMaxDim, lomaModelUrl }: SfmRequest, report: Report): Promise<SfmOutput> {
+/** Features per photo that the mapper uses, as in the desktop app. */
+const MAPPER_FEATURES = 2048;
+
+async function run({ photos, photoMaxDim, lomaModelUrl, denseFeatures }: SfmRequest, report: Report): Promise<SfmOutput> {
   let problem = "";
   if (lomaModelUrl) {
     const frontend = await LomaFrontend.create({
       modelUrl: lomaModelUrl,
+      cap: Math.max(MAPPER_FEATURES, denseFeatures),
       onProgress: (loaded, total) =>
         report(`Loading the LoMa matcher ${megabytes(loaded)}/${megabytes(total)} MB…`, 0.1 * (loaded / total)),
     }).catch((err: unknown) => {
@@ -32,7 +38,7 @@ async function run({ photos, photoMaxDim, lomaModelUrl }: SfmRequest, report: Re
     });
     if (frontend) {
       try {
-        return await reconstruct(photos, frontend, { photoMaxDim }, report);
+        return await reconstruct(photos, Object.assign(frontend, { mapperFeatures: MAPPER_FEATURES }), { photoMaxDim }, report);
       } catch (err) {
         await frontend.dispose().catch(() => undefined);
         if (!(err instanceof LomaUnsupportedError)) throw err;

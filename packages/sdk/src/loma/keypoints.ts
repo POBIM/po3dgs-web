@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from POMap (POMap/src/loma/coreml_program.rs: extract_keypoints_from_logits).
 
+/** Cells of the spatial quota along each side. */
+const GRID = 16;
+
 /** Keypoints in [-1, 1] (x, y per point) and their probabilities, best first. */
 export interface Detections {
   count: number;
@@ -12,8 +15,9 @@ export interface Detections {
  * Local maxima of the detector's logit map: 3x3 non-maximum suppression, the best `cap` by logit,
  * each refined by the soft-max of its 3x3 patch. The score is the soft-max over the whole map.
  *
- * Desktop extracts 16,384 points with a spatial quota and maps the first 2,048. The quota never
- * displaces one of the best 2,048, so the plain best `cap` are the same points.
+ * With a cap of 512 or more, 35% of it is shared out over a 16 x 16 grid first, so that plain walls
+ * and floors get points too. The best points still come first, so a prefix of a large set holds the
+ * strongest ones.
  */
 export function decodeKeypoints(logits: Float32Array, width: number, height: number, cap: number): Detections {
   let best = -Infinity;
@@ -29,13 +33,11 @@ export function decodeKeypoints(logits: Float32Array, width: number, height: num
       if (isPeak(logits, width, height, x, y, logits[i])) peaks.push(i);
     }
   }
-  let kept = peaks;
-  if (peaks.length > cap) {
-    const ranked = Float32Array.from(peaks, (i) => logits[i]).sort();
-    const least = ranked[ranked.length - cap];
-    kept = peaks.filter((i) => logits[i] >= least);
-  }
-  kept.sort((a, b) => logits[b] - logits[a] || a - b);
+  const better = (a: number, b: number) => logits[b] - logits[a] || a - b;
+  peaks.sort(better);
+  const kept = peaks.length > cap && cap >= 512 && width >= 64 && height >= 64
+    ? spread(logits, width, height, peaks, cap).sort(better)
+    : peaks;
 
   const count = Math.min(cap, kept.length);
   const points = new Float32Array(count * 2);
@@ -50,6 +52,27 @@ export function decodeKeypoints(logits: Float32Array, width: number, height: num
     scores[k] = clamp(Math.exp(logits[i] - best) / total, 0, 1);
   }
   return { count, points, scores };
+}
+
+/** `cap` of the sorted peaks: first the best of every grid cell, then the best of the rest. */
+function spread(logits: Float32Array, width: number, height: number, peaks: number[], cap: number): number[] {
+  const perCell = Math.max(1, Math.floor(Math.floor((cap * 35) / 100) / (GRID * GRID)));
+  // Cells without structure give their share back: a peak has to stand out from the median.
+  const step = Math.max(1, Math.floor(logits.length / 4096));
+  const sample = Float32Array.from({ length: Math.ceil(logits.length / step) }, (_, k) => logits[k * step]).sort();
+  const floor = sample[sample.length >> 1] + 0.45;
+  const used = new Uint16Array(GRID * GRID);
+  const chosen: number[] = [];
+  const rest: number[] = [];
+  for (const i of peaks) {
+    const x = i % width;
+    const cell = Math.floor((((i - x) / width) * GRID) / height) * GRID + Math.floor((x * GRID) / width);
+    if (logits[i] >= floor && used[cell] < perCell) {
+      used[cell]++;
+      chosen.push(i);
+    } else rest.push(i);
+  }
+  return chosen.concat(rest.slice(0, Math.max(0, cap - chosen.length))).slice(0, cap);
 }
 
 const clamp = (v: number, low: number, high: number) => Math.min(Math.max(v, low), high);

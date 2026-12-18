@@ -8,6 +8,11 @@ const PHOTO = /\.(jpe?g|png|webp)$/i;
 export interface SfmOptions {
   /** Folder with the LoMa models (`manifest.json` and the files it names); without it SIFT is used. */
   lomaModelUrl?: string;
+  /**
+   * Features per photo for the points added after the cameras are placed (default 16384, as in the
+   * desktop app; at most 32768). More points give a better model. 0 leaves the step out.
+   */
+  denseFeatures?: number;
   /** Long edge of the straightened photos the result holds (default 1920). */
   photoMaxDim?: number;
   signal?: AbortSignal;
@@ -51,7 +56,7 @@ export async function reconstructFromPhotoFiles(
     throw new Error("Choose at least 3 photos (JPG, PNG or WebP) that overlap.");
   }
   const { photos: straight, ...model } = await runWorker(
-    { photos, photoMaxDim: options.photoMaxDim ?? 1920, lomaModelUrl: options.lomaModelUrl },
+    { photos, photoMaxDim: options.photoMaxDim ?? 1920, lomaModelUrl: options.lomaModelUrl, denseFeatures: options.denseFeatures ?? 16384 },
     options
   );
   const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
