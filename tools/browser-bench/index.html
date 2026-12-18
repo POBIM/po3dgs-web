@@ -42,7 +42,9 @@
     const names = await (await fetch("/scene/list")).json();
     const [cams, imgs, pts] = await Promise.all(["cameras", "images", "points3D"].map((n) => bytes(`/scene/sparse/0/${n}.bin`)));
     const blobs = await Promise.all(names.map((n) => bytes(`/scene/images/${n}`)));
-    const trainer = await m.WebTrainer.createFromColmap(cams, false, imgs, false, pts, false, names, blobs, Number(q.get("dim") ?? 0), config);
+    const maskNames = await (await fetch("/scene/masks")).json();
+    const masks = await Promise.all(maskNames.map((n) => bytes(`/scene/masks/${n}`)));
+    const trainer = await m.WebTrainer.createFromColmap(cams, false, imgs, false, pts, false, names, blobs, Number(q.get("dim") ?? 0), config, maskNames, masks);
     say({ event: "loaded", views: trainer.numViews(), splats: trainer.numSplats(), size: [trainer.viewWidth(0), trainer.viewHeight(0)], ms: Math.round(performance.now() - t0) });
     const plan = trainer.plan();
     say({ event: "plan", steps: plan.options.total_steps, max_splats: plan.options.max_splats, target_splats: plan.options.target_splats, notes: plan.notes });
@@ -66,6 +68,7 @@
     let score = 0; const n = Math.min(6, trainer.numViews());
     for (let v = 0; v < n; v++) score += psnr(await trainer.renderViewRgba(v), trainer.viewGroundTruthRgba(v));
     const ply = await trainer.exportPly();
+    if (q.get("ply")) await fetch("/ply", { method: "POST", body: ply });
     if (q.get("holdout")) { const { held_out, training } = await trainer.evaluate(); say({ event: "held-out", held_out, training }); }
     say({ event: "done", steps: last.step, splats: trainer.numSplats(), msPerStep: +(ms / (last.step - 20)).toFixed(1),
       refines, msPerRefine: +(refineMs / Math.max(refines, 1)).toFixed(0), trainPsnr: +(score / n).toFixed(2), plyBytes: ply.byteLength });

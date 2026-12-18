@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { crateLicenses } from "./crate-licenses.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const flags = new Set(process.argv.slice(2));
@@ -31,7 +32,7 @@ function* sources(path) {
 
 function keyOf(crates, dev) {
   const hash = createHash("sha256").update(dev ? "dev" : "release");
-  const inputs = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "scripts/build-wasm.mjs", ...crates.map((c) => `crates/${c}`)];
+  const inputs = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "scripts/build-wasm.mjs", "scripts/crate-licenses.mjs", ...crates.map((c) => `crates/${c}`)];
   for (const path of inputs.flatMap((input) => [...sources(join(root, input))])) {
     hash.update(`\0${relative(root, path)}\0`).update(readFileSync(path));
   }
@@ -89,6 +90,8 @@ for (const { name, out, crates } of PACKAGES) {
     const path = join(root, out, `${name.replace("-", "_")}_bg.wasm`);
     writeFileSync(path, withoutNames(readFileSync(path)));
   }
+  // Listed here because a build that takes the package from a cache has no Cargo to ask.
+  writeFileSync(join(root, out, "licenses.json"), JSON.stringify(crateLicenses(root, name)));
   // wasm-pack empties the folder, so the stamp only exists after a build that succeeded.
   writeFileSync(stamp, key);
   console.log(`${name}: built in ${((performance.now() - start) / 1000).toFixed(0)} s`);

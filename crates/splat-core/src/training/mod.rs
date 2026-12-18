@@ -3,6 +3,7 @@ pub mod plan;
 pub mod session;
 pub mod state;
 pub mod step;
+pub use holdout::score_views;
 pub use plan::{Plan, TrainSettings};
 pub use session::{CloudStats, Options, Phase, Session, StepReport};
 pub use state::Trainer;

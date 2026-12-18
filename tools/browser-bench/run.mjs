@@ -3,12 +3,13 @@
 //   node tools/browser-bench/run.mjs --scene <colmap dir> [--pkg packages/sdk/pkg]
 //                                    [--steps 300] [--splats 300000] [--dim 0] [--holdout 8]
 //                                    [--config '{"policy":{}}'] [--settings '{"compact_sharp":true}']
+//                                    [--ply <file to save the model in>]
 //                                    [--no-subgroups] [--dawn <toggles>] [--smoke] [--profile] [--cpu] [--timeout s]
 //
 // Exits 1 when the page fails, when WebGPU reports a validation error, or on timeout.
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { createWriteStream, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,6 +33,8 @@ const server = createServer((req, res) => {
   };
   if (path === "/") return send(here, "index.html");
   if (path === "/profile.js") return send(here, "profile.js");
+  if (path === "/ply" && opt("ply")) return req.pipe(createWriteStream(resolve(opt("ply")))).on("finish", () => res.writeHead(204).end());
+  if (path === "/scene/masks") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(existsSync(join(scene, "masks")) ? readdirSync(join(scene, "masks")).sort() : []));
   if (path === "/scene/list") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(readdirSync(join(scene, "images")).sort()));
   if (path.startsWith("/scene/")) return send(scene, path.slice(7));
   if (path.startsWith("/pkg/")) return send(pkg, path.slice(5));
@@ -41,7 +44,7 @@ await new Promise((r) => server.listen(0, "127.0.0.1", r));
 
 const profile = mkdtempSync(join(tmpdir(), "po3dgs-bench-"));
 const query = new URLSearchParams({ steps: opt("steps", "300"), splats: opt("splats", "300000"), dim: opt("dim", "0") });
-for (const name of ["holdout", "config", "settings"]) if (opt(name)) query.set(name, opt(name));
+for (const name of ["holdout", "config", "settings", "ply"]) if (opt(name)) query.set(name, opt(name));
 if (args.includes("--smoke")) query.set("smoke", "1");
 if (args.includes("--profile")) query.set("profile", "1");
 if (args.includes("--no-subgroups")) query.set("no-subgroups", "1");
@@ -49,6 +52,10 @@ const dawn = opt("dawn") ? [`--enable-dawn-features=${opt("dawn")}`] : [];
 const child = spawn(chrome, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run",
   "--no-default-browser-check", "--enable-unsafe-webgpu", "--disable-dawn-features=timestamp_quantization", "--disable-background-timer-throttling", "--mute-audio", ...dawn, "about:blank"],
   { stdio: ["ignore", "ignore", "pipe"] });
+// Resident memory of this Chrome's larger processes.
+const memory = () => execFileSync("ps", ["-axo", "rss=,command="], { encoding: "utf8", maxBuffer: 64e6 }).split("\n")
+  .filter((line) => line.includes(profile)).map((line) => [Number(line.trim().split(" ")[0]) / 2 ** 20, line.match(/--type=([a-z-]+)/)?.[1] ?? "browser"])
+  .filter(([gb]) => gb > 0.2).map(([gb, kind]) => `${kind} ${gb.toFixed(2)} GB`).join(", ");
 let finished = false;
 const finish = (code) => {
   if (finished) return;
@@ -100,6 +107,7 @@ ws.addEventListener("message", (event) => {
       const { event } = JSON.parse(text.slice(6));
       if (cpu && event === "loaded") call("Profiler.start", {}, session);
       if (cpu && event === "trained") call("Profiler.stop", {}, session).then((r) => cpuReport(r.profile));
+      if (event === "step") console.log(`memory ${memory()}`);
       if (event === "failed") finish(1);
       if (event === "done") finish(gpuErrors ? 1 : 0);
     } else if (m.params.type === "error") problem(text);

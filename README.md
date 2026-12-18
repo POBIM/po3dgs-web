@@ -28,13 +28,14 @@ po3dgs-web/
 │   └── sdk/            # TypeScript SDK (@po3dgs/web-sdk): video frames, LoMa, cameras, training
 ├── apps/
 │   └── web-demo/       # The studio: a Next.js app exported as static files, with no server
-├── scripts/            # Build steps: WASM packages and LoMa models
+├── scripts/            # Build steps: WASM packages, LoMa models and licence texts
 ├── tools/              # Benchmarks and the LoMa model converter
 └── docs/
     ├── LICENSING.md    # File-level MIT / Apache-2.0 scope
     ├── ORIGINS.json    # Upstream POSplats / Brush / POMap provenance
     ├── LICENSE-loma.txt
-    └── LICENSE-lambda-twist.txt
+    ├── LICENSE-lambda-twist.txt
+    └── licenses/       # Licence texts that no package brings along: ONNX Runtime, Sarabun
 ```
 
 ### Training engine
@@ -115,6 +116,7 @@ This repository is licensed under **`MIT AND Apache-2.0`** to faithfully preserv
 - Camera placement (`crates/pomap-core`, `crates/pomap-wasm`) and the LoMa frontend (`packages/sdk/src/loma`) adapted from `POMap`: **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - GPU kernels, rendering, loss, optimizer, and model modules adapted from POSplats / [Brush](https://github.com/ArthurBrussee/brush): **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - LoMa models, which the build downloads and converts: **MIT**, with a matcher that builds on LightGlue (**Apache-2.0**) ([docs/LICENSE-loma.txt](docs/LICENSE-loma.txt))
-- P3P solver via `lambda-twist`: **MIT** ([docs/LICENSE-lambda-twist.txt](docs/LICENSE-lambda-twist.txt))
+- P3P solver via `lambda-twist`, used unchanged: **MPL-2.0** ([docs/LICENSE-lambda-twist.txt](docs/LICENSE-lambda-twist.txt))
+- Everything else that ships in the app: `npm run build:licenses` collects the licence texts into `licenses/third-party.txt` beside the app, and stops the build when a dependency has a licence that is not on its list of free ones
 
 See [NOTICE](NOTICE) and [docs/LICENSING.md](docs/LICENSING.md) for complete attribution and file-level scope.
