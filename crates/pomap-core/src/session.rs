@@ -10,14 +10,15 @@
 //! 4. [`Session::plan_fine_pairs`], then [`Session::add_matches`] for each of those pairs.
 //! 5. [`Session::refine`]: mapping again with all pairs, from the coarse poses.
 //! 6. Optional, for many more points: [`Session::add_dense_keypoints`] (at any time before),
-//!    [`Session::plan_completion`], matching along the epipolar lines that
-//!    [`Session::completion_geometry`] gives, [`Session::add_completion_matches`] and
-//!    [`Session::complete`].
+//!    [`Session::plan_completion`], matching near the places that [`Session::completion_anchors`]
+//!    predict and along the epipolar lines that [`Session::completion_geometry`] gives,
+//!    [`Session::add_completion_matches`] for both and [`Session::complete`].
 //! 7. [`Session::export`], [`Session::cameras`] and [`Session::stats`].
 //!
 //! The desktop also matches dense pairs (12288 features for two pairs a camera) between
 //! [`Session::plan_fine_pairs`] and [`Session::refine`], where they replace the fine pairs they
-//! repeat, see `coarse_to_fine::refine`. They are missing here; they only add points.
+//! repeat, see `coarse_to_fine::refine`. Here the near matches of [`completion`] take their place,
+//! after the cameras are final.
 use crate::{
     ba, coarse_to_fine, colmap, events,
     coarse_to_fine::Planner,
@@ -43,6 +44,11 @@ use web_time::Instant;
 pub const DESCRIPTOR: usize = 128;
 /// Longest power-of-two frame gap that is proposed without looking at the photos.
 const MAX_TEMPORAL_GAP: u32 = 64;
+/// Fewest verified matches of a pair that predict where its other features went (desktop: twice
+/// the six that each feature asks).
+const MIN_ANCHORS: usize = 12;
+/// How far from the predicted place a near match may lie, as a share of the photo's long side.
+const NEAR_RADIUS: f64 = 80. / 1920.;
 
 /// Settings with the values the desktop app writes for an ordinary camera.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -202,6 +208,7 @@ pub struct Session {
     /// Features that only completion uses, per frame.
     dense: BTreeMap<u32, Vec<Keypoint>>,
     completion_plan: BTreeSet<[u32; 2]>,
+    near_edges: BTreeMap<[u32; 2], Edges>,
     completion_edges: BTreeMap<[u32; 2], Edges>,
     plan_report: serde_json::Value,
     warnings: Vec<String>,
@@ -246,6 +253,7 @@ impl Session {
             fine: None,
             dense: BTreeMap::new(),
             completion_plan: BTreeSet::new(),
+            near_edges: BTreeMap::new(),
             completion_edges: BTreeMap::new(),
             plan_report: serde_json::Value::Null,
             warnings: vec![],
@@ -598,7 +606,8 @@ impl Session {
 
     /// Where photo `b` stands relative to photo `a`, as eight rows of four numbers: the essential
     /// matrix, the rotation from `a` to `b`, the translation that goes with it, and the centre of
-    /// `b` as `a` sees it. The fourth number of a row is 0.
+    /// `b` as `a` sees it. The fourth number of the first row is how far a near match may lie from
+    /// its predicted place, in the units of [`Session::completion_anchors`]; that of the others is 0.
     pub fn completion_geometry(&self, a: usize, b: usize) -> Result<[f32; 32]> {
         ensure!(self.completion_plan.contains(&[body(a), body(b)]), "pair {a}, {b} was not planned");
         let poses = &self.result()?.model.poses;
@@ -614,12 +623,39 @@ impl Session {
             rows[24 + r] = pose.translation[r] as f32;
             rows[28 + r] = pose.center()[r] as f32;
         }
+        let sensor = self.result()?.scene.sensor(self.scene.frames[b].views[0].sensor_id)?;
+        rows[3] = (NEAR_RADIUS * f64::from(sensor.width.max(sensor.height)) / sensor.params[0]) as f32;
         Ok(rows)
     }
 
+    /// Where the verified matches of a planned pair lie, `xa, ya, xb, yb` each: the points where
+    /// the viewing directions meet the plane at distance 1 in front of their photo. The nearest of
+    /// them tell where another feature of `a` went in `b`. Empty when there are too few.
+    pub fn completion_anchors(&self, a: usize, b: usize) -> Result<Vec<f32>> {
+        let key = [body(a), body(b)];
+        ensure!(self.completion_plan.contains(&key), "pair {a}, {b} was not planned");
+        let pairs = if self.fine.is_some() { &self.fine_pairs } else { &self.pairs };
+        let verified = |p: &&Pair| p.verification.label == "valid_translation" && p.verification.inliers.len() >= MIN_ANCHORS;
+        let Some(pair) = pairs.get(&key).filter(verified) else {
+            return Ok(vec![]);
+        };
+        let scene = &self.result()?.scene;
+        let mut anchors = Vec::with_capacity(4 * pair.verification.inliers.len());
+        for &i in &pair.verification.inliers {
+            let m = &pair.matches[i];
+            for (id, feature) in [(key[0], m.a), (key[1], m.b)] {
+                let f = &self.features[&id][feature];
+                let ray = scene.sensor(f.sensor)?.bearing(f.u, f.v)?;
+                anchors.extend([(ray.x / ray.z) as f32, (ray.y / ray.z) as f32]);
+            }
+        }
+        Ok(anchors)
+    }
+
     /// Matches of a planned pair: `a0, b0, a1, b1, ...`, indices of dense features, with the
-    /// squared distance of the unit-length descriptors each.
-    pub fn add_completion_matches(&mut self, a: usize, b: usize, matches: &[u32], distances: &[f32]) -> Result<()> {
+    /// squared distance of the unit-length descriptors each. `near` matches were searched around
+    /// the places that the anchors predict, the others along the whole epipolar line.
+    pub fn add_completion_matches(&mut self, a: usize, b: usize, matches: &[u32], distances: &[f32], near: bool) -> Result<()> {
         let key = [body(a), body(b)];
         ensure!(self.completion_plan.contains(&key), "pair {a}, {b} was not planned");
         ensure!(matches.len() == 2 * distances.len(), "pair {a}, {b}: {} indices for {} distances", matches.len(), distances.len());
@@ -629,7 +665,7 @@ impl Session {
             "pair {a}, {b}: a match refers to a missing feature",
         );
         let edges = matches.chunks_exact(2).zip(distances).map(|(m, &d)| (m[0], m[1], d)).collect();
-        self.completion_edges.insert(key, edges);
+        if near { &mut self.near_edges } else { &mut self.completion_edges }.insert(key, edges);
         Ok(())
     }
 
@@ -637,10 +673,11 @@ impl Session {
     pub fn complete(&mut self) -> Result<completion::Report> {
         ensure!(self.step == Step::Completion, "complete belongs after plan_completion and its matches");
         let started = Instant::now();
-        let edges = std::mem::take(&mut self.completion_edges);
+        let near = std::mem::take(&mut self.near_edges);
+        let line = std::mem::take(&mut self.completion_edges);
         let dense = std::mem::take(&mut self.dense);
         let Solved { model, scene } = self.fine.as_mut().or(self.coarse.as_mut()).context("nothing is reconstructed yet")?;
-        let report = completion::complete(model, scene, &dense, &edges)?;
+        let report = completion::complete(model, scene, &dense, &near, &line)?;
         self.completion_plan.clear();
         self.times.complete = elapsed_ms(started);
         Ok(report)

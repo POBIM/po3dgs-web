@@ -239,6 +239,15 @@ fn a_capture_without_a_known_focal_length_is_reconstructed_and_exported() {
 /// The mapper gets a third of the points and completion adds the others where they belong.
 #[test]
 fn completion_adds_the_points_the_mapper_was_not_given() {
+    completed(false);
+}
+
+#[test]
+fn near_matches_of_two_photos_add_points() {
+    completed(true);
+}
+
+fn completed(near: bool) {
     let _shared = STOPPING.read().unwrap_or_else(|e| e.into_inner());
     let c = capture();
     let some = |view: &[(usize, [f64; 2])]| -> Vec<_> { view.iter().filter(|(id, _)| id % 3 == 0).copied().collect() };
@@ -261,6 +270,7 @@ fn completion_adds_the_points_the_mapper_was_not_given() {
 
     let pairs = session.plan_completion().unwrap();
     assert!(pairs.len() >= CAMERAS - 1);
+    let mut anchored = 0;
     for &[a, b] in &pairs {
         let (m, _) = matches(&c.views[a], &c.views[b]);
         // The geometry handed to the matcher fits the features that belong together.
@@ -271,11 +281,25 @@ fn completion_adds_the_points_the_mapper_was_not_given() {
             let miss: f32 = (0..3).map(|k| line[k] * y[k]).sum();
             assert!(miss.abs() < 0.004, "{miss}");
         }
-        session.add_completion_matches(a, b, &m, &vec![0.1; m.len() / 2]).unwrap();
+        // The anchors lie on the rays of the features they came from.
+        let anchors = session.completion_anchors(a, b).unwrap();
+        for anchor in anchors.chunks(4) {
+            let on = |rays: &[f32], p: &[f32]| rays.chunks(4).any(|r| (r[0] / r[2] - p[0]).abs() + (r[1] / r[2] - p[1]).abs() < 1e-4);
+            assert!(on(&ra, &anchor[..2]) && on(&rb, &anchor[2..]), "{anchor:?}");
+        }
+        anchored += usize::from(!anchors.is_empty());
+        assert!((0.05..0.12).contains(&g[3]), "80 of 1920 pixels at this focal length, not {}", g[3]);
+        // Near matches only of neighbours: two photos have to be enough for those.
+        if near && b == a + 1 {
+            session.add_completion_matches(a, b, &m, &vec![0.1; m.len() / 2], true).unwrap();
+        }
+        session.add_completion_matches(a, b, if near { &[] } else { &m }, &vec![0.1; if near { 0 } else { m.len() / 2 }], false).unwrap();
     }
+    assert!(anchored > 0);
     let report = session.complete().unwrap();
+    assert_eq!(report.near > 0, near);
     let after = session.stats().unwrap();
-    assert_eq!(after.num_points, before.num_points + report.added);
+    assert_eq!(after.num_points, before.num_points + report.near + report.added);
     assert!(before.num_points <= POINTS / 3 && after.num_points > POINTS * 8 / 10, "{} -> {}", before.num_points, after.num_points);
     assert!(after.mean_reproj_error_px < 0.3, "{}", after.mean_reproj_error_px);
     assert_eq!(session.export(Lens::Original).unwrap().cameras, cameras, "cameras stay");

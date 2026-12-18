@@ -2,13 +2,13 @@
 /**
  * Photos to camera poses, the way the desktop app does it: find features, match the photo pairs
  * the mapper asks for, place the cameras, match and refine once more around those cameras, then
- * add many more points along the epipolar lines of the finished cameras.
+ * add many more points with the help of the finished cameras.
  */
 import { PomapSession, undistort } from "../../pkg-pomap/pomap_wasm.js";
 import type { LomaFeatures, LomaMatches } from "../loma";
 import type { CameraPoseExport, SfmStats } from "../types";
 import { focal35mm, focalPixels } from "./exif";
-import { matchAlongLines, packDescriptors } from "./guided";
+import { matchWithCameras, packDescriptors } from "./guided";
 
 /** What finds and matches features: LoMa on the GPU, or SIFT where LoMa cannot run. */
 export interface FeatureFrontend {
@@ -197,13 +197,14 @@ export async function reconstruct(
       const added = during(STEPS.complete, STEPS.photos, "Adding points from photo pair");
       let done = 0;
       try {
-        await matchAlongLines(
+        await matchWithCameras(
           pairs,
           (i) => ({ rays: session.completionRays(i) as Float32Array<ArrayBuffer>, descriptors: dense[i] }),
           (a, b) => session.completionGeometry(a, b),
-          (a, b, matches, distances) => {
-            session.addCompletionMatches(a, b, matches, distances);
-            added(++done, pairs.length / 2);
+          (a, b) => session.completionAnchors(a, b),
+          (a, b, matches, distances, near) => {
+            session.addCompletionMatches(a, b, matches, distances, near);
+            if (!near) added(++done, pairs.length / 2);
           }
         );
         session.complete();

@@ -748,7 +748,7 @@
       },
       {
         "file": "packages/sdk/src/sfm/guided.ts",
-        "source": "POMap/shaders/guided_loma.wgsl, src/guided.rs"
+        "source": "POMap/shaders/guided_loma.wgsl, src/guided.rs, src/loma.rs"
       },
       {
         "file": "tools/loma-bench/convert.py",
