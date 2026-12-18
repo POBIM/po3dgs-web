@@ -46,6 +46,13 @@ export async function initWebGpu(): Promise<AdapterSummary> {
       "WebGPU is not available in this browser. Use Chrome 113+, Edge 113+, Safari 18+, or Firefox Nightly with WebGPU enabled."
     );
   }
+  // Without a graphics adapter the WASM start-up stops for good instead of failing, so ask first.
+  const gpu = navigator.gpu as { requestAdapter(): Promise<unknown> };
+  if (!(await gpu.requestAdapter())) {
+    throw new Error(
+      "This browser found no graphics card that it can use. Turn on hardware acceleration in the browser settings, or update the graphics driver."
+    );
+  }
   await ensureWasmInitialized();
   const adapter = (await wasmInitWebGpu()) as AdapterSummary;
   const reason = unsupportedReason(adapter);

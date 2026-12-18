@@ -11,7 +11,7 @@ import type {
   StepStats,
   TrainingPoint,
 } from "@po3dgs/web-sdk";
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 export interface StepTiming {
   step: PipelineStep;
@@ -55,6 +55,8 @@ class JobLog {
   refines: RefinePoint[] = [];
   cloud: CloudStats | null = null;
   grid: GridBalanceSummary | null = null;
+  /** The step at which the number of splats levelled off, as the trainer reported it. */
+  saturatedAt: number | null = null;
   trainStarted: number | null = null;
   trainMs: number | null = null;
 
@@ -91,6 +93,7 @@ class JobLog {
     this.refines = [];
     this.cloud = null;
     this.grid = null;
+    this.saturatedAt = null;
     this.trainStarted = null;
     this.trainMs = null;
     this.changed();
@@ -147,6 +150,7 @@ class JobLog {
     }
     this.cloud = stats.cloud ?? this.cloud;
     this.grid = stats.grid ?? this.grid;
+    this.saturatedAt = stats.saturation?.step ?? this.saturatedAt;
     this.changed();
   }
 
@@ -163,10 +167,30 @@ class JobLog {
 
 export const jobLog = new JobLog();
 
-/** The job's log; the component renders again whenever a batch of changes has arrived. */
-export function useJobLog(): JobLog {
+/**
+ * The job's log; the component renders again whenever a batch of changes has arrived, or at most
+ * every `everyMs` for pages that need not follow the job closely.
+ */
+export function useJobLog(everyMs = 0): JobLog {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!everyMs) return jobLog.subscribe(listener);
+      let timer = 0;
+      const stop = jobLog.subscribe(() => {
+        timer ||= window.setTimeout(() => {
+          timer = 0;
+          listener();
+        }, everyMs);
+      });
+      return () => {
+        window.clearTimeout(timer);
+        stop();
+      };
+    },
+    [everyMs]
+  );
   useSyncExternalStore(
-    jobLog.subscribe,
+    subscribe,
     () => jobLog.version,
     () => 0
   );

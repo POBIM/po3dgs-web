@@ -109,6 +109,10 @@ export const ORBIT_PRESETS = {
 const ORBIT_SIZE = 400;
 /** A preview stops training for a render and a readback, so it only refreshes this often. */
 const TRAINING_PREVIEW_MS = 1500;
+/** The 3D view gets new splats at most this often while they train, */
+const CLOUD_MS = 2000;
+/** and copying them out takes at most this share of the time. */
+const CLOUD_SHARE = 0.03;
 const PUBLISH_MS = 100;
 const SPEED_WINDOW_MS = 1000;
 const MAX_LOSS_POINTS = 600;
@@ -201,6 +205,10 @@ class StudioSession {
   private orbitDragging = false;
   private previewPending = false;
   private previewAt = 0;
+  /** 3D views on screen. */
+  private scenes = 0;
+  private cloudPending = false;
+  private cloudDue = 0;
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -632,6 +640,7 @@ class StudioSession {
         }
         if (now - published > PUBLISH_MS) publish();
         if (now - this.previewAt > TRAINING_PREVIEW_MS) void this.requestPreview();
+        if (now > this.cloudDue) void this.requestCloud();
         if (now - yielded > 50) {
           await nextTask();
           yielded = performance.now();
@@ -654,9 +663,39 @@ class StudioSession {
       this.toast(this.t("toast.train_done", last.step.toLocaleString(), last.num_splats.toLocaleString()));
     }
     void this.requestPreview();
+    void this.requestCloud();
   }
 
   // ---- Live preview ------------------------------------------------------------------
+
+  /** A 3D view is on screen until the returned function is called. */
+  watchScene = (): (() => void) => {
+    this.scenes++;
+    void this.requestCloud();
+    return () => {
+      this.scenes--;
+    };
+  };
+
+  /** Give the 3D view the splats as they are now, unless nobody looks or it has them already. */
+  private async requestCloud(): Promise<void> {
+    if (this.cloudPending || this.scenes === 0 || document.hidden) return;
+    this.cloudPending = true;
+    try {
+      await this.use(async (trainer) => {
+        if (jobLog.splats?.step === trainer.stepCount) return;
+        const started = performance.now();
+        const cloud = await trainer.splatCloud();
+        const ended = performance.now();
+        this.cloudDue = ended + Math.max(CLOUD_MS, (ended - started) / CLOUD_SHARE);
+        if (cloud && trainer === this.trainer) jobLog.setSplats(cloud);
+      });
+    } catch (err) {
+      this.log(`3D view failed: ${String(err)}`);
+    } finally {
+      this.cloudPending = false;
+    }
+  }
 
   /** The viewer's canvases while it is on screen. */
   mountViewer(canvases: Canvases): () => void {
