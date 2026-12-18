@@ -5,6 +5,7 @@ use crate::model::splats::SplatRenderMode;
 use crate::rendering::kernels::types::RasterizeUniformsLaunch;
 use crate::rendering::sh::sh_coeffs_for_degree;
 use burn::backend::TensorMetadata;
+use burn::backend::ops::FloatTensorOps;
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::cubecl::CubeCount;
 use burn::cubecl::CubeDim;
@@ -134,7 +135,39 @@ impl SplatBwdOps for CubeBackend {
             }
             use kernels::rasterize_backwards::{
                 CasAtomicAdd, HfAtomicAdd, rasterize_backwards_kernel,
+                rasterize_backwards_web_kernel,
             };
+            if !error_growth && !entropy_reg {
+                macro_rules! launch_bwd_web {
+                    ($a:ty, $s:expr) => {
+                        rasterize_backwards_web_kernel::launch::<$a>(
+                            &client,
+                            cube_count,
+                            cube_dim,
+                            compact_gid_from_isect.into_tensor_arg(),
+                            tile_offsets.into_tensor_arg(),
+                            projected_splats.into_tensor_arg(),
+                            out_img.into_tensor_arg(),
+                            v_output.into_tensor_arg(),
+                            v_combined.clone().into_tensor_arg(),
+                            uniforms,
+                            sub_phase,
+                            smooth_cutoff,
+                            extent_skip,
+                            project_uniforms.projection.eval3d(),
+                            crate::rendering::kernels::eval3d::lens(&project_uniforms),
+                            $s,
+                        )
+                    };
+                }
+                match (hard_floats, stride) {
+                    (true, 2) => launch_bwd_web!(HfAtomicAdd, 2u32),
+                    (true, _) => launch_bwd_web!(HfAtomicAdd, 1u32),
+                    (false, 2) => launch_bwd_web!(CasAtomicAdd, 2u32),
+                    (false, _) => launch_bwd_web!(CasAtomicAdd, 1u32),
+                }
+                return;
+            }
             macro_rules! launch_bwd {
                 ($a:ty, $s:expr) => {
                     rasterize_backwards_kernel::launch::<$a>(
@@ -205,10 +238,7 @@ impl SplatBwdOps for CubeBackend {
         // kernel writes every row, so no fill.
         let rows = project_uniforms.num_visible as usize + 1;
         let coeffs = if color_grads { 1 } else { sh_coeffs_for_degree(project_uniforms.sh_degree) as usize };
-        let v_transforms = create_tensor([rows, 10], &device, DType::F32);
         let v_coeffs = create_tensor([rows, coeffs, 3], &device, DType::F32);
-        let v_raw_opac = create_tensor([rows], &device, DType::F32);
-        let v_refine_weight = create_tensor([rows], &device, DType::F32);
         let num_blocks = if track_pose {
             rows.div_ceil(kernels::project_backwards::WG_SIZE as usize).max(1)
         } else {
@@ -219,34 +249,82 @@ impl SplatBwdOps for CubeBackend {
         let uniforms = project_uniforms.to_launch_object();
         let cube_dim = CubeDim::new_1d(kernels::project_backwards::WG_SIZE);
 
-        tracing::trace_span!("ProjectBackwards").in_scope(|| {
-            kernels::project_backwards::project_backwards_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, rows, cube_dim),
-                cube_dim,
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opac.into_tensor_arg(),
-                min_scale.into_tensor_arg(),
-                global_from_compact_gid.into_tensor_arg(),
-                v_combined.into_tensor_arg(),
-                v_transforms.clone().into_tensor_arg(),
-                v_coeffs.clone().into_tensor_arg(),
-                v_raw_opac.clone().into_tensor_arg(),
-                v_refine_weight.clone().into_tensor_arg(),
-                v_pose.clone().into_tensor_arg(),
-                uniforms,
-                num_blocks as u32,
-                mip_splat,
-                has_min_scale,
-                project_uniforms.sh_degree,
-                project_uniforms.sh_eval_degree,
-                project_uniforms.camera_model,
-                project_uniforms.projection,
-                color_grads,
-                track_pose,
+        let (v_transforms, v_raw_opac, v_refine_weight) = if !has_min_scale && !track_pose {
+            let v_packed = create_tensor([rows, 12], &device, DType::F32);
+            tracing::trace_span!("ProjectBackwardsWeb").in_scope(|| {
+                kernels::project_backwards::project_backwards_web_kernel::launch(
+                    &client,
+                    calculate_cube_count_elemwise(&client, rows, cube_dim),
+                    cube_dim,
+                    transforms.into_tensor_arg(),
+                    sh_coeffs.into_tensor_arg(),
+                    raw_opac.into_tensor_arg(),
+                    global_from_compact_gid.into_tensor_arg(),
+                    v_combined.into_tensor_arg(),
+                    v_packed.clone().into_tensor_arg(),
+                    v_coeffs.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    project_uniforms.sh_degree,
+                    project_uniforms.sh_eval_degree,
+                    project_uniforms.camera_model,
+                    project_uniforms.projection,
+                    color_grads,
+                );
+            });
+            let v_transforms = into_contiguous(Self::float_slice(
+                v_packed.clone(),
+                &[(0..rows).into(), (0..10).into()],
+            ));
+            let v_raw_opac = Self::float_reshape(
+                into_contiguous(Self::float_slice(
+                    v_packed.clone(),
+                    &[(0..rows).into(), (10..11).into()],
+                )),
+                [rows].into(),
             );
-        });
+            let v_refine_weight = Self::float_reshape(
+                into_contiguous(Self::float_slice(
+                    v_packed,
+                    &[(0..rows).into(), (11..12).into()],
+                )),
+                [rows].into(),
+            );
+            (v_transforms, v_raw_opac, v_refine_weight)
+        } else {
+            let v_transforms = create_tensor([rows, 10], &device, DType::F32);
+            let v_raw_opac = create_tensor([rows], &device, DType::F32);
+            let v_refine_weight = create_tensor([rows], &device, DType::F32);
+            tracing::trace_span!("ProjectBackwards").in_scope(|| {
+                kernels::project_backwards::project_backwards_kernel::launch(
+                    &client,
+                    calculate_cube_count_elemwise(&client, rows, cube_dim),
+                    cube_dim,
+                    transforms.into_tensor_arg(),
+                    sh_coeffs.into_tensor_arg(),
+                    raw_opac.into_tensor_arg(),
+                    min_scale.into_tensor_arg(),
+                    global_from_compact_gid.into_tensor_arg(),
+                    v_combined.into_tensor_arg(),
+                    v_transforms.clone().into_tensor_arg(),
+                    v_coeffs.clone().into_tensor_arg(),
+                    v_raw_opac.clone().into_tensor_arg(),
+                    v_refine_weight.clone().into_tensor_arg(),
+                    v_pose.clone().into_tensor_arg(),
+                    uniforms,
+                    num_blocks as u32,
+                    mip_splat,
+                    has_min_scale,
+                    project_uniforms.sh_degree,
+                    project_uniforms.sh_eval_degree,
+                    project_uniforms.camera_model,
+                    project_uniforms.projection,
+                    color_grads,
+                    track_pose,
+                );
+            });
+            (v_transforms, v_raw_opac, v_refine_weight)
+        };
 
         SplatGrads {
             v_transforms,

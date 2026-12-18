@@ -266,6 +266,139 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
     }
 }
 
+/// WebGPU-portable backward rasterizer using 6 tensor bindings (+1 info = 7 storage buffers).
+/// Omits unused `error_map`, `ray_entropy`, and `entropy_weights` buffers.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_backwards_web_kernel<A: AtomicAddF32>(
+    compact_gid_from_isect: &Tensor<u32>,
+    tile_offsets: &Tensor<u32>,
+    projected: &Tensor<f32>,
+    output: &Tensor<f32>,
+    v_output: &Tensor<f32>,
+    v_splats: &mut Tensor<Atomic<A::Storage>>,
+    u: RasterizeUniforms,
+    sub_phase: u32,
+    #[comptime] smooth_cutoff: bool,
+    #[comptime] extent_skip: bool,
+    #[comptime] eval3d: bool,
+    #[comptime] lens: [u32; 9],
+    #[comptime] sub_stride: u32,
+) {
+    let (tile_id, tile_origin_x, tile_origin_y) = tile_origin(u.tile_bw);
+    let tile_x = tile_id % u.tile_bw;
+    let tile_y = tile_id / u.tile_bw;
+    let mut sub_ox = 0u32;
+    let mut sub_oy = 0u32;
+    if comptime![sub_stride > 1u32] {
+        let p_idx = (sub_phase + tile_x * 3u32 + tile_y * 7u32 + (tile_x ^ tile_y)) & 3u32;
+        sub_ox = p_idx & 1u32;
+        sub_oy = (p_idx >> 1u32) & 1u32;
+    }
+    let active_w = comptime![TILE_WIDTH / sub_stride];
+    let active_pixels = comptime![active_w * active_w];
+    let mut rays =
+        Shared::new_slice(comptime![if eval3d { active_pixels as usize * 3 } else { 1 }]);
+    if comptime![eval3d] {
+        for p in 0u32..(active_pixels / SPLAT_BATCH) {
+            let rank = UNIT_POS + p * SPLAT_BATCH;
+            let px = tile_origin_x + (rank % active_w) * sub_stride + sub_ox;
+            let py = tile_origin_y + (rank / active_w) * sub_stride + sub_oy;
+            let ray = kb4_ray(px as f32 + 0.5f32 + u.ray_x, py as f32 + 0.5f32 + u.ray_y, lens);
+            let b = (rank * 3u32) as usize;
+            rays[b] = ray.x();
+            rays[b + 1] = ray.y();
+            rays[b + 2] = ray.z();
+        }
+    }
+    sync_cube();
+    let mut pix_state = Shared::new_slice(comptime![(active_pixels * 4u32) as usize]);
+    let mut pix_rem_h = Shared::new_slice(1usize);
+    load_pixel_state(
+        output,
+        output,
+        u,
+        tile_origin_x,
+        tile_origin_y,
+        sub_ox,
+        sub_oy,
+        &mut pix_state,
+        &mut pix_rem_h,
+        false,
+        sub_stride,
+    );
+    let (range_lo, range_hi) = load_range(tile_offsets, tile_id);
+    let num_splats_in_tile = range_hi - range_lo;
+    let rounds = (num_splats_in_tile + SPLAT_BATCH - 1u32) / SPLAT_BATCH;
+
+    let mut batch_idx = 0u32;
+    while batch_idx < rounds {
+        let (compact_gid, splat, splat_active) = load_splat_for_batch(
+            compact_gid_from_isect,
+            projected,
+            range_lo,
+            num_splats_in_tile,
+            batch_idx,
+        );
+        let ray_splat = if comptime![eval3d] {
+            read_ray_splat(projected, compact_gid)
+        } else {
+            RaySplat::zero()
+        };
+        let grad = accumulate_grads_for_batch(
+            splat,
+            splat_active,
+            tile_origin_x,
+            tile_origin_y,
+            sub_ox,
+            sub_oy,
+            num_splats_in_tile,
+            batch_idx,
+            &mut pix_state,
+            &mut pix_rem_h,
+            output,
+            v_output,
+            output,
+            output,
+            u,
+            smooth_cutoff,
+            extent_skip,
+            false,
+            false,
+            eval3d,
+            sub_stride,
+            ray_splat,
+            &rays,
+        );
+        if splat_active {
+            let gscale = comptime![(sub_stride * sub_stride) as f32];
+            let base = compact_gid as usize * comptime![if eval3d { 19usize } else { 10usize }];
+            A::add(&v_splats[base], grad.xy_x * gscale);
+            A::add(&v_splats[base + 1], grad.xy_y * gscale);
+            A::add(&v_splats[base + 2], grad.conic_x * gscale);
+            A::add(&v_splats[base + 3], grad.conic_y * gscale);
+            A::add(&v_splats[base + 4], grad.conic_z * gscale);
+            A::add(&v_splats[base + 5], grad.rgb_r * gscale);
+            A::add(&v_splats[base + 6], grad.rgb_g * gscale);
+            A::add(&v_splats[base + 7], grad.rgb_b * gscale);
+            A::add(&v_splats[base + 8], grad.alpha * gscale);
+            A::add(&v_splats[base + 9], grad.refine * gscale);
+            if comptime![eval3d] {
+                A::add(&v_splats[base + 10], grad.rm_x * gscale);
+                A::add(&v_splats[base + 11], grad.rm_y * gscale);
+                A::add(&v_splats[base + 12], grad.rm_z * gscale);
+                A::add(&v_splats[base + 13], grad.rp00 * gscale);
+                A::add(&v_splats[base + 14], grad.rp01 * gscale);
+                A::add(&v_splats[base + 15], grad.rp02 * gscale);
+                A::add(&v_splats[base + 16], grad.rp11 * gscale);
+                A::add(&v_splats[base + 17], grad.rp12 * gscale);
+                A::add(&v_splats[base + 18], grad.rp22 * gscale);
+            }
+        }
+        batch_idx += 1u32;
+    }
+}
+
 #[cube]
 fn tile_origin(tile_bw: u32) -> (u32, u32, u32) {
     let tile_id = CUBE_POS as u32;

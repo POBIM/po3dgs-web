@@ -41,6 +41,30 @@ pub fn clamp_counts_kernel(
     }
 }
 
+/// Packed variant reading `[raw_visible, raw_intersections]` from one 2-element buffer.
+#[cube(launch)]
+pub fn clamp_counts_packed_kernel(
+    raw_counts: &Tensor<u32>,
+    counts: &mut Tensor<u32>,
+    visible_n: &mut Tensor<u32>,
+    intersections_n: &mut Tensor<u32>,
+    cap_visible: u32,
+    cap_intersections: u32,
+) {
+    if ABSOLUTE_POS == 0usize {
+        let v = raw_counts[0usize];
+        let i = raw_counts[1usize];
+        let cv = min(v, cap_visible);
+        let ci = min(i, cap_intersections);
+        counts[0usize] = cv;
+        counts[1usize] = ci;
+        visible_n[0usize] = cv;
+        intersections_n[0usize] = ci;
+        counts[2usize] = v;
+        counts[3usize] = i;
+    }
+}
+
 /// Over the (capacity-sized) depth-sorted visible list: slot `i < visible`
 /// gets its splat's intersection count; every slot past the real count is
 /// reset to splat 0 with a zero count, so the prefix sum stays flat and later

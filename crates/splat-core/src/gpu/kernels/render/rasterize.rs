@@ -239,3 +239,159 @@ pub fn rasterize_kernel(
         }
     }
 }
+
+/// WebGPU-portable f32 RGBA rasterizer using only 4 tensor bindings (+1 info = 5 storage buffers).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_web_kernel(
+    compact_gid_from_isect: &Tensor<u32>,
+    tile_offsets: &mut Tensor<u32>,
+    projected: &Tensor<f32>,
+    out_img_f32: &mut Tensor<f32>,
+    u: RasterizeUniforms,
+    tile_bw_div: FastDivmod<u32>,
+    #[comptime] smooth_cutoff: bool,
+    #[comptime] eval3d: bool,
+    #[comptime] lens: [u32; 9],
+) {
+    let lanes = comptime![if eval3d { 18u32 } else { 9u32 }];
+    let global_id = ABSOLUTE_POS as u32;
+    let (pix_x, pix_y) = map_1d_to_2d(global_id, tile_bw_div);
+    let pix_id = pix_x + pix_y * u.img_w;
+    let pixel_coord_x = pix_x as f32 + 0.5f32;
+    let pixel_coord_y = pix_y as f32 + 0.5f32;
+    let mut ray = Vec3A::new(0.0f32, 0.0f32, 1.0f32);
+    if comptime![eval3d] {
+        ray = kb4_ray(pixel_coord_x + u.ray_x, pixel_coord_y + u.ray_y, lens);
+    }
+    let tile_loc_x = pix_x / TILE_WIDTH;
+    let tile_loc_y = pix_y / TILE_WIDTH;
+    let tile_id = tile_loc_x + tile_loc_y * u.tile_bw;
+    let inside = pix_x < u.img_w && pix_y < u.img_h;
+
+    let mut local_batch = Shared::new_slice((TILE_SIZE * lanes) as usize);
+    let num_done_atomic = Shared::<[Atomic<u32>]>::new_slice(1usize);
+    let max_useful_isect = Shared::<[Atomic<u32>]>::new_slice(1usize);
+    let mut range = Shared::new_slice(2usize);
+
+    let local_idx = UNIT_POS;
+    if local_idx == 0u32 {
+        range[0] = tile_offsets[(tile_id * 2u32) as usize];
+        range[1] = tile_offsets[(tile_id * 2u32 + 1u32) as usize];
+        Atomic::store(&num_done_atomic[0], 0u32);
+    }
+
+    let range_lo = workgroup_uniform_load(&range[0]);
+    let range_hi = workgroup_uniform_load(&range[1]);
+
+    if local_idx == 0u32 {
+        Atomic::store(&max_useful_isect[0], range_lo);
+    }
+
+    let mut t_acc = 1.0f32;
+    let mut pix_r = 0.0f32;
+    let mut pix_g = 0.0f32;
+    let mut pix_b = 0.0f32;
+    let mut done = !inside;
+    let mut last_useful_isect = range_lo;
+
+    if done {
+        Atomic::fetch_add(&num_done_atomic[0], 1u32);
+    }
+    sync_cube();
+
+    let mut batch_start = range_lo;
+    while batch_start < range_hi {
+        if workgroup_uniform_load_atomic(&num_done_atomic[0]) >= TILE_SIZE {
+            break;
+        }
+        let remaining = min(TILE_SIZE, range_hi - batch_start);
+        let load_isect_id = batch_start + local_idx;
+        let mut compact_gid = 0u32;
+        if local_idx < remaining {
+            compact_gid = compact_gid_from_isect[load_isect_id as usize];
+        }
+        if local_idx < remaining {
+            let src_base = (compact_gid * lanes) as usize;
+            let dst_base = (local_idx * lanes) as usize;
+            #[unroll]
+            for lane in 0..comptime![if eval3d { 18usize } else { 9usize }] {
+                local_batch[dst_base + lane] = projected[src_base + lane];
+            }
+        }
+        sync_cube();
+
+        let was_done = done;
+        let mut t = 0u32;
+        while !done && t < remaining {
+            let dst_base = (t * lanes) as usize;
+            let xy_x = local_batch[dst_base];
+            let xy_y = local_batch[dst_base + 1];
+            let conic = Sym2 {
+                c00: local_batch[dst_base + 2],
+                c01: local_batch[dst_base + 3],
+                c11: local_batch[dst_base + 4],
+            };
+            let color_a = local_batch[dst_base + 5];
+            let sigma = if comptime![eval3d] {
+                let rs = RaySplat {
+                    mean: Vec3A::new(
+                        local_batch[dst_base + 9],
+                        local_batch[dst_base + 10],
+                        local_batch[dst_base + 11],
+                    ),
+                    precision: Sym3 {
+                        c00: local_batch[dst_base + 12],
+                        c01: local_batch[dst_base + 13],
+                        c02: local_batch[dst_base + 14],
+                        c11: local_batch[dst_base + 15],
+                        c12: local_batch[dst_base + 16],
+                        c22: local_batch[dst_base + 17],
+                    },
+                };
+                rs.sigma(rs.residual(ray))
+            } else {
+                calc_sigma(pixel_coord_x, pixel_coord_y, conic, xy_x, xy_y)
+            };
+            let alpha = min(0.999f32, color_a * f32::exp(-sigma));
+            let w_cut = if comptime![smooth_cutoff] {
+                alpha_cutoff_weight(alpha)
+            } else {
+                select(alpha >= ALPHA_CUTOFF_MID, 1.0f32, 0.0f32)
+            };
+            if sigma >= 0.0f32 && w_cut > 0.0f32 {
+                let alpha_eff = alpha * w_cut;
+                let next_t = t_acc * (1.0f32 - alpha_eff);
+                if next_t <= 1.0e-4f32 {
+                    done = true;
+                } else {
+                    let vis = alpha_eff * t_acc;
+                    pix_r += max(local_batch[dst_base + 6], 0.0f32) * vis;
+                    pix_g += max(local_batch[dst_base + 7], 0.0f32) * vis;
+                    pix_b += max(local_batch[dst_base + 8], 0.0f32) * vis;
+                    t_acc = next_t;
+                    last_useful_isect = batch_start + t + 1u32;
+                }
+            }
+            t += 1u32;
+        }
+        if !was_done && done {
+            Atomic::fetch_add(&num_done_atomic[0], 1u32);
+        }
+        batch_start += TILE_SIZE;
+    }
+
+    if inside {
+        let base = (pix_id * 4u32) as usize;
+        out_img_f32[base] = pix_r + t_acc * u.bg_r;
+        out_img_f32[base + 1] = pix_g + t_acc * u.bg_g;
+        out_img_f32[base + 2] = pix_b + t_acc * u.bg_b;
+        out_img_f32[base + 3] = 1.0f32 - t_acc;
+    }
+
+    Atomic::fetch_max(&max_useful_isect[0], last_useful_isect);
+    sync_cube();
+    if local_idx == 0u32 {
+        tile_offsets[(tile_id * 2u32 + 1u32) as usize] = Atomic::load(&max_useful_isect[0]);
+    }
+}

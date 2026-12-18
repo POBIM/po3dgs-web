@@ -117,6 +117,7 @@ impl SplatOps for CubeBackend {
         let client = transforms.client.clone();
         let kt_project = web_time::Instant::now();
 
+        let use_web_pf = !tile_mask && !has_min_scale;
         let (
             global_from_presort_gid,
             compact_from_global,
@@ -126,6 +127,7 @@ impl SplatOps for CubeBackend {
             max_radius,
             num_visible_buf,
             num_intersections_buf,
+            raw_counts_packed,
         ) = {
             let project_uniforms: &shaders::helpers::ProjectUniforms = &project_uniforms;
             let _span = tracing::trace_span!("ProjectSplats").entered();
@@ -133,44 +135,65 @@ impl SplatOps for CubeBackend {
             let total_splats = project_uniforms.total_splats as usize;
             let num_visible_buf = Self::int_zeros([1].into(), &device, IntDType::U32);
             let num_intersections_buf = Self::int_zeros([1].into(), &device, IntDType::U32);
+            let raw_counts_packed = Self::int_zeros([2].into(), &device, IntDType::U32);
             let intersect_counts = Self::int_zeros([total_splats].into(), &device, IntDType::U32);
             let max_radius = Self::float_zeros([total_splats].into(), &device, FloatDType::F32);
 
             let global_from_presort_gid = create_tensor([total_splats], &device, DType::U32);
-            // Written for every splat by the kernel, so no zero-fill.
             let compact_from_global = create_tensor([total_splats], &device, DType::U32);
-            let opacities = create_tensor([total_splats], &device, DType::F32);
+            let opacities = Self::float_zeros([total_splats].into(), &device, FloatDType::F32);
             let depths = create_tensor([total_splats], &device, DType::F32);
 
             let uniforms = project_uniforms.to_launch_object();
             let cube_dim = CubeDim::new_1d(kernels::project_forward::WG_SIZE);
 
             if total_splats > 0 {
-                kernels::project_forward::project_forward_kernel::launch(
-                    &client,
-                    calculate_cube_count_elemwise(&client, total_splats, cube_dim),
-                    cube_dim,
-                    active_tiles.clone().into_tensor_arg(),
-                    transforms.clone().into_tensor_arg(),
-                    raw_opacities.clone().into_tensor_arg(),
-                    min_scale.clone().into_tensor_arg(),
-                    global_from_presort_gid.clone().into_tensor_arg(),
-                    compact_from_global.clone().into_tensor_arg(),
-                    opacities.clone().into_tensor_arg(),
-                    depths.clone().into_tensor_arg(),
-                    num_visible_buf.clone().into_tensor_arg(),
-                    intersect_counts.clone().into_tensor_arg(),
-                    num_intersections_buf.clone().into_tensor_arg(),
-                    max_radius.clone().into_tensor_arg(),
-                    uniforms,
-                    tile_mask,
-                    mip_splat,
-                    has_min_scale,
-                    camera.camera_model,
-                    crate::rendering::depth_key::distance_depth(&camera.camera_model),
-                    project_uniforms.projection,
-                    matches!(pass, RasterPass::ForwardNormalized),
-                );
+                if use_web_pf {
+                    kernels::project_forward::project_forward_web_kernel::launch(
+                        &client,
+                        calculate_cube_count_elemwise(&client, total_splats, cube_dim),
+                        cube_dim,
+                        transforms.clone().into_tensor_arg(),
+                        raw_opacities.clone().into_tensor_arg(),
+                        global_from_presort_gid.clone().into_tensor_arg(),
+                        compact_from_global.clone().into_tensor_arg(),
+                        depths.clone().into_tensor_arg(),
+                        intersect_counts.clone().into_tensor_arg(),
+                        raw_counts_packed.clone().into_tensor_arg(),
+                        uniforms,
+                        mip_splat,
+                        camera.camera_model,
+                        crate::rendering::depth_key::distance_depth(&camera.camera_model),
+                        project_uniforms.projection,
+                        matches!(pass, RasterPass::ForwardNormalized),
+                    );
+                } else {
+                    kernels::project_forward::project_forward_kernel::launch(
+                        &client,
+                        calculate_cube_count_elemwise(&client, total_splats, cube_dim),
+                        cube_dim,
+                        active_tiles.clone().into_tensor_arg(),
+                        transforms.clone().into_tensor_arg(),
+                        raw_opacities.clone().into_tensor_arg(),
+                        min_scale.clone().into_tensor_arg(),
+                        global_from_presort_gid.clone().into_tensor_arg(),
+                        compact_from_global.clone().into_tensor_arg(),
+                        opacities.clone().into_tensor_arg(),
+                        depths.clone().into_tensor_arg(),
+                        num_visible_buf.clone().into_tensor_arg(),
+                        intersect_counts.clone().into_tensor_arg(),
+                        num_intersections_buf.clone().into_tensor_arg(),
+                        max_radius.clone().into_tensor_arg(),
+                        uniforms,
+                        tile_mask,
+                        mip_splat,
+                        has_min_scale,
+                        camera.camera_model,
+                        crate::rendering::depth_key::distance_depth(&camera.camera_model),
+                        project_uniforms.projection,
+                        matches!(pass, RasterPass::ForwardNormalized),
+                    );
+                }
             }
             (
                 global_from_presort_gid,
@@ -181,6 +204,7 @@ impl SplatOps for CubeBackend {
                 max_radius,
                 num_visible_buf,
                 num_intersections_buf,
+                raw_counts_packed,
             )
         };
 
@@ -197,25 +221,45 @@ impl SplatOps for CubeBackend {
             Some((v, i)) => (v, i, None),
             None if total_splats == 0 => (1, 1, Some((0u32, 0u32))),
             None => {
-                let tp = TransactionPrimitive::<Self>::new(
-                    vec![],
-                    vec![],
-                    vec![num_visible_buf.clone(), num_intersections_buf.clone()],
-                    vec![],
-                );
-                let wait = web_time::Instant::now();
-                let data = <Self as TransactionOps<Self>>::tr_execute(tp)
-                    .await
-                    .expect("Failed to read counts");
-                crate::telemetry::timing::host::add("count_readback", wait);
-                let num_visible = data.read_ints[0]
-                    .clone()
-                    .try_into_vec::<u32>()
-                    .expect("num_visible")[0];
-                let num_intersections = data.read_ints[1]
-                    .clone()
-                    .try_into_vec::<u32>()
-                    .expect("num_intersections")[0];
+                let (num_visible, num_intersections) = if use_web_pf {
+                    let tp = TransactionPrimitive::<Self>::new(
+                        vec![],
+                        vec![],
+                        vec![raw_counts_packed.clone()],
+                        vec![],
+                    );
+                    let wait = web_time::Instant::now();
+                    let data = <Self as TransactionOps<Self>>::tr_execute(tp)
+                        .await
+                        .expect("Failed to read packed counts");
+                    crate::telemetry::timing::host::add("count_readback", wait);
+                    let raw = data.read_ints[0]
+                        .clone()
+                        .try_into_vec::<u32>()
+                        .expect("raw_counts");
+                    (raw[0], raw[1])
+                } else {
+                    let tp = TransactionPrimitive::<Self>::new(
+                        vec![],
+                        vec![],
+                        vec![num_visible_buf.clone(), num_intersections_buf.clone()],
+                        vec![],
+                    );
+                    let wait = web_time::Instant::now();
+                    let data = <Self as TransactionOps<Self>>::tr_execute(tp)
+                        .await
+                        .expect("Failed to read counts");
+                    crate::telemetry::timing::host::add("count_readback", wait);
+                    let num_visible = data.read_ints[0]
+                        .clone()
+                        .try_into_vec::<u32>()
+                        .expect("num_visible")[0];
+                    let num_intersections = data.read_ints[1]
+                        .clone()
+                        .try_into_vec::<u32>()
+                        .expect("num_intersections")[0];
+                    (num_visible, num_intersections)
+                };
                 if speculative::tracking() {
                     speculative::record(
                         (img_size.x, img_size.y),
@@ -243,18 +287,32 @@ impl SplatOps for CubeBackend {
             let counts = create_tensor([4], &device, DType::U32);
             let visible_n = create_tensor([1], &device, DType::U32);
             let intersections_n = create_tensor([1], &device, DType::U32);
-            kernels::count_guards::clamp_counts_kernel::launch(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(1),
-                num_visible_buf.clone().into_tensor_arg(),
-                num_intersections_buf.clone().into_tensor_arg(),
-                counts.clone().into_tensor_arg(),
-                visible_n.clone().into_tensor_arg(),
-                intersections_n.clone().into_tensor_arg(),
-                cap_visible,
-                cap_intersections,
-            );
+            if use_web_pf {
+                kernels::count_guards::clamp_counts_packed_kernel::launch(
+                    &client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(1),
+                    raw_counts_packed.clone().into_tensor_arg(),
+                    counts.clone().into_tensor_arg(),
+                    visible_n.clone().into_tensor_arg(),
+                    intersections_n.clone().into_tensor_arg(),
+                    cap_visible,
+                    cap_intersections,
+                );
+            } else {
+                kernels::count_guards::clamp_counts_kernel::launch(
+                    &client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(1),
+                    num_visible_buf.clone().into_tensor_arg(),
+                    num_intersections_buf.clone().into_tensor_arg(),
+                    counts.clone().into_tensor_arg(),
+                    visible_n.clone().into_tensor_arg(),
+                    intersections_n.clone().into_tensor_arg(),
+                    cap_visible,
+                    cap_intersections,
+                );
+            }
             (counts, visible_n, intersections_n)
         };
         if spec.is_some() {
@@ -332,26 +390,47 @@ impl SplatOps for CubeBackend {
             // real count on the device.
             let uniforms = project_uniforms.to_launch_object();
             let cube_dim = CubeDim::new_1d(kernels::project_visible::WG_SIZE);
-            kernels::project_visible::project_visible_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(&client, num_visible_sz, cube_dim),
-                cube_dim,
-                transforms.into_tensor_arg(),
-                sh_coeffs.into_tensor_arg(),
-                raw_opacities.into_tensor_arg(),
-                min_scale.into_tensor_arg(),
-                counts.clone().into_tensor_arg(),
-                global_from_compact_gid.clone().into_tensor_arg(),
-                compact_from_global.clone().into_tensor_arg(),
-                projected_splats.clone().into_tensor_arg(),
-                uniforms,
-                mip_splat,
-                has_min_scale,
-                sh_degree,
-                sh_eval_degree,
-                camera.camera_model,
-                project_uniforms.projection,
-            );
+            if !has_min_scale {
+                kernels::project_visible::project_visible_web_kernel::launch(
+                    &client,
+                    calculate_cube_count_elemwise(&client, num_visible_sz, cube_dim),
+                    cube_dim,
+                    transforms.into_tensor_arg(),
+                    sh_coeffs.into_tensor_arg(),
+                    raw_opacities.into_tensor_arg(),
+                    counts.clone().into_tensor_arg(),
+                    global_from_compact_gid.clone().into_tensor_arg(),
+                    compact_from_global.clone().into_tensor_arg(),
+                    projected_splats.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    sh_degree,
+                    sh_eval_degree,
+                    camera.camera_model,
+                    project_uniforms.projection,
+                );
+            } else {
+                kernels::project_visible::project_visible_kernel::launch(
+                    &client,
+                    calculate_cube_count_elemwise(&client, num_visible_sz, cube_dim),
+                    cube_dim,
+                    transforms.into_tensor_arg(),
+                    sh_coeffs.into_tensor_arg(),
+                    raw_opacities.into_tensor_arg(),
+                    min_scale.into_tensor_arg(),
+                    counts.clone().into_tensor_arg(),
+                    global_from_compact_gid.clone().into_tensor_arg(),
+                    compact_from_global.clone().into_tensor_arg(),
+                    projected_splats.clone().into_tensor_arg(),
+                    uniforms,
+                    mip_splat,
+                    has_min_scale,
+                    sh_degree,
+                    sh_eval_degree,
+                    camera.camera_model,
+                    project_uniforms.projection,
+                );
+            }
         });
         let kt = crate::telemetry::timing::host::kernel_mark::<Self>(&device, "k.project_visible", kt);
         let buffer_size = cap_intersections as usize;
@@ -451,34 +530,53 @@ impl SplatOps for CubeBackend {
             );
             // One cube per tile, one thread per pixel in it.
             let cube_dim = CubeDim::new_1d(shaders::helpers::TILE_SIZE);
-            kernels::rasterize::rasterize_kernel::launch(
-                &client,
-                calculate_cube_count_elemwise(
+            if bwd_info && !track_entropy && !matches!(pass, RasterPass::ForwardNormalized) {
+                kernels::rasterize::rasterize_web_kernel::launch(
                     &client,
-                    (num_tiles * shaders::helpers::TILE_SIZE) as usize,
+                    calculate_cube_count_elemwise(
+                        &client,
+                        (num_tiles * shaders::helpers::TILE_SIZE) as usize,
+                        cube_dim,
+                    ),
                     cube_dim,
-                ),
-                cube_dim,
-                compact_gid_from_isect.clone().into_tensor_arg(),
-                tile_offsets.clone().into_tensor_arg(),
-                projected_splats.clone().into_tensor_arg(),
-                out_packed_arg.into_tensor_arg(),
-                out_f32_arg.into_tensor_arg(),
-                global_from_compact_gid.clone().into_tensor_arg(),
-                visible.clone().into_tensor_arg(),
-                peak_weight_q.clone().into_tensor_arg(),
-                ray_entropy.clone().into_tensor_arg(),
-                uniforms,
-                // Precomputed divisor for the tiles-per-row split in the
-                // per-pixel index math.
-                project_uniforms.tile_bounds[0],
-                bwd_info,
-                track_entropy,
-                smooth_cutoff,
-                matches!(pass, RasterPass::ForwardNormalized),
-                project_uniforms.projection.eval3d(),
-                kernels::eval3d::lens(&project_uniforms),
-            );
+                    compact_gid_from_isect.clone().into_tensor_arg(),
+                    tile_offsets.clone().into_tensor_arg(),
+                    projected_splats.clone().into_tensor_arg(),
+                    out_f32_arg.into_tensor_arg(),
+                    uniforms,
+                    project_uniforms.tile_bounds[0],
+                    smooth_cutoff,
+                    project_uniforms.projection.eval3d(),
+                    kernels::eval3d::lens(&project_uniforms),
+                );
+            } else {
+                kernels::rasterize::rasterize_kernel::launch(
+                    &client,
+                    calculate_cube_count_elemwise(
+                        &client,
+                        (num_tiles * shaders::helpers::TILE_SIZE) as usize,
+                        cube_dim,
+                    ),
+                    cube_dim,
+                    compact_gid_from_isect.clone().into_tensor_arg(),
+                    tile_offsets.clone().into_tensor_arg(),
+                    projected_splats.clone().into_tensor_arg(),
+                    out_packed_arg.into_tensor_arg(),
+                    out_f32_arg.into_tensor_arg(),
+                    global_from_compact_gid.clone().into_tensor_arg(),
+                    visible.clone().into_tensor_arg(),
+                    peak_weight_q.clone().into_tensor_arg(),
+                    ray_entropy.clone().into_tensor_arg(),
+                    uniforms,
+                    project_uniforms.tile_bounds[0],
+                    bwd_info,
+                    track_entropy,
+                    smooth_cutoff,
+                    matches!(pass, RasterPass::ForwardNormalized),
+                    project_uniforms.projection.eval3d(),
+                    kernels::eval3d::lens(&project_uniforms),
+                );
+            }
         });
         let peak_weight = if bwd_info {
             if total_splats == 0 {
