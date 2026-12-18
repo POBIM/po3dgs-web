@@ -1,0 +1,324 @@
+import {
+  GaussianTrainer,
+  downloadBytes,
+  drawRgbaToCanvas,
+  initWebGpu,
+  runSmokeTest,
+} from "@po3dgs/web-sdk";
+
+const gpuStatus = document.getElementById("gpuStatus") as HTMLSpanElement;
+const smokeBtn = document.getElementById("smokeBtn") as HTMLButtonElement;
+const syntheticBtn = document.getElementById("syntheticBtn") as HTMLButtonElement;
+const colmapInput = document.getElementById("colmapInput") as HTMLInputElement;
+const totalStepsInput = document.getElementById("totalSteps") as HTMLInputElement;
+const maxSplatsInput = document.getElementById("maxSplats") as HTMLInputElement;
+const maxDimInput = document.getElementById("maxDim") as HTMLInputElement;
+const startPauseBtn = document.getElementById("startPauseBtn") as HTMLButtonElement;
+const stepOnceBtn = document.getElementById("stepOnceBtn") as HTMLButtonElement;
+const exportPlyBtn = document.getElementById("exportPlyBtn") as HTMLButtonElement;
+
+const mStep = document.getElementById("mStep") as HTMLElement;
+const mLoss = document.getElementById("mLoss") as HTMLElement;
+const mSplats = document.getElementById("mSplats") as HTMLElement;
+const mSpeed = document.getElementById("mSpeed") as HTMLElement;
+const lossChart = document.getElementById("lossChart") as unknown as SVGSVGElement;
+const logBox = document.getElementById("logBox") as HTMLPreElement;
+
+const modeCompareBtn = document.getElementById("modeCompareBtn") as HTMLButtonElement;
+const modeOrbitBtn = document.getElementById("modeOrbitBtn") as HTMLButtonElement;
+const viewSliderWrap = document.getElementById("viewSliderWrap") as HTMLLabelElement;
+const viewSlider = document.getElementById("viewSlider") as HTMLInputElement;
+const viewIdxLabel = document.getElementById("viewIdxLabel") as HTMLElement;
+const compareGrid = document.getElementById("compareGrid") as HTMLDivElement;
+const orbitWrap = document.getElementById("orbitWrap") as HTMLDivElement;
+
+const gtCanvas = document.getElementById("gtCanvas") as HTMLCanvasElement;
+const renderCanvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const orbitCanvas = document.getElementById("orbitCanvas") as HTMLCanvasElement;
+
+let trainer: GaussianTrainer | null = null;
+let running = false;
+let lossHistory: number[] = [];
+let previewMode: "compare" | "orbit" = "compare";
+let orbitYaw = 0.45;
+let orbitPitch = -0.25;
+let orbitZoom = 1.0;
+
+function log(msg: string): void {
+  const ts = new Date().toLocaleTimeString();
+  logBox.textContent = `[${ts}] ${msg}\n${logBox.textContent ?? ""}`;
+}
+
+function readConfig() {
+  return {
+    total_steps: Number(totalStepsInput.value) || 600,
+    max_splats: Number(maxSplatsInput.value) || 100_000,
+    sh_degree: 1,
+    refine_every: 100,
+  };
+}
+
+function renderSparkline(): void {
+  if (lossHistory.length < 2) {
+    lossChart.innerHTML = "";
+    return;
+  }
+  const w = 280;
+  const h = 72;
+  const pad = 6;
+  const maxL = Math.max(...lossHistory, 1e-4);
+  const minL = Math.min(...lossHistory, 0);
+  const span = Math.max(maxL - minL, 1e-4);
+  const pts = lossHistory
+    .map((val, i) => {
+      const x = pad + (i / (lossHistory.length - 1)) * (w - pad * 2);
+      const y = h - pad - ((val - minL) / span) * (h - pad * 2);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(" ");
+  lossChart.innerHTML = `<polyline fill="none" stroke="#4f8cff" stroke-width="2" points="${pts}" />`;
+}
+
+function setControlsEnabled(enabled: boolean): void {
+  startPauseBtn.disabled = !enabled;
+  stepOnceBtn.disabled = !enabled;
+  exportPlyBtn.disabled = !enabled;
+  viewSlider.disabled = !enabled;
+}
+
+async function refreshPreview(): Promise<void> {
+  if (!trainer) return;
+  if (previewMode === "compare") {
+    const idx = Number(viewSlider.value) || 0;
+    const { width, height } = trainer.viewSize(idx);
+    const gt = trainer.viewGroundTruthRgba(idx);
+    drawRgbaToCanvas(gtCanvas, gt, width, height);
+    const rendered = await trainer.renderViewRgba(idx);
+    drawRgbaToCanvas(renderCanvas, rendered, width, height);
+  } else {
+    const rendered = await trainer.renderOrbitRgba(orbitYaw, orbitPitch, orbitZoom, 400, 400);
+    drawRgbaToCanvas(orbitCanvas, rendered, 400, 400);
+  }
+}
+
+async function attachTrainer(next: GaussianTrainer, label: string): Promise<void> {
+  running = false;
+  startPauseBtn.textContent = "Start Training";
+  if (trainer) {
+    trainer.dispose();
+  }
+  trainer = next;
+  lossHistory = [];
+  renderSparkline();
+
+  viewSlider.max = String(Math.max(0, trainer.numViews - 1));
+  viewSlider.value = "0";
+  viewIdxLabel.textContent = "0";
+  mStep.textContent = "0";
+  mLoss.textContent = "—";
+  mSplats.textContent = trainer.numSplats.toLocaleString();
+  mSpeed.textContent = "—";
+  setControlsEnabled(true);
+
+  log(`Loaded ${label}: ${trainer.numViews} views, ${trainer.numSplats.toLocaleString()} initial splats.`);
+  await refreshPreview();
+}
+
+async function runOneStep(): Promise<void> {
+  if (!trainer) return;
+  const stats = await trainer.step();
+  lossHistory.push(stats.loss);
+  if (lossHistory.length > 250) lossHistory.shift();
+
+  mStep.textContent = `${stats.step} / ${totalStepsInput.value}`;
+  mLoss.textContent = stats.loss.toFixed(4);
+  mSplats.textContent = stats.num_splats.toLocaleString();
+  mSpeed.textContent = `${stats.step_ms.toFixed(1)} ms`;
+  renderSparkline();
+}
+
+async function trainLoop(): Promise<void> {
+  const targetSteps = Number(totalStepsInput.value) || 600;
+  while (running && trainer && trainer.stepCount < targetSteps) {
+    try {
+      await runOneStep();
+      if (trainer.stepCount === 1 || trainer.stepCount % 10 === 0) {
+        await refreshPreview();
+      }
+      // Yield to browser paint loop.
+      await new Promise((r) => requestAnimationFrame(r));
+    } catch (err) {
+      running = false;
+      startPauseBtn.textContent = "Start Training";
+      log(`Training error: ${String(err)}`);
+      break;
+    }
+  }
+  if (trainer && trainer.stepCount >= targetSteps) {
+    running = false;
+    startPauseBtn.textContent = "Start Training";
+    await refreshPreview();
+    log(`Finished ${trainer.stepCount} steps (${trainer.numSplats.toLocaleString()} splats).`);
+  }
+}
+
+async function boot(): Promise<void> {
+  try {
+    const adapter = await initWebGpu();
+    const maxMb = Math.round(adapter.max_buffer_size / (1024 * 1024));
+    gpuStatus.textContent = `WebGPU: ${adapter.name || adapter.device_type} (${adapter.backend}, max buf ${maxMb} MiB)`;
+    gpuStatus.classList.add("ok");
+    log(`Initialized WebGPU adapter: ${adapter.name} (${adapter.backend}, ${adapter.device_type}).`);
+  } catch (err) {
+    gpuStatus.textContent = "WebGPU unavailable";
+    gpuStatus.classList.add("err");
+    log(`WebGPU init failed: ${String(err)}`);
+  }
+}
+
+smokeBtn.addEventListener("click", async () => {
+  smokeBtn.disabled = true;
+  try {
+    const t0 = performance.now();
+    await runSmokeTest();
+    log(`WebGPU forward + backward smoke test PASSED in ${(performance.now() - t0).toFixed(0)} ms.`);
+  } catch (err) {
+    log(`Smoke test FAILED: ${String(err)}`);
+  } finally {
+    smokeBtn.disabled = false;
+  }
+});
+
+syntheticBtn.addEventListener("click", async () => {
+  syntheticBtn.disabled = true;
+  try {
+    log("Generating synthetic 3D scene on WebGPU…");
+    const next = await GaussianTrainer.createSynthetic({
+      numViews: 16,
+      width: 256,
+      height: 256,
+      config: readConfig(),
+    });
+    await attachTrainer(next, "Synthetic 3D Torus");
+  } catch (err) {
+    log(`Synthetic scene error: ${String(err)}`);
+  } finally {
+    syntheticBtn.disabled = false;
+  }
+});
+
+colmapInput.addEventListener("change", async () => {
+  const files = colmapInput.files;
+  if (!files || files.length === 0) return;
+  try {
+    log(`Parsing COLMAP folder (${files.length} files)…`);
+    const next = await GaussianTrainer.createFromColmapFiles(files, {
+      maxDim: Number(maxDimInput.value) || 512,
+      config: readConfig(),
+    });
+    await attachTrainer(next, "COLMAP dataset");
+  } catch (err) {
+    log(`COLMAP load failed: ${String(err)}`);
+  } finally {
+    colmapInput.value = "";
+  }
+});
+
+startPauseBtn.addEventListener("click", () => {
+  if (!trainer) return;
+  if (running) {
+    running = false;
+    startPauseBtn.textContent = "Resume Training";
+    log(`Paused at step ${trainer.stepCount}.`);
+  } else {
+    running = true;
+    startPauseBtn.textContent = "Pause";
+    log(`Training started (target ${totalStepsInput.value} steps)…`);
+    void trainLoop();
+  }
+});
+
+stepOnceBtn.addEventListener("click", async () => {
+  if (!trainer || running) return;
+  stepOnceBtn.disabled = true;
+  try {
+    await runOneStep();
+    await refreshPreview();
+  } catch (err) {
+    log(`Step failed: ${String(err)}`);
+  } finally {
+    stepOnceBtn.disabled = false;
+  }
+});
+
+exportPlyBtn.addEventListener("click", async () => {
+  if (!trainer) return;
+  exportPlyBtn.disabled = true;
+  try {
+    log("Exporting binary .ply…");
+    const bytes = await trainer.exportPly();
+    downloadBytes(bytes, `po3dgs-step-${trainer.stepCount}.ply`);
+    log(`Downloaded po3dgs-step-${trainer.stepCount}.ply (${(bytes.byteLength / 1024).toFixed(1)} KiB).`);
+  } catch (err) {
+    log(`PLY export failed: ${String(err)}`);
+  } finally {
+    exportPlyBtn.disabled = false;
+  }
+});
+
+viewSlider.addEventListener("input", () => {
+  viewIdxLabel.textContent = viewSlider.value;
+  if (!running) void refreshPreview();
+});
+
+modeCompareBtn.addEventListener("click", () => {
+  previewMode = "compare";
+  modeCompareBtn.classList.add("active");
+  modeOrbitBtn.classList.remove("active");
+  compareGrid.classList.remove("hidden");
+  viewSliderWrap.classList.remove("hidden");
+  orbitWrap.classList.add("hidden");
+  if (!running) void refreshPreview();
+});
+
+modeOrbitBtn.addEventListener("click", () => {
+  previewMode = "orbit";
+  modeOrbitBtn.classList.add("active");
+  modeCompareBtn.classList.remove("active");
+  compareGrid.classList.add("hidden");
+  viewSliderWrap.classList.add("hidden");
+  orbitWrap.classList.remove("hidden");
+  if (!running) void refreshPreview();
+});
+
+let dragging = false;
+let lastX = 0;
+let lastY = 0;
+orbitCanvas.addEventListener("pointerdown", (e) => {
+  dragging = true;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  orbitCanvas.setPointerCapture(e.pointerId);
+});
+orbitCanvas.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  orbitYaw -= (e.clientX - lastX) * 0.01;
+  orbitPitch = Math.max(-1.35, Math.min(1.35, orbitPitch + (e.clientY - lastY) * 0.01));
+  lastX = e.clientX;
+  lastY = e.clientY;
+  if (!running) void refreshPreview();
+});
+orbitCanvas.addEventListener("pointerup", () => {
+  dragging = false;
+});
+orbitCanvas.addEventListener(
+  "wheel",
+  (e) => {
+    e.preventDefault();
+    orbitZoom = Math.max(0.35, Math.min(3.0, orbitZoom * (1 + Math.sign(e.deltaY) * 0.08)));
+    if (!running) void refreshPreview();
+  },
+  { passive: false }
+);
+
+void boot();

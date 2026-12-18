@@ -1,0 +1,38 @@
+[package]
+name = "splat-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform WebGPU & native 3D Gaussian Splatting engine"
+
+[features]
+debug-validation = []
+
+[dependencies]
+anyhow.workspace = true
+ball-tree.workspace = true
+burn.workspace = true
+burn-cubecl.workspace = true
+burn-fusion.workspace = true
+burn-wgpu.workspace = true
+bytemuck.workspace = true
+cubecl-runtime.workspace = true
+futures-lite = "2"
+glam.workspace = true
+image.workspace = true
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+web-time.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+burn-wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+wgpu = { workspace = true, features = ["webgpu"] }

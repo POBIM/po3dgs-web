@@ -1,0 +1,20 @@
+{
+  "name": "@po3dgs/web-demo",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT AND Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@po3dgs/web-sdk": "*"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3"
+  }
+}

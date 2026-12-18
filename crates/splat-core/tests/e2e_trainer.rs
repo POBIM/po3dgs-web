@@ -1,0 +1,54 @@
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn end_to_end_smoke_synthetic_train_and_ply_export() {
+    futures_lite::future::block_on(async {
+        let ctx = splat_core::initialize().await.expect("GPU init");
+        splat_core::smoke(&ctx.device)
+            .await
+            .expect("Forward+backward smoke test failed");
+
+        let cfg = splat_core::TrainConfig {
+            total_steps: 20,
+            max_splats: 5_000,
+            sh_degree: 1,
+            refine_every: 100,
+            ..Default::default()
+        };
+        let mut trainer = splat_core::WebTrainerCore::create_synthetic(
+            ctx.device.clone(),
+            6,
+            64,
+            64,
+            cfg,
+        )
+        .await
+        .expect("Synthetic scene creation failed");
+
+        assert_eq!(trainer.num_views(), 6);
+        let first = trainer.step().await.expect("step 1");
+        assert!(first.loss.is_finite() && first.loss > 0.0);
+
+        let mut last = first;
+        for _ in 0..7 {
+            last = trainer.step().await.expect("train step");
+            assert!(last.loss.is_finite());
+        }
+        assert_eq!(last.step, 8);
+
+        let rgba = trainer
+            .render_view_rgba(0)
+            .await
+            .expect("render preview");
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        let orbit = trainer
+            .render_orbit_rgba(0.3, -0.2, 1.0, 64, 64)
+            .await
+            .expect("render orbit");
+        assert_eq!(orbit.len(), 64 * 64 * 4);
+
+        let ply = trainer.export_ply().await.expect("export ply");
+        assert!(ply.starts_with(b"ply\nformat binary_little_endian 1.0\n"));
+        assert!(ply.len() > 1000);
+    });
+}

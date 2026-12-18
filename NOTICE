@@ -1,0 +1,22 @@
+po3dgs-web
+Copyright 2026 POBIM / POSplats contributors
+
+This repository is dual-notice (`MIT AND Apache-2.0`):
+- Original po3dgs-web web bindings, TypeScript SDK, web demo, and original POSplats-owned
+  modules are licensed under the MIT License (LICENSE).
+- GPU kernels, rendering, loss, optimizer, refinement, and model components derived from
+  POSplats / Brush retain the Apache License, Version 2.0 (LICENSE-APACHE).
+  See docs/LICENSING.md for file-level scope.
+
+This product includes rendering, loss, prefix-sum, radix-sort, Adam, scale initialization,
+and refinement components adapted from POSplats (MIT AND Apache-2.0) and upstream Brush
+(https://github.com/ArthurBrussee/brush), licensed under Apache-2.0:
+- Brush revision a6abbf4227372917885cc7ec3d80cc1448f14175 (Apache-2.0)
+- Brush revision 5ee2053437bcb5d42d64b361d82cd8c915f87ad1 (Apache-2.0)
+
+Brush acknowledges gsplat for Gaussian splatting kernel references and Raph Levien for the
+original GPU radix sort. File origins and local modifications from POSplats are recorded in
+docs/ORIGINS.json and file-level SPDX headers.
+
+External Rust and JavaScript/TypeScript dependencies (Burn, CubeCL, wgpu, wasm-bindgen, Vite,
+etc.) retain their respective licenses.

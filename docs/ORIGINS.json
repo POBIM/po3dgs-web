@@ -1,0 +1,645 @@
+{
+  "upstream": "https://github.com/ArthurBrussee/brush",
+  "revision": "a6abbf4227372917885cc7ec3d80cc1448f14175",
+  "source_snapshot": "local tested snapshot with trainability fix in gaussian_splats.rs; hashes describe imported content, not pristine upstream",
+  "files": [
+    {
+      "file": "src/gpu/host.rs",
+      "source": "crates/brush-cube/src/host.rs",
+      "imported_sha256": "754497dd8c1d8b22977f7a4e356bc3e9e068e9f0ed621a78122cbbe6335e7dbe",
+      "current_sha256": "a5751b2a743aa68835cbc21a42864b98c4f9142b7bbdb8a457b5e95c3b3abf98",
+      "previous_file": "vendor/brush-cube/src/host.rs",
+      "relocated_from": "src/gpu/host.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-cube/src/host.rs",
+        "upstream_sha256": "4df97f8115742ed91bbd6508b7a2609926ecb6d8ed19ff88fded1bd6971073ae",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/mod.rs",
+      "source": "crates/brush-cube/src/lib.rs",
+      "imported_sha256": "1e12edc4fad7c01e49db46c79a0a4f3923bf2282d0752d91b694194e41d81e16",
+      "current_sha256": "b4de831cafa5f4d3d9bb2e5536db82875ba07f3423ccc042891c98eeba29461c",
+      "previous_file": "vendor/brush-cube/src/lib.rs",
+      "relocated_from": "src/gpu/lib.rs"
+    },
+    {
+      "file": "src/gpu/test_helpers.rs",
+      "source": "crates/brush-cube/src/test_helpers.rs",
+      "imported_sha256": "e53b95352739baf8f58bdf1913459859f05a1df3c5bf3549b342589183b663ad",
+      "current_sha256": "c3bec3bee704dd93ad8e1b92c4c85cac137e8aec1c010a5e5e3863c01724d763",
+      "previous_file": "vendor/brush-cube/src/test_helpers.rs",
+      "relocated_from": "src/gpu/test_helpers.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-cube/src/test_helpers.rs",
+        "upstream_sha256": "2bd46dbd701f6d409e82901d0b3e337889c63867f1c3347690f146772e159e48",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/scan/kernels.rs",
+      "source": "crates/brush-prefix-sum/src/kernels.rs",
+      "imported_sha256": "c1b050c3cff495d314fc374664dab08175d0ba1d5ee67fe265bb15aa473b038e",
+      "current_sha256": "76e7466f578c0ff0e7eb479ddd5cd6226652e8cd8829d806d9c1b0c7bd921c36",
+      "previous_file": "vendor/brush-prefix-sum/src/kernels.rs",
+      "relocated_from": "src/scan/kernels.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-scan/src/kernels.rs",
+        "upstream_sha256": "a1c763c1e187a96ca2b6993e1171089f02c2f321bbe6c98140af4ade48bcbe87",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/scan/mod.rs",
+      "source": "crates/brush-prefix-sum/src/lib.rs",
+      "imported_sha256": "997d17f80ef4ff8c6865c2ca034c3d32507db165554af238a9e4a61ec458af52",
+      "current_sha256": "3b7bc708e4fd5d8a2f8bed633f570b7c8b7ba0d3b8929095f315f241d781c017",
+      "previous_file": "vendor/brush-prefix-sum/src/lib.rs",
+      "relocated_from": "src/scan/lib.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-scan/src/lib.rs",
+        "upstream_sha256": "0dc2efa3219b4c19b8b4ad3aaa3b1c93d76be6025b56547eadc0c68fc1a48ecc",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/sort/README.md",
+      "source": "crates/brush-sort/README.md",
+      "imported_sha256": "bc5deccbf223a8be995ae843bb19deeff0baca6a1a32889b4cba7a81e3b900a8",
+      "current_sha256": "bc5deccbf223a8be995ae843bb19deeff0baca6a1a32889b4cba7a81e3b900a8",
+      "previous_file": "vendor/brush-sort/README.md",
+      "relocated_from": "src/sort/README.md"
+    },
+    {
+      "file": "benchmarks/sort.rs",
+      "source": "crates/brush-sort/benches/sort_bench.rs",
+      "imported_sha256": "2a1b78f7c368902c2de9d8cfd1e6661defb57777dadf192f82c2222ea7fbf9fb",
+      "current_sha256": "bab081c825e8afba9c813ec9609f31bd6a2e4d35ba73343769f96d8fe0772a8e",
+      "previous_file": "vendor/brush-sort/benches/sort_bench.rs",
+      "relocated_from": "src/sort/benches/sort_bench.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-sort/benches/sort_bench.rs",
+        "upstream_sha256": "5c0d17a79dd09f8185ed6df579f757a45cb165e7b8924f281d6679efd1634c47",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/sort/kernels.rs",
+      "source": "crates/brush-sort/src/kernels.rs",
+      "imported_sha256": "711caafcb9b5bd3947923d44dd269144f18b70618c907895adb647da59cb142b",
+      "current_sha256": "bc7e7c19bacda8a429909a382d102710c8c25107807f1738f8b60103ae8e8733",
+      "previous_file": "vendor/brush-sort/src/kernels.rs",
+      "relocated_from": "src/sort/kernels.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-sort/src/kernels.rs",
+        "upstream_sha256": "fe637684d7d5bb85089cfae75d647efd1a7ccb4eea48e6215396f46208d30cff",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/sort/mod.rs",
+      "source": "crates/brush-sort/src/lib.rs",
+      "imported_sha256": "dfa26a3ab9794bc94b63c8df5902e9cc12d7dd70b63a0e91380ca98889e17a08",
+      "current_sha256": "c92a6882e73942abf7a0eb31ef1941479e96a5f26f630915ad09bddf288011ff",
+      "previous_file": "vendor/brush-sort/src/lib.rs",
+      "relocated_from": "src/sort/lib.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-sort/src/lib.rs",
+        "upstream_sha256": "1c11514ee2b73a516d0a53be37fc5293b5b45470e086e91d10da3b8fcdd89220",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/model/bounds.rs",
+      "source": "crates/brush-render/src/bounding_box.rs",
+      "imported_sha256": "2840597768be03d55641b3ba65fbabb4a6679968912294772c9c6b459b757aa7",
+      "current_sha256": "11d92f3a985192daa2e7ca2b98c922ef42f60bd9c570ac47236eed4f1ca998d6",
+      "previous_file": "vendor/brush-render/src/bounding_box.rs",
+      "relocated_from": "src/raster/bounding_box.rs"
+    },
+    {
+      "file": "src/rendering/burn_glue.rs",
+      "source": "crates/brush-render/src/burn_glue.rs",
+      "imported_sha256": "b300f6ea9db830e4ec68f46541a2bdf8a7b3eff4546c5604ecafd0bb728f07b8",
+      "current_sha256": "bf832137a812d630812dfebba5b88e5fa8d2518a985e0b3d803f90e7323ffe4e",
+      "previous_file": "vendor/brush-render/src/burn_glue.rs",
+      "relocated_from": "src/raster/burn_glue.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/burn_glue.rs",
+        "upstream_sha256": "a1604b47d7a08231f626b13bf856de9721dfd54d3b574a4d78e95186d0c580f2",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/rendering/backward/burn_glue.rs",
+      "source": "crates/brush-render/src/bwd/burn_glue.rs",
+      "imported_sha256": "dab9081160479f5386d8a50f12c1f4b70d6b400de8258135bc1e08ab2dbd366e",
+      "current_sha256": "6551fe95d277e3351ac8b2de5bc911559b1c08ed57b4cb741c88c45b68c73a2a",
+      "previous_file": "vendor/brush-render/src/bwd/burn_glue.rs",
+      "relocated_from": "src/raster/bwd/burn_glue.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/bwd/burn_glue.rs",
+        "upstream_sha256": "7ebc566b90af1a21da3d570885d8e7ac18ecaaca9edaee3215abb00c4c51f00c",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/backward/mod.rs",
+      "source": "crates/brush-render/src/bwd/kernels/mod.rs",
+      "imported_sha256": "bc245b120525899ef29bcaee51a120610eec29ebf23b4923f459beb70a8b03cf",
+      "current_sha256": "774ac3456ad7271cf21c12fb7f712aae2887b3949d75498ef0eebeb5b276c45a",
+      "previous_file": "vendor/brush-render/src/bwd/kernels/mod.rs",
+      "relocated_from": "src/raster/bwd/kernels/mod.rs"
+    },
+    {
+      "file": "src/gpu/kernels/backward/project_backwards.rs",
+      "source": "crates/brush-render/src/bwd/kernels/project_backwards.rs",
+      "imported_sha256": "6426b040b0da5b0f3aa7cf3c338d92219c0e376e31d93f90fd24e0ab10e5a20d",
+      "current_sha256": "3ec0b00c2b8117d02c58fe79632ce5d104219605553cb938ab4e53277e230a5b",
+      "previous_file": "vendor/brush-render/src/bwd/kernels/project_backwards.rs",
+      "relocated_from": "src/raster/bwd/kernels/project_backwards.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/bwd/kernels/project_backwards.rs",
+        "upstream_sha256": "f1648cbaf00a98fab6151c32a2e9fc8a8fcdf57ff34994afd85f429307bdd95e",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/backward/rasterize_backwards.rs",
+      "source": "crates/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "imported_sha256": "b86c805e5973f173356b875eb16391a45419ebf3b199459e98d3352010c51140",
+      "current_sha256": "78b1e3274cb325094f9d065df5b44f2fb3f9d049011d0c58de392716c7068bdb",
+      "previous_file": "vendor/brush-render/src/bwd/kernels/rasterize_backwards.rs",
+      "relocated_from": "src/raster/bwd/kernels/rasterize_backwards.rs"
+    },
+    {
+      "file": "src/rendering/backward/mod.rs",
+      "source": "crates/brush-render/src/bwd/mod.rs",
+      "imported_sha256": "1c88a03c34328a2e65c7a4d5344482809367b4c4d1be6285d3daff3b28a55135",
+      "current_sha256": "daf55a13156cc13c179d5429fa5c6689eb8c45745ce545e648f8c02b37ba5413",
+      "previous_file": "vendor/brush-render/src/bwd/mod.rs",
+      "relocated_from": "src/raster/bwd/mod.rs"
+    },
+    {
+      "file": "src/rendering/backward/render_bwd.rs",
+      "source": "crates/brush-render/src/bwd/render_bwd.rs",
+      "imported_sha256": "2aac1bd921cd7bb8fbcbebfabb3468ad2d8da595fbf413a506415a6f33f8b5a7",
+      "current_sha256": "d10a28a6c0806f939d96172cf8125be99cc676fb5980915e7d0411dc0668e0f6",
+      "previous_file": "vendor/brush-render/src/bwd/render_bwd.rs",
+      "relocated_from": "src/raster/bwd/render_bwd.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/bwd/render_bwd.rs",
+        "upstream_sha256": "d478efc93a6a9058a348069516418329ec2a0e1f76223839f4e56738ba21d371",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/dataset/camera.rs",
+      "source": "crates/brush-render/src/camera.rs",
+      "imported_sha256": "0142450fa5a8da756fee7a010b97e05f6026662ca02b9f1127c5c62f05739dbf",
+      "current_sha256": "5cad730df70e228f0dff8e2fa3efd1819fe77d17710df4dc7f9ca5726a609e65",
+      "previous_file": "vendor/brush-render/src/camera.rs",
+      "relocated_from": "src/raster/camera.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/camera.rs",
+        "upstream_sha256": "4da76072b619a2108dea19acbdf0cb8251c6474a39e69430303316dac4cb92e6",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/rendering/dim_check.rs",
+      "source": "crates/brush-render/src/dim_check.rs",
+      "imported_sha256": "9f9fe61489a2bba4374b9d363ed932e6e710b5553123b6fffb56b348d0057472",
+      "current_sha256": "97246c35a6d4c9bd30deeeeca5aeecf9af699f7c96d30260848e3ea5cfeee2be",
+      "previous_file": "vendor/brush-render/src/dim_check.rs",
+      "relocated_from": "src/raster/dim_check.rs"
+    },
+    {
+      "file": "src/model/splats.rs",
+      "source": "crates/brush-render/src/gaussian_splats.rs",
+      "imported_sha256": "c49384438b3f9276d6051f8bbdd1c9bb7502484a0cea6f9e51029c686e78a291",
+      "current_sha256": "cd3c6abb995320e818ac9cd29693d3de499846e352dd576d60c42d676ef23b79",
+      "previous_file": "vendor/brush-render/src/gaussian_splats.rs",
+      "relocated_from": "src/raster/gaussian_splats.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/gaussian_splats.rs",
+        "upstream_sha256": "f9267cb3b5ee137b4a3dbe719072a6cb224b7d81adf6c752c433d8a89ad0a27a",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/rendering/get_tile_offset.rs",
+      "source": "crates/brush-render/src/get_tile_offset.rs",
+      "imported_sha256": "e432adc395c982adce483495e7c5e40e5dce66193f0c8a0db1a4f1b2a5b3c9c9",
+      "current_sha256": "0bbcdabd8247e8357e223802886647fa42ad01e3c807b5e128c780fa8fd31129",
+      "previous_file": "vendor/brush-render/src/get_tile_offset.rs",
+      "relocated_from": "src/raster/get_tile_offset.rs"
+    },
+    {
+      "file": "src/gpu/kernels/render/camera_model/kannala_brandt_4.rs",
+      "source": "crates/brush-render/src/kernels/camera_model/kannala_brandt_4.rs",
+      "imported_sha256": "0f7150b6780eca0d38f73f8fe69324cbfe16721d8c229a58ee93cab9953265dd",
+      "current_sha256": "c9106d6dc23b7ec0b12fd46b7248ae2d397489ae9b335ef8c6fde33f37d1810a",
+      "previous_file": "vendor/brush-render/src/kernels/camera_model/kannala_brandt_4.rs",
+      "relocated_from": "src/raster/kernels/camera_model/kannala_brandt_4.rs"
+    },
+    {
+      "file": "src/gpu/kernels/render/camera_model/mod.rs",
+      "source": "crates/brush-render/src/kernels/camera_model/mod.rs",
+      "imported_sha256": "2baf2ece62ba0a934a890fcb03f25e07ee8b890c4585cbf819707353ead66956",
+      "current_sha256": "5596936d98744ae2f40fb96050832b6c2d24b8188eb50e80cecc6bf648d16822",
+      "previous_file": "vendor/brush-render/src/kernels/camera_model/mod.rs",
+      "relocated_from": "src/raster/kernels/camera_model/mod.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/kernels/camera_model/mod.rs",
+        "upstream_sha256": "e904749dc091bec3eaf7275fc06190a198d077703e124e5dc90dcf402d4029f3",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/render/camera_model/pinhole.rs",
+      "source": "crates/brush-render/src/kernels/camera_model/pinhole.rs",
+      "imported_sha256": "77e35ede7f2f3af28512d73bb0d639d222d1fd92a927992a685ad5019f0bd5db",
+      "current_sha256": "a04b36896d04fc11ebbd3a0e58c4d6a2758d9871f8be1e916324eb8d48a4812b",
+      "previous_file": "vendor/brush-render/src/kernels/camera_model/pinhole.rs",
+      "relocated_from": "src/raster/kernels/camera_model/pinhole.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/kernels/camera_model/pinhole.rs",
+        "upstream_sha256": "adea2073e3bf8d17de2339f42ee5df69865981ade60c3248bac0875dfd89d6dc",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/render/camera_model/radial_tangential_8.rs",
+      "source": "crates/brush-render/src/kernels/camera_model/radial_tangential_8.rs",
+      "imported_sha256": "d8dd4443d681144e108c4cccf742cac21b6e13535c1e1265a3992fdc44601993",
+      "current_sha256": "d5ac8db1cb3ba8344332b93bbfad9911ade32259e8ffb742e3e8149160fcde18",
+      "previous_file": "vendor/brush-render/src/kernels/camera_model/radial_tangential_8.rs",
+      "relocated_from": "src/raster/kernels/camera_model/radial_tangential_8.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/kernels/camera_model/radial_tangential_8.rs",
+        "upstream_sha256": "876d3e7323a0d87f4dad37f369aa917f0ea67bec0c7440c1281f1685b75a6cc3",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/render/camera_model/thin_prism_fisheye.rs",
+      "source": "crates/brush-render/src/kernels/camera_model/thin_prism_fisheye.rs",
+      "imported_sha256": "7e6c6256c9a3fd239a5663bfa8ac5d93794cbf0c964dbeca36d20e7b0fe3172b",
+      "current_sha256": "804fb8657ee26e6604fdce7f0ff1329e77ba9b35d9909c6f90a6aeed18f43be6",
+      "previous_file": "vendor/brush-render/src/kernels/camera_model/thin_prism_fisheye.rs",
+      "relocated_from": "src/raster/kernels/camera_model/thin_prism_fisheye.rs"
+    },
+    {
+      "file": "src/gpu/kernels/render/helpers.rs",
+      "source": "crates/brush-render/src/kernels/helpers.rs",
+      "imported_sha256": "090f7a6c18af3555a3e515cec1c1d43464066b24dd6c8b2a4d6320779be0f6ec",
+      "current_sha256": "b1e717f5472c4fcc770ced571152e8e048b077a991153f6f59e3e9ce0a9f16ad",
+      "previous_file": "vendor/brush-render/src/kernels/helpers.rs",
+      "relocated_from": "src/raster/kernels/helpers.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/kernels/helpers.rs",
+        "upstream_sha256": "b9c3ecb439f59c52e45c01a53c30ada78373381a3e096986da0363ba4d5b2db0",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/render/map_gaussians.rs",
+      "source": "crates/brush-render/src/kernels/map_gaussians.rs",
+      "imported_sha256": "7a80b89383d62d6e608b0ed77dd7038fc817c034981018fde28ad633e2db82ed",
+      "current_sha256": "50052d0f8f61f2f765763bb7c189971b89b0be0c17eda53679d048335a7bfe6e",
+      "previous_file": "vendor/brush-render/src/kernels/map_gaussians.rs",
+      "relocated_from": "src/raster/kernels/map_gaussians.rs"
+    },
+    {
+      "file": "src/gpu/kernels/render/mod.rs",
+      "source": "crates/brush-render/src/kernels/mod.rs",
+      "imported_sha256": "0923d556a8349c2d9105ba4cc56d8702a27cee3ab57224e26d962bf00ee27231",
+      "current_sha256": "86a257c20b00efc42ca6dac9f462d177c80783b6f28101ff842d95957fa1fbda",
+      "previous_file": "vendor/brush-render/src/kernels/mod.rs",
+      "relocated_from": "src/raster/kernels/mod.rs"
+    },
+    {
+      "file": "src/gpu/kernels/render/project_forward.rs",
+      "source": "crates/brush-render/src/kernels/project_forward.rs",
+      "imported_sha256": "bc326a8f5ebd53b3adc59afdc4d51f3c2b87ef44567bd8de4c1f1c005be0131f",
+      "current_sha256": "5d06d5c50c9c46d34bfc73497f096421709b6e9d7f00f2b80d70df93ad86eaf7",
+      "previous_file": "vendor/brush-render/src/kernels/project_forward.rs",
+      "relocated_from": "src/raster/kernels/project_forward.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/kernels/project_forward.rs",
+        "upstream_sha256": "abad36808f4d0042f5daaf4905f7aa0db66f9a990162a069634dae3d21308a66",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/render/project_visible.rs",
+      "source": "crates/brush-render/src/kernels/project_visible.rs",
+      "imported_sha256": "72659d66f7a0ea0462decb4c783e8bd9d718b97e665fa7711c6379efe89b4773",
+      "current_sha256": "6cd2b4b2547527f5e69cade5b8d7df44f0ccf73ec304803a97fcd75cdf3bc752",
+      "previous_file": "vendor/brush-render/src/kernels/project_visible.rs",
+      "relocated_from": "src/raster/kernels/project_visible.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/kernels/project_visible.rs",
+        "upstream_sha256": "97741958b0a3943cf1a4336b07dbcb5db8ce5c6826f6f32fd5d08b94a0c87022",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/render/rasterize.rs",
+      "source": "crates/brush-render/src/kernels/rasterize.rs",
+      "imported_sha256": "041d8608e5a0fe521f217f9da198d71fb3f84861d4eef0b2c6d1c72462797e39",
+      "current_sha256": "3766ecffc99133d1bfabab9cd84641c78cf17982764bf97d22e950d2ca658e81",
+      "previous_file": "vendor/brush-render/src/kernels/rasterize.rs",
+      "relocated_from": "src/raster/kernels/rasterize.rs"
+    },
+    {
+      "file": "src/gpu/kernels/render/sh.rs",
+      "source": "crates/brush-render/src/kernels/sh.rs",
+      "imported_sha256": "eac7380e7b81d36370161fc3181c2787e97ce86adae4dab2b0219bee90355d30",
+      "current_sha256": "1adc8741d3404f47ef60e5ec4090b5e71537a62ba3a02b5cc2722335c779dedd",
+      "previous_file": "vendor/brush-render/src/kernels/sh.rs",
+      "relocated_from": "src/raster/kernels/sh.rs"
+    },
+    {
+      "file": "src/gpu/kernels/render/types.rs",
+      "source": "crates/brush-render/src/kernels/types.rs",
+      "imported_sha256": "2ac41173b1406713e293187f2e5f7a1f645d932f9dfdcaf46bbaa62b8ef77a60",
+      "current_sha256": "416aa7f719b35302aeeb609d8757a321a53e3a4a8751a0bcc56570882369c61e",
+      "previous_file": "vendor/brush-render/src/kernels/types.rs",
+      "relocated_from": "src/raster/kernels/types.rs"
+    },
+    {
+      "file": "src/rendering/mod.rs",
+      "source": "crates/brush-render/src/lib.rs",
+      "imported_sha256": "a2cdf92c236f89e8b29627385362a645bc88e936e8a52bb91fb640992998ce7d",
+      "current_sha256": "deb21119f4d3f94d015b328702cb3c0120c50843c66eea6e26c88b04f9312dd6",
+      "previous_file": "vendor/brush-render/src/lib.rs",
+      "relocated_from": "src/raster/lib.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/lib.rs",
+        "upstream_sha256": "2576f6bbd5bdd79d0365ead3fc1ac1324374f10ae822452fa39b941a8f15931e",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/rendering/forward.rs",
+      "source": "crates/brush-render/src/render.rs",
+      "imported_sha256": "b3d4203f5c5d7f35c996c3775ca02a18480dd10b9a8abca4d811d9b36318e25a",
+      "current_sha256": "7c1c683d1efdf9881ad69f8d5d8dd49b1e495ff5685ac4703e66b2fd6674cc15",
+      "previous_file": "vendor/brush-render/src/render.rs",
+      "relocated_from": "src/raster/render.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/render.rs",
+        "upstream_sha256": "5ccfcdb92ff419883d2ff5af4314fe96515b5a44a6077151849cd32dc9efc07e",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/rendering/render_aux.rs",
+      "source": "crates/brush-render/src/render_aux.rs",
+      "imported_sha256": "fa77b94d9b22b622912fedc598dc533c72e97147c611a187cb238073420e3277",
+      "current_sha256": "59ae80b2887a81342b06d5c465d13371538ab125d5bafea68d2c49c5cec540ec",
+      "previous_file": "vendor/brush-render/src/render_aux.rs",
+      "relocated_from": "src/raster/render_aux.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-render/src/render_aux.rs",
+        "upstream_sha256": "04a5c5e7c2261e6037bb188f243bdd64b1260680fa3734e49eb14a77c4472a75",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/rendering/sh.rs",
+      "source": "crates/brush-render/src/sh.rs",
+      "imported_sha256": "60d587323d7d9c2550f7c11d5d36d0979a3e9024506a3eccc837d6845f67f8ed",
+      "current_sha256": "4c3f7178401665f3f45d1c4c18ca3359b944d91c9058fc9f6ccaad74d3b6ead7",
+      "previous_file": "vendor/brush-render/src/sh.rs",
+      "relocated_from": "src/raster/sh.rs"
+    },
+    {
+      "file": "src/rendering/shaders.rs",
+      "source": "crates/brush-render/src/shaders.rs",
+      "imported_sha256": "d5a0974a86da469ad2feba6ad991c34bd8ccbb4244b9cf2a9b9607a72b7f0edc",
+      "current_sha256": "695aa096e2ec9a9ffc4397a2e7090c9c0814ba285d7d9ef122c5e9f5dd8e9915",
+      "previous_file": "vendor/brush-render/src/shaders.rs",
+      "relocated_from": "src/raster/shaders.rs"
+    },
+    {
+      "file": "src/rendering/tests.rs",
+      "source": "crates/brush-render/src/tests/mod.rs",
+      "imported_sha256": "af0365a53b614291080eb2851bd3be7394b0a443e23ff693ee101495518fb7e2",
+      "current_sha256": "492524a60ce1a73ad605c577ff182b0d6a6111bcf00fc87d2997618dc2a844fe",
+      "previous_file": "vendor/brush-render/src/tests/mod.rs",
+      "relocated_from": "src/raster/tests.rs"
+    },
+    {
+      "file": "src/rendering/validation.rs",
+      "source": "crates/brush-render/src/validation.rs",
+      "imported_sha256": "1f6232060b68079028fad5828eb02c4b3c6ca91c664664a1875e5ff9e9053668",
+      "current_sha256": "a898bc3787de9eef38a6ec745c0993e9a54543ee3408f4e4cecc4b9adbf32d16",
+      "previous_file": "vendor/brush-render/src/validation.rs",
+      "relocated_from": "src/raster/validation.rs"
+    },
+    {
+      "file": "src/objective/loss/mod.rs",
+      "source": "crates/brush-loss/src/lib.rs",
+      "imported_sha256": "e189b0e403b3445b1041ea6b0a74b9faaf596bf088ff648a13e92e26c7a961b7",
+      "current_sha256": "f1ab8c9760efc370ad82b82709f631f0477604901e33523c95f19bb329766929",
+      "previous_file": "vendor/brush-loss/src/lib.rs",
+      "relocated_from": "src/loss/lib.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-loss/src/lib.rs",
+        "upstream_sha256": "c599aadda5f8a4986cc073eec5689df733546c93e081d905c90b8feaf708ad26",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/objective/loss/tests/reference.rs",
+      "source": "crates/brush-loss/tests/reference.rs",
+      "imported_sha256": "4f57f8fb8cab22f5341209e77b45d3cb5e0860a414e17ae46d068297d1521a07",
+      "current_sha256": "2b80700a2eab7aacf51c80e0dece27940d02d69283ae8201d2c09f85fdba28c9",
+      "previous_file": "vendor/brush-loss/tests/reference.rs",
+      "relocated_from": "src/loss/tests/reference.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-loss/tests/reference.rs",
+        "upstream_sha256": "10d9143aeb6ad22b64939d67c954ffc0d6a1b58b09b4c626dfbdd35f533000de",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/gpu/kernels/loss.rs",
+      "source": "crates/brush-loss/src/lib.rs",
+      "imported_sha256": "e189b0e403b3445b1041ea6b0a74b9faaf596bf088ff648a13e92e26c7a961b7",
+      "current_sha256": "004d7643911a9cdb85c5cec2c3bab1d9e6125c59f8db606041c4bc147644372c",
+      "previous_file": "vendor/brush-loss/src/lib.rs",
+      "relocated_from": "src/loss/lib.rs",
+      "extracted_from": "src/objective/loss/mod.rs",
+      "update_20260926": {
+        "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+        "source": "crates/brush-loss/src/lib.rs",
+        "upstream_sha256": "c599aadda5f8a4986cc073eec5689df733546c93e081d905c90b8feaf708ad26",
+        "note": "Namespace adaptation and local behavior retained; not a pristine upstream copy."
+      }
+    },
+    {
+      "file": "src/rendering/fusion.rs",
+      "source": "crates/brush-render/src/fusion.rs",
+      "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+      "imported_sha256": "ef13639b73036767761be7069070a7772adf8397f5e159e6bbee654883d62dcd",
+      "current_sha256": "aef6393f01bf2b3bc89916db6aa8e3816c75130fa178d430d2d21350a7b4cbb5"
+    }
+  ],
+  "adapted_policy_files": [
+    {
+      "local": "src/optimization/adam.rs",
+      "reference": "adam_scaled.rs",
+      "relocated_from": "src/adam.rs"
+    },
+    {
+      "local": "src/refinement/statistics.rs",
+      "reference": "stats.rs",
+      "relocated_from": "src/stats.rs"
+    },
+    {
+      "local": "src/model/quaternion.rs",
+      "reference": "quat_vec.rs",
+      "relocated_from": "src/quat_vec.rs"
+    },
+    {
+      "local": "src/refinement/policy.rs",
+      "reference": "train.rs refinement equations",
+      "relocated_from": "src/refine.rs"
+    },
+    {
+      "local": "src/refinement/constraints.rs",
+      "reference": "train.rs refinement equations",
+      "relocated_from": "src/refine.rs"
+    },
+    {
+      "local": "src/refinement/apply.rs",
+      "reference": "train.rs refinement equations",
+      "relocated_from": "src/refine.rs"
+    },
+    {
+      "local": "src/model/initialize.rs",
+      "reference": "splat_init.rs KNN/bounds",
+      "relocated_from": "src/init.rs"
+    }
+  ],
+  "local_modifications": {
+    "src/objective/loss/mod.rs": "Optional strict mask-window forward/backward weights, retaining upstream default semantics. Explicit license/change notice added.",
+    "src/objective/loss/tests/reference.rs": "Explicit window_mask=false in upstream reference configurations. Explicit license/change notice added.",
+    "src/model/splats.rs": "Imported tested snapshot preserves training gradients across train/valid conversion. Explicit license/change notice added.",
+    "Cargo.toml": "Single mixed-license Cargo package; internal packages replaced by modules. External dependency versions, sources and checksums unchanged.",
+    "src/rendering/tests.rs": "Relocated unit-test module beside lib.rs to avoid Cargo treating it as a standalone integration test."
+  },
+  "archived_research_files": [
+    {
+      "local": "scripts/evaluate.py",
+      "reference": "local ProBimSplatting common-renderer adapter and masked score protocol, independently retained for comparison"
+    }
+  ],
+  "research_archive": {
+    "source_commit": "09b5730558552950426e8f58db5803388fe10b64",
+    "files": [
+      "scripts/evaluate.py",
+      "scripts/prepare_reference.py",
+      "scripts/run_benchmark.py",
+      "docs/PLAN.md",
+      "docs/BENCHMARK.md",
+      "docs/verification/artifact.json",
+      "docs/verification/comparison.json",
+      "docs/verification/dataset.json",
+      "docs/verification/final-checks.json",
+      "docs/verification/final-smoke.json",
+      "docs/verification/final-tests.txt",
+      "docs/verification/ply-validation.json",
+      "docs/verification/resume.json",
+      "docs/verification/summary.json",
+      "docs/verification/tests.txt",
+      "docs/verification/viewer-verification.json"
+    ]
+  },
+  "structure_migration": "Single Cargo package. Application responsibilities split into config/dataset/dataflow/model/training/optimization/refinement/rendering/objective/gpu/storage/telemetry. Algorithms retained; no independent rewrite claimed. Imported upstream hashes and former paths preserved.",
+  "upstream_license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+  "removed_files": [
+    {
+      "file": "src/gpu/Cargo.toml",
+      "source": "crates/brush-cube/Cargo.toml",
+      "imported_sha256": "7aacb9e7dac2992038b825e4f69710cbb3739132b9d7b008e14f4e1e57290e25",
+      "current_sha256": "9de49a3ed1565270122890056883c839f03a3dc0e7862bc4d44d2731aa6a0c74",
+      "previous_file": "vendor/brush-cube/Cargo.toml",
+      "reason": "Internal Cargo manifest removed when consolidating into the root package"
+    },
+    {
+      "file": "src/scan/Cargo.toml",
+      "source": "crates/brush-prefix-sum/Cargo.toml",
+      "imported_sha256": "bd64a3801836b10a7e6f791cfc4dd582c2b931e68ab9886fab40aeb37dec4df2",
+      "current_sha256": "9f7253adcfa58f245c0173d74d2ee6f87d168c6ab6a8e720e478e43f18d185e7",
+      "previous_file": "vendor/brush-prefix-sum/Cargo.toml",
+      "reason": "Internal Cargo manifest removed when consolidating into the root package"
+    },
+    {
+      "file": "src/sort/Cargo.toml",
+      "source": "crates/brush-sort/Cargo.toml",
+      "imported_sha256": "4d347025292ac7df826ac2cebfcf38ce96944a381c1951dd3bda3551ed6d01fd",
+      "current_sha256": "cac8b36c52fd21e99b6aa6e96f5a3d9c96ead7e2c35887b2d0e09bee309cae36",
+      "previous_file": "vendor/brush-sort/Cargo.toml",
+      "reason": "Internal Cargo manifest removed when consolidating into the root package"
+    },
+    {
+      "file": "src/raster/Cargo.toml",
+      "source": "crates/brush-render/Cargo.toml",
+      "imported_sha256": "99e17bd3345e92d6398f5338179dc0d8412545399ad79dc5cba4d366799cbf76",
+      "current_sha256": "eca8193243ee195246278fcb2d1e0f41026edb61d74c065d5ebaabd17d6faf1e",
+      "previous_file": "vendor/brush-render/Cargo.toml",
+      "reason": "Internal Cargo manifest removed when consolidating into the root package"
+    },
+    {
+      "file": "src/loss/Cargo.toml",
+      "source": "crates/brush-loss/Cargo.toml",
+      "imported_sha256": "199d10d5154f97719f9d86496591b647cfabde1cfc370af2a41e8eff5026a2d2",
+      "current_sha256": "697306229c8bcff4bee8e87066e05366a0bd9efcad2c9128736e44b3e6ea4fb9",
+      "previous_file": "vendor/brush-loss/Cargo.toml",
+      "reason": "Internal Cargo manifest removed when consolidating into the root package"
+    }
+  ],
+  "training_update_20260926": {
+    "revision": "5ee2053437bcb5d42d64b361d82cd8c915f87ad1",
+    "burn": "3a93fbfc0f6517c9165031f8b2fbbe8523ff5c29",
+    "cubecl": "2a3c997dafc43081d58c1417111c35c726dc46d6",
+    "preserved": [
+      "strict mask-window loss",
+      "noncumulative scale filter",
+      "dynamic growth",
+      "milestone dust pruning",
+      "checkpoint schema and RNG schedule"
+    ],
+    "scope": "Fusion/render/loss/scan migration; units_per_meter CLI and Desktop integration are separate."
+  }
+}

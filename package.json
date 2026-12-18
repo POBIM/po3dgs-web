@@ -1,0 +1,18 @@
+{
+  "name": "po3dgs-web",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT AND Apache-2.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build:wasm": "wasm-pack build crates/splat-wasm --target web --release --no-opt --out-dir ../../packages/sdk/pkg",
+    "build:wasm:dev": "wasm-pack build crates/splat-wasm --target web --dev --out-dir ../../packages/sdk/pkg",
+    "dev": "npm --workspace apps/web-demo run dev",
+    "build:web": "npm --workspace apps/web-demo run build",
+    "typecheck": "npm --workspace apps/web-demo run typecheck",
+    "build": "npm run build:wasm && npm run build:web"
+  }
+}
