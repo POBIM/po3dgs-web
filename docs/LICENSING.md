@@ -16,6 +16,7 @@ upstream code under MIT alone.
 | `crates/splat-core/src/training/plan.rs` | Apache-2.0 | Adapted from the PO3DGS desktop app (Apache-2.0) |
 | `crates/splat-core/src/gpu/{context,capabilities}.rs`, `config/`, `training/` (except `plan.rs`), the other `refinement/` files, `objective/{mod,metrics}.rs`, `optimization/{adam16,fused_adam,perturbation}.rs`, `storage/ply.rs`, `dataset/{colmap_mem,manifest,mask,pyramid,seeds}.rs`, `telemetry.rs`, `trainer.rs`, `examples/` | MIT | Original POSplats / `po3dgs-web` code |
 | `crates/splat-wasm/`, the rest of `packages/sdk/`, `apps/web-demo/` and `tools/`, documentation & scripts | MIT | Original `po3dgs-web` code |
+| SOG and SPZ files (`packages/sdk/src/formats/`) | MIT | Written from the published format descriptions of PlayCanvas and Niantic; no code of theirs is included |
 | `lambda-twist`, `colored` and `buildid`, Rust dependencies used unchanged | MPL-2.0 | Source code on [crates.io](https://crates.io); license in [docs/LICENSE-lambda-twist.txt](LICENSE-lambda-twist.txt) |
 | Other Rust & npm dependencies (`nalgebra`, `burn`, `wgpu`, `next`, etc.) | Their own licenses: MIT, Apache-2.0, BSD, ISC, Zlib and similar | Recorded in `Cargo.lock` and `package-lock.json` |
 | ONNX Runtime Web and the libraries inside it, Sarabun font; not in this repository, but in the built app | MIT and others; OFL-1.1 | [docs/licenses/](licenses/) |

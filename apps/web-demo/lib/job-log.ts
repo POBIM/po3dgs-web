@@ -1,3 +1,4 @@
+import { PIPELINE_STEPS } from "@po3dgs/web-sdk";
 import type {
   CloudStats,
   GridBalanceSummary,
@@ -57,9 +58,12 @@ class JobLog {
   grid: GridBalanceSummary | null = null;
   /** The step at which the number of splats levelled off, as the trainer reported it. */
   saturatedAt: number | null = null;
+  private latest: ProjectReport["training"][number] | null = null;
   trainStarted: number | null = null;
   trainMs: number | null = null;
 
+  /** Counts the jobs, so that others can forget what they kept of the last one. */
+  job = 0;
   /** Counts the published changes. */
   version = 0;
   private listeners = new Set<() => void>();
@@ -81,6 +85,7 @@ class JobLog {
 
   /** Forget the last job. */
   clear(): void {
+    this.job++;
     this.photos = [];
     this.steps = [];
     this.features = new Map();
@@ -90,6 +95,7 @@ class JobLog {
     this.map = null;
     this.splats = null;
     this.training = [];
+    this.latest = null;
     this.refines = [];
     this.cloud = null;
     this.grid = null;
@@ -133,14 +139,27 @@ class JobLog {
     this.changed();
   }
 
+  /** The sharpness as it was last measured. */
+  get psnr(): number | null {
+    for (let i = this.training.length - 1; i >= 0; i--) {
+      if (this.training[i].psnr !== null) return this.training[i].psnr;
+    }
+    return null;
+  }
+
+  /** Training starts or goes on. Pauses before this do not count as training time. */
+  trainingGoesOn(): void {
+    this.trainStarted = performance.now() - (this.trainMs ?? 0);
+  }
+
   trained(stats: StepStats): void {
-    const now = performance.now();
-    this.trainStarted ??= now;
-    this.trainMs = now - this.trainStarted;
+    this.trainMs = performance.now() - (this.trainStarted ?? performance.now());
     const last = this.training.at(-1);
     const loss = Number.isFinite(stats.loss) ? stats.loss : null;
+    const now = { step: stats.step, loss, psnr: stats.psnr, splats: stats.num_splats };
+    this.latest = now;
     if (!last || loss !== last.loss || stats.psnr !== last.psnr) {
-      this.training.push({ step: stats.step, loss, psnr: stats.psnr, splats: stats.num_splats });
+      this.training.push(now);
       // Thin the curve out instead of dropping its start.
       if (this.training.length > MAX_TRAINING_POINTS) this.training = this.training.filter((_, i) => i % 2 === 0);
     }
@@ -154,6 +173,25 @@ class JobLog {
     this.changed();
   }
 
+  /** Show a saved job: its placed cameras, and the numbers of its training when there are any. */
+  load(photos: readonly File[], map: MapSnapshot, report: ProjectReport | null): void {
+    this.photos = photos;
+    this.map = map;
+    if (report) {
+      this.steps = PIPELINE_STEPS.filter((step) => report.steps[step] !== undefined).map((step) => ({
+        step,
+        started: 0,
+        ended: report.steps[step]!,
+        done: 1,
+        total: 1,
+      }));
+      this.training = report.training;
+      this.refines = report.refines;
+      this.trainMs = report.trainMs;
+    }
+    this.changed();
+  }
+
   /** What the report page shows, in a form to save with the project. */
   report(): ProjectReport {
     const steps: ProjectReport["steps"] = {};
@@ -161,7 +199,11 @@ class JobLog {
     const cameras: number[] = [];
     const poses = this.map?.poses ?? [];
     for (let i = 0; i < poses.length; i += 7) cameras.push(poses[i], poses[i + 1], poses[i + 2]);
-    return { steps, trainMs: this.trainMs, training: this.training, refines: this.refines, cameras, up: this.map?.up ?? null };
+    // The curve leaves out steps without a change, but a report ends with the last one.
+    const { latest } = this;
+    const ended = !latest || this.training.at(-1)?.step === latest.step;
+    const training = ended ? this.training : [...this.training, latest];
+    return { steps, trainMs: this.trainMs, training, refines: this.refines, cameras, up: this.map?.up ?? null };
   }
 }
 

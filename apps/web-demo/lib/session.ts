@@ -1,27 +1,31 @@
 import {
   DEVICE_PROFILES,
+  DUST_MIN_OPACITY,
   GaussianTrainer,
+  ProjectStorageError,
+  SplatFormatError,
   VIDEO_FPS,
-  clearOpfsSession,
+  convertSplats,
+  createProjectStore,
   downloadBytes,
-  drawRgbaToCanvas,
-  getOpfsSessionMeta,
   initWebGpu,
-  loadSfmSessionFromOpfs,
+  mapOfSaved,
+  readSplats,
   recommendDeviceProfile,
   runSmokeTest,
-  saveSfmSessionToOpfs,
+  viewSplats,
   type AdapterSummary,
-  type CachedSessionMeta,
   type DeviceProfileId,
   type PipelineEvent,
+  type ProjectMeta,
   type SfmReconstruction,
+  type SfmStats,
+  type SplatFormat,
   type StepStats,
 } from "@po3dgs/web-sdk";
-import type { LossPoint } from "./chart";
 import { jobLog } from "./job-log";
 import { translate, type I18nKey, type Lang } from "./i18n";
-import { applyTheme, loadPrefs, onSystemThemeChange, savePrefs, type ThemeChoice } from "./theme";
+import { applyTheme, isDark, loadPrefs, onSystemThemeChange, savePrefs, type ThemeChoice } from "./theme";
 
 export type PageId = "welcome" | "import" | "settings" | "process" | "result" | "report" | "projects";
 export type JobLifecycle =
@@ -33,10 +37,7 @@ export type JobLifecycle =
   | "complete"
   | "cancelled"
   | "failed";
-export type PreviewMode = "compare" | "orbit";
-export type CompareLayout = "wipe" | "split";
 export type Backdrop = "studio" | "daylight" | "paper";
-export type OrbitPreset = keyof typeof ORBIT_PRESETS;
 
 export interface StagedInput {
   kind: "photos" | "video" | "colmap";
@@ -67,10 +68,18 @@ export interface ModelSummary {
   stepMs: number | null;
 }
 
+/** A saved model or a model file on show, instead of one in training. */
+export interface OpenedModel {
+  name: string;
+  bytes: number;
+}
+
 export interface StudioState {
   page: PageId;
   lang: Lang;
   theme: ThemeChoice;
+  /** What the theme comes to now; drawings that use its colours follow this. */
+  dark: boolean;
   adapter: AdapterSummary | null;
   gpuError: string | null;
   smokeRunning: boolean;
@@ -79,50 +88,39 @@ export interface StudioState {
   settings: SettingsForm;
   staged: StagedInput | null;
   importError: string | null;
-  cached: CachedSessionMeta | null;
-  /** Restoring a cached session, making the demo scene or exporting: its buttons are off. */
-  busy: "restore" | "synthetic" | "export" | null;
+  /** The project that was saved last. */
+  latest: ProjectMeta | null;
+  /** Opening a project or file, making the demo scene, exporting or cleaning: the buttons for these are off. */
+  busy: "open" | "synthetic" | "export" | "clean" | null;
+  /** How far a slow export is, 0 to 100. */
+  busyPct: number | null;
   lifecycle: JobLifecycle;
   scene: string;
-  sfm: SfmReconstruction | null;
+  source: ProjectMeta["source"] | null;
+  /** Where this job is saved; null while it is not, or cannot be. */
+  project: string | null;
+  /** What the placement of the cameras came to. */
+  sfm: SfmStats | null;
   sfmStage: string;
   sfmPct: number;
   model: ModelSummary | null;
-  loss: readonly LossPoint[];
-  mode: PreviewMode;
-  layout: CompareLayout;
+  opened: OpenedModel | null;
+  /** Nearly transparent splats are left out, in the 3D view and in exports. */
+  dustFree: boolean;
   backdrop: Backdrop;
-  autoRotate: boolean;
-  view: number;
   log: readonly string[];
   logOpen: boolean;
   toast: string | null;
 }
 
-export const ORBIT_PRESETS = {
-  iso: { yaw: 0.45, pitch: -0.25, zoom: 1 },
-  front: { yaw: 0, pitch: 0, zoom: 1 },
-  top: { yaw: 0, pitch: -1.25, zoom: 1 },
-  side: { yaw: Math.PI / 2, pitch: -0.1, zoom: 1 },
-} as const;
-
-const ORBIT_SIZE = 400;
-/** A preview stops training for a render and a readback, so it only refreshes this often. */
-const TRAINING_PREVIEW_MS = 1500;
 /** The 3D view gets new splats at most this often while they train, */
 const CLOUD_MS = 2000;
 /** and copying them out takes at most this share of the time. */
 const CLOUD_SHARE = 0.03;
-const PUBLISH_MS = 100;
 const SPEED_WINDOW_MS = 1000;
-const MAX_LOSS_POINTS = 600;
 const PHOTO = /\.(jpe?g|png|webp)$/i;
 
-interface Canvases {
-  photo: HTMLCanvasElement;
-  render: HTMLCanvasElement;
-  orbit: HTMLCanvasElement;
-}
+type ColmapFiles = Pick<SfmReconstruction, "camerasBin" | "imagesBin" | "points3dBin">;
 
 function settingsOf(id: DeviceProfileId): SettingsForm {
   const p = DEVICE_PROFILES[id];
@@ -135,31 +133,35 @@ function settingsOf(id: DeviceProfileId): SettingsForm {
   };
 }
 
-/** Let input and painting run. Unlike timers and animation frames, hidden tabs do not slow it. */
-function nextTask(): Promise<void> {
-  return new Promise((resolve) => {
-    const { port1, port2 } = new MessageChannel();
-    port1.onmessage = () => {
-      port1.close();
-      resolve();
-    };
-    port2.postMessage(null);
-  });
-}
+/** A scene's name as a file name, without its own extension. */
+const fileName = (scene: string) => scene.replace(/\.\w{2,4}$/, "").replace(/[\\/:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "") || "model";
 
 const isAbort = (err: unknown) => err instanceof DOMException && err.name === "AbortError";
 
+const colmapOf = ({ camerasBin, imagesBin, points3dBin }: ColmapFiles): ColmapFiles => ({ camerasBin, imagesBin, points3dBin });
+
 /**
- * The studio's one job: its input, trainer, training loop and live preview.
+ * The studio's one job: its input, trainer, training and saved project.
  *
  * It lives outside React so that training at 30 steps a second does not render the page at that
  * rate. Components read `state` through `useStudio`.
  */
+/** A small picture of the photo a third of the way in, because the first ones are often dark or moving. */
+async function thumbnailOf(sfm: SfmReconstruction): Promise<Blob> {
+  const photo = sfm.imageBlobs[Math.floor(sfm.imageBlobs.length / 3)] as Uint8Array<ArrayBuffer>;
+  const small = await createImageBitmap(new Blob([photo]), { resizeWidth: 320, resizeQuality: "medium" });
+  const canvas = new OffscreenCanvas(small.width, small.height);
+  canvas.getContext("2d")!.drawImage(small, 0, 0);
+  small.close();
+  return canvas.convertToBlob({ type: "image/jpeg", quality: 0.8 });
+}
+
 class StudioSession {
   state: StudioState = {
     page: "welcome",
     lang: "en",
     theme: "system",
+    dark: false,
     adapter: null,
     gpuError: null,
     smokeRunning: false,
@@ -168,20 +170,20 @@ class StudioSession {
     settings: settingsOf("balanced"),
     staged: null,
     importError: null,
-    cached: null,
+    latest: null,
     busy: null,
+    busyPct: null,
     lifecycle: "idle",
     scene: "",
+    source: null,
+    project: null,
     sfm: null,
     sfmStage: "",
     sfmPct: 0,
     model: null,
-    loss: [],
-    mode: "compare",
-    layout: "wipe",
+    opened: null,
+    dustFree: false,
     backdrop: "studio",
-    autoRotate: false,
-    view: 0,
     log: [],
     logOpen: false,
     toast: null,
@@ -191,20 +193,18 @@ class StudioSession {
   private booted = false;
   private toastTimer = 0;
 
+  readonly projects = createProjectStore();
+
   private trainer: GaussianTrainer | null = null;
-  /** Tail of the queue of trainer calls: the trainer can only do one thing at a time. */
-  private queue: Promise<unknown> = Promise.resolve();
-  private viewSizes: Array<{ width: number; height: number }> = [];
-  /** The training loop that may go on; a loop stops once this is no longer its own. */
-  private run: object | null = null;
+  /** The training that goes on. */
+  private run: AbortController | null = null;
   /** The job being prepared; a newer one replaces it. */
   private job: AbortController | null = null;
+  /** The placed cameras for export. The photos stay in the saved project. */
+  private colmap: ColmapFiles | null = null;
+  /** The opened model, as a file that is read when something needs it. */
+  private file: Blob | null = null;
 
-  private canvases: Canvases | null = null;
-  private orbit: { yaw: number; pitch: number; zoom: number } = { ...ORBIT_PRESETS.iso };
-  private orbitDragging = false;
-  private previewPending = false;
-  private previewAt = 0;
   /** 3D views on screen. */
   private scenes = 0;
   private cloudPending = false;
@@ -232,11 +232,11 @@ class StudioSession {
     const prefs = loadPrefs();
     this.set(prefs);
     applyTheme(prefs.theme);
+    this.set({ dark: isDark() });
     document.documentElement.lang = prefs.lang;
-    // A new object makes everything that reads theme colours draw again.
-    onSystemThemeChange(() => this.set({ loss: [...this.state.loss] }));
+    onSystemThemeChange(() => this.set({ dark: isDark() }));
 
-    await this.refreshCache();
+    void this.refreshLatest();
     try {
       const adapter = await initWebGpu();
       const { id, label } = recommendDeviceProfile(adapter);
@@ -250,13 +250,12 @@ class StudioSession {
 
   navigate = (page: PageId): void => {
     this.set({ page });
-    if (page === "projects") void this.refreshCache();
   };
 
   setTheme = (theme: ThemeChoice): void => {
     applyTheme(theme);
     savePrefs({ lang: this.state.lang, theme });
-    this.set({ theme, loss: [...this.state.loss] });
+    this.set({ theme, dark: isDark() });
   };
 
   setLang = (lang: Lang): void => {
@@ -280,9 +279,18 @@ class StudioSession {
   }
 
   private fail(what: string, err: unknown): void {
-    const message = `${what}: ${err instanceof Error ? err.message : String(err)}`;
-    this.log(message);
-    this.toast(message);
+    this.log(`${what}: ${err instanceof Error ? err.message : String(err)}`);
+    this.toast(`${what}: ${this.reason(err)}`);
+  }
+
+  /** The error in the user's words, where there are some for it. */
+  reason(err: unknown): string {
+    if (err instanceof ProjectStorageError) {
+      const mb = (bytes = 0) => Math.ceil(bytes / 1e6).toLocaleString();
+      return this.t(`error.storage_${err.code}`, mb(err.needed), mb(err.free));
+    }
+    if (err instanceof SplatFormatError) return this.t(`error.model_${err.code}`);
+    return err instanceof Error ? err.message : String(err);
   }
 
   smokeTest = async (): Promise<void> => {
@@ -388,14 +396,17 @@ class StudioSession {
     const { maxDim, videoFps, videoFrames, trainConfig } = this.options;
 
     if (staged.kind === "colmap") {
-      await this.prepare(staged.label, "COLMAP load", async () => {
+      await this.prepare(staged.label, "COLMAP load", async (signal) => {
+        this.set({ source: "colmap" });
         this.log(`Parsing COLMAP folder (${staged.files.length} files)…`);
-        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig });
+        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig, signal });
       });
       return;
     }
 
+    const source = staged.kind;
     await this.prepare(staged.label, "Reconstruction", async (signal) => {
+      this.set({ source });
       const options = {
         maxDim,
         trainConfig,
@@ -414,7 +425,7 @@ class StudioSession {
       };
       this.log(`Placing the cameras of ${staged.label}…`);
       const { trainer, sfm } =
-        staged.kind === "video"
+        source === "video"
           ? await GaussianTrainer.createFromVideo(staged.files[0], {
               ...options,
               video: { fps: videoFps, maxFrames: videoFrames },
@@ -422,10 +433,7 @@ class StudioSession {
           : await GaussianTrainer.createFromPhotos(staged.files, options);
       if (!signal.aborted) {
         this.setSfm(sfm);
-        if (await saveSfmSessionToOpfs(sfm, staged.label)) {
-          this.log("Saved SfM session to browser OPFS cache.");
-          await this.refreshCache();
-        }
+        await this.createProject(staged.label, source, sfm, signal);
       }
       return trainer;
     });
@@ -445,28 +453,36 @@ class StudioSession {
     this.set({ busy: null });
   };
 
-  restore = async (): Promise<void> => {
-    this.set({ busy: "restore" });
+  /** Train a project from its saved cameras. The model it had is replaced when the new one is done. */
+  trainProject = async (id: string): Promise<void> => {
+    if (this.isBusy()) return;
+    this.set({ busy: "open" });
     try {
-      this.log("Restoring cached SfM session from OPFS…");
-      const restored = await loadSfmSessionFromOpfs();
-      if (!restored) {
-        this.log("No cached OPFS session found.");
-        await this.refreshCache();
-        return;
-      }
+      const saved = await this.openSaved(id);
+      const sfm = await this.projects.openSfm(id);
+      if (!sfm) throw new ProjectStorageError("missing", "The project has no cameras");
       const { maxDim, trainConfig } = this.options;
-      await this.prepare(restored.meta.label, "OPFS restore", async () => {
-        this.setSfm(restored.sfm);
-        const trainer = await GaussianTrainer.createFromSfm(restored.sfm, { maxDim, config: trainConfig });
-        this.toast(this.t("toast.opfs_restored", restored.meta.label));
-        return trainer;
+      await this.prepare(saved.meta.name, "Training", async (signal) => {
+        this.setSfm(sfm);
+        this.set({ source: saved.meta.source, project: id });
+        jobLog.load(saved.cameras.photos, mapOfSaved(sfm.cameras, sfm.points3dBin, saved.report?.up), {
+          ...(saved.report ?? { steps: {}, cameras: [], up: null }),
+          trainMs: null,
+          training: [],
+          refines: [],
+        });
+        return GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, signal });
       });
     } catch (err) {
-      this.fail("OPFS restore failed", err);
+      this.fail(this.t("error.open"), err);
     } finally {
       this.set({ busy: null });
     }
+  };
+
+  retrain = async (): Promise<void> => {
+    const { project } = this.state;
+    if (project) await this.trainProject(project);
   };
 
   cancel = (): void => {
@@ -476,28 +492,49 @@ class StudioSession {
     this.toast(this.t("toast.sfm_cancelled"));
   };
 
+  /** Whether a job would be lost by opening something else; says so if it is. */
+  private isBusy(): boolean {
+    const working = ["sfm", "training", "paused"].includes(this.state.lifecycle);
+    if (working) this.toast(this.t("toast.job_running"));
+    return working || this.state.busy !== null;
+  }
+
+  /** Forget the job, so that another can take its place. */
+  private reset(scene: string): void {
+    this.job?.abort();
+    this.job = null;
+    this.run?.abort();
+    this.run = null;
+    // Free the old model first: two of them may not fit on the GPU.
+    this.trainer?.dispose();
+    this.trainer = null;
+    this.colmap = null;
+    this.file = null;
+    jobLog.clear();
+    this.set({
+      lifecycle: "idle",
+      scene,
+      source: null,
+      project: null,
+      sfm: null,
+      sfmStage: "",
+      sfmPct: 0,
+      model: null,
+      opened: null,
+      dustFree: false,
+    });
+  }
+
   /** Replace the current job by a new one, and train what `make` returns. */
   private async prepare(
     scene: string,
     what: string,
     make: (signal: AbortSignal) => Promise<GaussianTrainer>
   ): Promise<void> {
-    this.job?.abort();
+    this.reset(scene);
     const job = new AbortController();
     this.job = job;
-    this.run = null;
-    // Free the old model first: two of them may not fit on the GPU.
-    await this.dispose();
-    if (job.signal.aborted) return;
-    jobLog.clear();
-    this.set({
-      page: "process",
-      lifecycle: "sfm",
-      scene,
-      sfm: null,
-      sfmStage: this.t("process.sfm_running"),
-      sfmPct: 0,
-    });
+    this.set({ page: "process", lifecycle: "sfm", sfmStage: this.t("process.sfm_running") });
 
     try {
       const trainer = await make(job.signal);
@@ -519,7 +556,8 @@ class StudioSession {
 
   private setSfm(sfm: SfmReconstruction): void {
     const s = sfm.stats;
-    this.set({ sfm });
+    this.colmap = colmapOf(sfm);
+    this.set({ sfm: s });
     this.log(
       `SfM OK: ${s.registered_images}/${s.total_images} cams · ${s.num_points.toLocaleString()} pts · ` +
         `RMSE ${s.mean_reproj_error_px.toFixed(2)} px (${(s.elapsed_ms / 1000).toFixed(1)}s)`
@@ -531,11 +569,8 @@ class StudioSession {
   private attach(trainer: GaussianTrainer): void {
     this.trainer = trainer;
     const views = trainer.numViews;
-    this.viewSizes = Array.from({ length: views }, (_, i) => trainer.viewSize(i));
     this.set({
       lifecycle: "ready",
-      view: 0,
-      loss: [],
       model: {
         step: trainer.stepCount,
         total: trainer.totalSteps,
@@ -548,30 +583,13 @@ class StudioSession {
     });
     this.log(`Loaded ${this.state.scene}: ${views} views, ${trainer.numSplats.toLocaleString()} initial splats.`);
     for (const note of trainer.plan().notes) this.log(`Plan: ${note}`);
-    void this.requestPreview();
-  }
-
-  private async dispose(): Promise<void> {
-    const old = this.trainer;
-    this.trainer = null;
-    this.viewSizes = [];
-    this.set({ model: null, loss: [], autoRotate: false });
-    await this.queue;
-    old?.dispose();
   }
 
   // ---- Training ----------------------------------------------------------------------
 
-  /** Run `task` once the trainer is free. It is skipped when the model is gone by then. */
-  private use<T>(task: (trainer: GaussianTrainer) => Promise<T>): Promise<T | undefined> {
-    const trainer = this.trainer;
-    const run = this.queue.then(() => (trainer && trainer === this.trainer ? task(trainer) : undefined));
-    this.queue = run.catch(() => undefined);
-    return run;
-  }
-
   toggleTraining = (): void => {
     if (this.run) {
+      this.run.abort();
       this.run = null;
       this.set({ lifecycle: "paused" });
       this.log(`Paused at step ${this.state.model?.step ?? 0}.`);
@@ -589,84 +607,71 @@ class StudioSession {
   private async train(steps = Infinity): Promise<void> {
     const trainer = this.trainer;
     if (!trainer || this.run) return;
-    const run = {};
+    const run = new AbortController();
     this.run = run;
-    this.set({ autoRotate: false, ...(steps === Infinity ? { lifecycle: "training" as const } : {}) });
+    this.set({ dustFree: false, ...(steps === Infinity ? { lifecycle: "training" as const } : {}) });
+    jobLog.trainingGoesOn();
 
-    const points = [...this.state.loss];
-    let last: StepStats | undefined;
-    let published = 0;
-    let yielded = performance.now();
     let stepMs = this.state.model?.stepMs ?? null;
-    let timed = { at: yielded, step: this.state.model?.step ?? 0 };
-    const publish = () => {
-      if (!last || this.trainer !== trainer) return;
-      published = performance.now();
-      const loss = Number.isFinite(last.loss) ? last.loss : null;
+    let timed = { at: performance.now(), step: trainer.stepCount };
+    const onSteps = (batch: StepStats[]) => {
+      if (this.trainer !== trainer) return;
+      for (const stats of batch) {
+        jobLog.trained(stats);
+        if (stats.saturation) {
+          this.log(`Growth has saturated at ${stats.saturation.splats.toLocaleString()} splats: ending at step ${stats.total}.`);
+        }
+      }
+      const last = batch[batch.length - 1];
+      const now = performance.now();
+      if (now - timed.at > SPEED_WINDOW_MS) {
+        stepMs = (now - timed.at) / (last.step - timed.step);
+        timed = { at: now, step: last.step };
+      }
       this.set({
-        loss: [...points],
         model: {
           step: last.step,
           total: last.total,
           splats: last.num_splats,
-          views: this.viewSizes.length,
-          loss,
+          views: trainer.numViews,
+          loss: Number.isFinite(last.loss) ? last.loss : null,
           psnr: last.psnr,
           stepMs,
         },
       });
+      if (now > this.cloudDue) void this.requestCloud();
     };
 
     try {
-      for (let done = 0; this.run === run && done < steps; done++) {
-        const stats = await this.use((t) => t.step());
-        if (!stats) break;
-        last = stats;
-        jobLog.trained(stats);
-        if (Number.isFinite(stats.loss) && stats.loss !== points.at(-1)?.loss) {
-          points.push({ step: stats.step, loss: stats.loss });
-          // Keep the whole run in view: thin the curve out instead of dropping its start.
-          if (points.length > MAX_LOSS_POINTS) points.splice(0, points.length, ...points.filter((_, i) => i % 2 === 0));
-        }
-        if (stats.saturation) {
-          this.log(`Growth has saturated at ${stats.saturation.splats.toLocaleString()} splats: ending at step ${stats.total}.`);
-        }
-        if (stats.step >= stats.total) break;
-
-        const now = performance.now();
-        if (now - timed.at > SPEED_WINDOW_MS) {
-          stepMs = (now - timed.at) / (stats.step - timed.step);
-          timed = { at: now, step: stats.step };
-        }
-        if (now - published > PUBLISH_MS) publish();
-        if (now - this.previewAt > TRAINING_PREVIEW_MS) void this.requestPreview();
-        if (now > this.cloudDue) void this.requestCloud();
-        if (now - yielded > 50) {
-          await nextTask();
-          yielded = performance.now();
-        }
-      }
+      await trainer.train({ steps, signal: run.signal, onSteps });
     } catch (err) {
       if (this.trainer === trainer) {
         this.set({ lifecycle: "failed" });
-        this.fail("Training error", err);
+        this.fail(this.t("error.training"), err);
       }
     }
 
-    // Another model or loop may have taken over while the last step ran.
+    // Another model or run may have taken over while the last step ran.
     if (this.trainer !== trainer || (this.run && this.run !== run)) return;
     this.run = null;
-    publish();
-    if (last && last.step >= last.total) {
-      this.set({ lifecycle: "complete" });
-      this.log(`Finished ${last.step} steps (${last.num_splats.toLocaleString()} splats).`);
-      this.toast(this.t("toast.train_done", last.step.toLocaleString(), last.num_splats.toLocaleString()));
-    }
-    void this.requestPreview();
     void this.requestCloud();
+    if (this.state.lifecycle === "training" && trainer.stepCount >= trainer.totalSteps) await this.finish();
   }
 
-  // ---- Live preview ------------------------------------------------------------------
+  /** End the training here and keep the model. It can still be trained on. */
+  finish = async (): Promise<void> => {
+    const { trainer } = this;
+    if (!trainer) return;
+    this.run?.abort();
+    this.run = null;
+    this.set({ lifecycle: "complete" });
+    const [steps, splats] = [trainer.stepCount.toLocaleString(), trainer.numSplats.toLocaleString()];
+    this.log(`Finished ${steps} steps (${splats} splats).`);
+    this.toast(this.t(this.state.project ? "toast.train_done" : "toast.train_done_unsaved", steps, splats));
+    await this.saveModel(trainer);
+  };
+
+  // ---- 3D view -----------------------------------------------------------------------
 
   /** A 3D view is on screen until the returned function is called. */
   watchScene = (): (() => void) => {
@@ -679,167 +684,189 @@ class StudioSession {
 
   /** Give the 3D view the splats as they are now, unless nobody looks or it has them already. */
   private async requestCloud(): Promise<void> {
-    if (this.cloudPending || this.scenes === 0 || document.hidden) return;
+    const { trainer } = this;
+    if (!trainer || this.cloudPending || this.scenes === 0 || document.hidden || this.state.dustFree) return;
+    if (jobLog.splats?.step === trainer.stepCount) return;
     this.cloudPending = true;
     try {
-      await this.use(async (trainer) => {
-        if (jobLog.splats?.step === trainer.stepCount) return;
-        const started = performance.now();
-        const cloud = await trainer.splatCloud();
-        const ended = performance.now();
-        this.cloudDue = ended + Math.max(CLOUD_MS, (ended - started) / CLOUD_SHARE);
-        if (cloud && trainer === this.trainer) jobLog.setSplats(cloud);
-      });
+      const started = performance.now();
+      const cloud = await trainer.splatCloud();
+      const ended = performance.now();
+      this.cloudDue = ended + Math.max(CLOUD_MS, (ended - started) / CLOUD_SHARE);
+      if (cloud && trainer === this.trainer && !this.state.dustFree) jobLog.setSplats(cloud);
     } catch (err) {
-      this.log(`3D view failed: ${String(err)}`);
+      if (trainer === this.trainer) this.log(`3D view failed: ${String(err)}`);
     } finally {
       this.cloudPending = false;
     }
   }
 
-  /** The viewer's canvases while it is on screen. */
-  mountViewer(canvases: Canvases): () => void {
-    this.canvases = canvases;
-    void this.requestPreview();
-    return () => {
-      if (this.canvases === canvases) this.canvases = null;
-    };
-  }
-
-  viewSize(view: number): { width: number; height: number } | null {
-    return this.viewSizes[view] ?? null;
-  }
-
-  /** Draw the preview as soon as the trainer is free; calls until then share one drawing. */
-  requestPreview = async (): Promise<void> => {
-    if (this.previewPending || !this.canvases || document.hidden) return;
-    this.previewPending = true;
-    let started = false;
-    try {
-      await this.use(async (trainer) => {
-        started = true;
-        this.previewPending = false;
-        const canvases = this.canvases;
-        if (!canvases) return;
-        if (this.state.mode === "compare") {
-          const view = this.state.view;
-          const { width, height } = this.viewSizes[view];
-          drawRgbaToCanvas(canvases.photo, trainer.viewGroundTruthRgba(view), width, height);
-          drawRgbaToCanvas(canvases.render, await trainer.renderViewRgba(view), width, height);
-        } else {
-          const { yaw, pitch, zoom } = this.orbit;
-          const rgba = await trainer.renderOrbitRgba(yaw, pitch, zoom, ORBIT_SIZE, ORBIT_SIZE);
-          drawRgbaToCanvas(canvases.orbit, rgba, ORBIT_SIZE, ORBIT_SIZE);
-        }
-      });
-    } catch (err) {
-      this.log(`Preview failed: ${String(err)}`);
-    } finally {
-      if (!started) this.previewPending = false;
-      this.previewAt = performance.now();
-    }
-  };
-
-  setMode = (mode: PreviewMode): void => {
-    this.set({ mode, autoRotate: mode === "orbit" && this.state.autoRotate });
-    void this.requestPreview();
-  };
-
-  setLayout = (layout: CompareLayout): void => this.set({ layout });
   setBackdrop = (backdrop: Backdrop): void => this.set({ backdrop });
-
-  setView = (view: number): void => {
-    this.set({ view });
-    void this.requestPreview();
-  };
-
-  stepView = (delta: number): void => {
-    const views = this.viewSizes.length;
-    if (views > 0) this.setView((this.state.view + delta + views) % views);
-  };
-
-  setOrbit = (preset: OrbitPreset): void => {
-    this.orbit = { ...ORBIT_PRESETS[preset] };
-    void this.requestPreview();
-  };
-
-  dragOrbit = (dx: number, dy: number): void => {
-    this.orbit.yaw -= dx * 0.01;
-    this.orbit.pitch = Math.max(-1.35, Math.min(1.35, this.orbit.pitch + dy * 0.01));
-    void this.requestPreview();
-  };
-
-  setOrbitDragging = (dragging: boolean): void => {
-    this.orbitDragging = dragging;
-  };
-
-  zoomOrbit = (direction: number): void => {
-    this.orbit.zoom = Math.max(0.35, Math.min(3, this.orbit.zoom * (1 + direction * 0.08)));
-    void this.requestPreview();
-  };
-
-  toggleAutoRotate = (): void => {
-    const autoRotate = !this.state.autoRotate;
-    this.set({ autoRotate });
-    if (!autoRotate) return;
-    let previous = performance.now();
-    const tick = (now: number) => {
-      if (!this.state.autoRotate) return;
-      const seconds = Math.min(0.1, (now - previous) / 1000);
-      previous = now;
-      if (!this.run && !this.orbitDragging && !this.previewPending) {
-        this.orbit.yaw += seconds * 0.45;
-        void this.requestPreview();
-      }
-      requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  };
 
   // ---- Saving ------------------------------------------------------------------------
 
-  exportPly = async (): Promise<void> => {
+  /** The model on show as a `.ply` of the caller's own. */
+  private async modelPly(): Promise<Uint8Array> {
+    if (this.trainer) return this.trainer.exportPly();
+    if (!this.file) throw new Error("There is no model.");
+    return readSplats(this.file);
+  }
+
+  exportModel = async (to: SplatFormat): Promise<void> => {
+    if (this.state.busy) return;
     this.set({ busy: "export" });
     try {
-      this.log("Exporting binary .ply…");
-      const bytes = await this.use((t) => t.exportPly());
-      if (!bytes) return;
-      const name = `po3dgs-step-${this.state.model?.step ?? 0}.ply`;
-      const kib = (bytes.byteLength / 1024).toFixed(1);
+      this.log(`Exporting .${to}…`);
+      const ply = await this.modelPly();
+      const { bytes, splats } = await convertSplats(ply, to, {
+        minOpacity: this.state.dustFree ? DUST_MIN_OPACITY : undefined,
+        onProgress: (progress) => this.set({ busyPct: Math.floor(progress * 100) }),
+      });
+      const name = `${fileName(this.state.scene)}.${to}`;
+      const mb = (bytes.byteLength / 1e6).toFixed(1);
       downloadBytes(bytes, name);
-      this.log(`Downloaded ${name} (${kib} KiB).`);
-      this.toast(this.t("toast.ply_exported", name, kib));
+      this.log(`Downloaded ${name} (${splats.toLocaleString()} splats, ${mb} MB).`);
+      this.toast(this.t("toast.model_exported", name, mb));
     } catch (err) {
-      this.fail("PLY export failed", err);
+      this.fail(this.t("error.export"), err);
+    } finally {
+      this.set({ busy: null, busyPct: null });
+    }
+  };
+
+  /** Leave nearly transparent splats out of the view and of exports. The model itself stays whole. */
+  reduceDust = async (): Promise<void> => {
+    if (this.state.busy || this.state.dustFree) return;
+    this.set({ busy: "clean" });
+    try {
+      const { trainer, file } = this;
+      const before = trainer?.numSplats ?? jobLog.splats?.count ?? 0;
+      const model = file ?? new Blob([(await this.modelPly()) as Uint8Array<ArrayBuffer>]);
+      const cloud = await viewSplats(model, { minOpacity: DUST_MIN_OPACITY });
+      if (trainer !== this.trainer || file !== this.file || this.run) return;
+      this.set({ dustFree: true });
+      jobLog.setSplats(cloud);
+      this.toast(this.t("toast.dust_reduced", Math.max(0, before - cloud.count).toLocaleString()));
+    } catch (err) {
+      this.fail(this.t("error.clean"), err);
     } finally {
       this.set({ busy: null });
     }
   };
 
-  /** Save the camera poses of this job, or else of the cached session. */
-  exportColmap = async (): Promise<void> => {
-    const sfm = this.state.sfm ?? (await loadSfmSessionFromOpfs())?.sfm;
-    if (!sfm) return;
-    downloadBytes(sfm.camerasBin, "cameras.bin");
-    downloadBytes(sfm.imagesBin, "images.bin");
-    downloadBytes(sfm.points3dBin, "points3D.bin");
+  /** Save the placed cameras of this job for other programs. */
+  exportColmap = (): void => {
+    if (!this.colmap) return;
+    downloadBytes(this.colmap.camerasBin, "cameras.bin");
+    downloadBytes(this.colmap.imagesBin, "images.bin");
+    downloadBytes(this.colmap.points3dBin, "points3D.bin");
     this.log("Downloaded cameras.bin, images.bin, and points3D.bin.");
     this.toast(this.t("toast.colmap_exported"));
   };
 
-  refreshCache = async (): Promise<void> => {
-    this.set({ cached: await getOpfsSessionMeta() });
+  // ---- Projects ----------------------------------------------------------------------
+
+  refreshLatest = async (): Promise<void> => {
+    this.set({ latest: (await this.projects.list().catch(() => []))[0] ?? null });
   };
 
-  clearCache = async (): Promise<void> => {
-    await clearOpfsSession();
-    await this.refreshCache();
-    this.log("Cleared OPFS session cache.");
-    this.toast(this.t("toast.opfs_cleared"));
+  /** Delete a project for good. A model in training goes on, without a place to be saved. */
+  removeProject = async (id: string): Promise<void> => {
+    await this.projects.remove(id);
+    if (this.state.project !== id) return;
+    this.set({ project: null });
+    if (this.state.opened) this.reset("");
+  };
+
+  private async createProject(name: string, source: ProjectMeta["source"], sfm: SfmReconstruction, signal: AbortSignal): Promise<void> {
+    try {
+      const { id } = await this.projects.create({ name, source }, sfm);
+      if (!signal.aborted) this.set({ project: id });
+      await this.projects.saveThumbnail(id, await thumbnailOf(sfm));
+      this.log("Saved the cameras and photos as a project.");
+      await this.refreshLatest();
+    } catch (err) {
+      // Training goes on; the model can still be downloaded.
+      this.fail(this.t("error.save"), err);
+    }
+  }
+
+  private async saveModel(trainer: GaussianTrainer): Promise<void> {
+    const { project, model } = this.state;
+    if (!project || !model) return;
+    try {
+      const report = jobLog.report();
+      await this.projects.saveModel(project, await trainer.exportPly(), {
+        splats: trainer.numSplats,
+        steps: trainer.stepCount,
+        psnr: jobLog.psnr,
+      });
+      await this.projects.saveReport(project, report);
+      this.log("Saved the model in its project.");
+    } catch (err) {
+      if (trainer === this.trainer) this.fail(this.t("error.save"), err);
+    }
+    await this.refreshLatest();
+  }
+
+  private async openSaved(id: string) {
+    const [list, cameras, report] = await Promise.all([
+      this.projects.list(),
+      this.projects.openCameras(id),
+      this.projects.openReport(id),
+    ]);
+    const meta = list.find((project) => project.id === id);
+    if (!meta || !cameras) throw new ProjectStorageError("missing", "This project is not there any more");
+    return { meta, cameras, report };
+  }
+
+  /** Show a saved project: its model, or its cameras and points when it was never trained. */
+  openProject = async (id: string): Promise<void> => {
+    if (this.isBusy()) return;
+    this.set({ busy: "open" });
+    try {
+      const [{ meta, cameras, report }, file] = await Promise.all([this.openSaved(id), this.projects.openModel(id)]);
+      const cloud = file && (await viewSplats(file));
+      this.reset(meta.name);
+      this.colmap = colmapOf(cameras);
+      this.file = file;
+      jobLog.load(cameras.photos, mapOfSaved(cameras.cameras, cameras.points3dBin, report?.up), report);
+      if (cloud) jobLog.setSplats(cloud);
+      this.set({
+        page: "result",
+        source: meta.source,
+        project: id,
+        sfm: cameras.stats,
+        opened: file && { name: meta.name, bytes: file.size },
+      });
+      this.log(`Opened the project "${meta.name}".`);
+    } catch (err) {
+      this.fail(this.t("error.open"), err);
+    } finally {
+      this.set({ busy: null });
+    }
+  };
+
+  /** Show a model file from the computer. */
+  openFile = async (file: File): Promise<void> => {
+    if (this.isBusy()) return;
+    this.set({ busy: "open" });
+    try {
+      const cloud = await viewSplats(file);
+      this.reset(file.name.replace(/\.(ply|spz|sog)$/i, ""));
+      this.file = file;
+      jobLog.setSplats(cloud);
+      this.set({ page: "result", opened: { name: file.name, bytes: file.size } });
+      this.log(`Opened ${file.name} (${cloud.count.toLocaleString()} splats).`);
+    } catch (err) {
+      this.fail(this.t("error.open"), err);
+    } finally {
+      this.set({ busy: null });
+    }
   };
 }
 
 export const studio = new StudioSession();
 
-// Lets tests feed the pages without a GPU. Not in production builds.
-if (process.env.NODE_ENV !== "production") Object.assign(globalThis, { po3dgs: { studio, jobLog } });
+// Lets tests feed the pages without a GPU. Not in the published app.
+if (process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_TEST_HOOKS) Object.assign(globalThis, { po3dgs: { studio, jobLog } });

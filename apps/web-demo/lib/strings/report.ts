@@ -14,8 +14,7 @@ export const reportStrings = {
   "result.info_quality": ["ความคม (PSNR)", "Sharpness (PSNR)"],
   "result.info_train_time": ["เวลาเทรน", "Training time"],
   "result.info_solid": ["ความแน่นผิว", "Surface solidity"],
-  "result.info_scale": ["ขนาดกลาง (P50 / P90)", "Median scale (P50 / P90)"],
-  "result.action_open_file": ["เปิด PLY / SOG…", "Open PLY / SOG…"],
+  "result.action_open_file": ["เปิด PLY / SOG / SPZ…", "Open PLY / SOG / SPZ…"],
   "result.action_add_view": ["+ เก็บมุมนี้ลงรายงาน", "+ Add view to report"],
   "result.action_view_added": ["เก็บมุมมองลงรายงานแล้ว ({0} ภาพ)", "View added to report ({0} views)"],
   "result.action_reduce_dust": ["ลดฝุ่น (ตัด splat โปร่งใส)", "Reduce dust (transparent splats)"],
@@ -28,8 +27,8 @@ export const reportStrings = {
   "result.action_export_spz": ["ส่งออก SPZ (เปิดใน Blender ได้)", "Export SPZ (opens in Blender)"],
   "result.action_retrain": ["เทรนใหม่", "Train again"],
   "result.action_retrain_hint": [
-    "ใช้ตำแหน่งกล้องเดิม เทรนใหม่ตั้งแต่ต้นด้วยค่าที่ตั้งไว้",
-    "Reuses the cameras and trains again from scratch",
+    "ใช้ตำแหน่งกล้องเดิม เทรนใหม่ตั้งแต่ต้นด้วยค่าที่ตั้งไว้ โมเดลเดิมที่บันทึกไว้จะถูกแทนที่เมื่อเทรนเสร็จ",
+    "Reuses the cameras and trains again from scratch. The saved model is replaced once the new one is done",
   ],
   "result.action_continue_hint": [
     "เทรนเพิ่มจากจุดที่หยุดไว้ ไม่ต้องจัดกล้องใหม่",

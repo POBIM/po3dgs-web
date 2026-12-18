@@ -1,5 +1,7 @@
-import type { ProjectReport } from "@po3dgs/web-sdk";
 import { useSyncExternalStore } from "react";
+import { jobLog } from "../../lib/job-log";
+import type { Translate } from "../../lib/use-studio";
+import { sharedViewer } from "../viewer3d/shared-viewer";
 
 export type ReportViewPreset = "iso" | "front" | "top" | "right";
 
@@ -10,11 +12,6 @@ export interface ReportView {
   caption: string;
   preset?: ReportViewPreset;
   capturedAt: number;
-}
-
-export interface ReportHandlers {
-  /** Render the 4 standard preset views (iso, front, top, right) and return them. */
-  renderStandardViews?: () => Promise<ReportView[]>;
 }
 
 const VALID_IMAGE_DATA_URL = /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=\s]+$/;
@@ -38,16 +35,11 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
 
 export interface ReportStoreSnapshot {
   views: readonly ReportView[];
-  /** Optional saved project report opened from Projects (takes precedence when no live job is active). */
-  savedReport: { name: string; source?: "photos" | "video" | "colmap"; created?: number; report: ProjectReport } | null;
-  handlers: ReportHandlers;
 }
 
 class ReportStore {
   private snapshot: ReportStoreSnapshot = {
     views: [],
-    savedReport: null,
-    handlers: {},
   };
   private listeners = new Set<() => void>();
   private nextId = 1;
@@ -77,12 +69,6 @@ class ReportStore {
     return view;
   }
 
-  setViews(views: ReportView[]): void {
-    const valid = views.filter((v) => isValidImageDataUrl(v.dataUrl));
-    this.snapshot = { ...this.snapshot, views: valid };
-    this.emit();
-  }
-
   removeView(id: string): void {
     const next = this.snapshot.views.filter((v) => v.id !== id);
     if (next.length === this.snapshot.views.length) return;
@@ -95,32 +81,34 @@ class ReportStore {
     this.snapshot = { ...this.snapshot, views: [] };
     this.emit();
   }
-
-  setSavedReport(savedReport: ReportStoreSnapshot["savedReport"]): void {
-    this.snapshot = { ...this.snapshot, savedReport };
-    this.emit();
-  }
-
-  connectHandlers(patch: Partial<ReportHandlers>): void {
-    this.snapshot = { ...this.snapshot, handlers: { ...this.snapshot.handlers, ...patch } };
-    this.emit();
-  }
-
-  resetHandlers(): void {
-    this.snapshot = { ...this.snapshot, handlers: {} };
-    this.emit();
-  }
 }
 
 export const reportStore = new ReportStore();
+
+/** The pictures belong to the job they were taken of. */
+let job = jobLog.job;
+jobLog.subscribe(() => {
+  if (jobLog.job === job) return;
+  job = jobLog.job;
+  reportStore.clearViews();
+});
+
+const STANDARD_VIEWS: readonly ReportViewPreset[] = ["iso", "front", "top", "right"];
+
+/** Add the four standard pictures of the scene. */
+export async function addStandardViews(t: Translate): Promise<void> {
+  for (const preset of STANDARD_VIEWS) {
+    const picture = await sharedViewer.capture({ from: preset, width: 1280, height: 800 });
+    reportStore.addView({ dataUrl: await blobToDataUrl(picture), caption: t(`report.view_preset_${preset}`), preset });
+  }
+}
 
 export function useReportStore(): ReportStoreSnapshot {
   return useSyncExternalStore(reportStore.subscribe, reportStore.getSnapshot, reportStore.getSnapshot);
 }
 
-// Dev-only hook on `window.po3dgs` so headless verification can feed views/handlers cleanly.
-if (process.env.NODE_ENV !== "production" && typeof globalThis !== "undefined") {
-  const g = globalThis as Record<string, unknown>;
-  const existing = typeof g.po3dgs === "object" && g.po3dgs !== null ? (g.po3dgs as Record<string, unknown>) : {};
-  g.po3dgs = { ...existing, reportStore };
+// For tests in the browser, beside `studio` and `jobLog`.
+if (process.env.NODE_ENV !== "production") {
+  const tools = (globalThis as { po3dgs?: object }).po3dgs;
+  Object.assign(globalThis, { po3dgs: { ...tools, reportStore } });
 }

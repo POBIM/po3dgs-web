@@ -101,7 +101,7 @@ export function ProcessPage() {
 
 function Idle() {
   const t = useT();
-  const cached = useStudio((s) => s.cached !== null);
+  const latest = useStudio((s) => s.latest);
   const busy = useStudio((s) => s.busy);
   return (
     <div className="process-idle">
@@ -116,9 +116,9 @@ function Idle() {
           <button className="btn-primary" type="button" onClick={() => studio.navigate("import")}>
             {t("process.to_import")}
           </button>
-          {cached && (
-            <button className="btn-subtle" type="button" disabled={busy !== null} onClick={studio.restore}>
-              {t("import.opfs_restore")}
+          {latest && (
+            <button className="btn-subtle" type="button" disabled={busy !== null} onClick={() => studio.openProject(latest.id)}>
+              {t("import.open_latest", latest.name)}
             </button>
           )}
         </div>
@@ -206,8 +206,8 @@ function ActiveProcess() {
 
   const lowCoverage =
     sfm !== null &&
-    sfm.stats.total_images > 0 &&
-    sfm.stats.registered_images < MIN_COVERAGE * sfm.stats.total_images;
+    sfm.total_images > 0 &&
+    sfm.registered_images < MIN_COVERAGE * sfm.total_images;
 
   return (
     <section id="page-process" className="page process-page">
@@ -283,7 +283,7 @@ function ActiveProcess() {
 
         {lowCoverage && sfm && (
           <div className="card card-compact coverage-warning" role="alert">
-            {t("process.low_coverage", sfm.stats.total_images - sfm.stats.registered_images, sfm.stats.total_images)}
+            {t("process.low_coverage", sfm.total_images - sfm.registered_images, sfm.total_images)}
           </div>
         )}
 
@@ -389,22 +389,13 @@ function JobHeader({
           : "";
 
   // Photos, cameras placed, 3D points
-  const photosCount = log.photos.length || sfm?.stats.total_images || 0;
-  const camerasPlaced = log.map ? log.map.photos.length : (sfm?.stats.registered_images ?? 0);
-  const pointsCount = log.map ? Math.floor(log.map.points.length / 3) : (sfm?.stats.num_points ?? 0);
+  const photosCount = log.photos.length || sfm?.total_images || 0;
+  const camerasPlaced = log.map ? log.map.photos.length : (sfm?.registered_images ?? 0);
+  const pointsCount = log.map ? Math.floor(log.map.points.length / 3) : (sfm?.num_points ?? 0);
 
   // Training telemetry
   const latestTrain = log.training.at(-1) ?? null;
-  let latestPsnr: number | null = model?.psnr ?? null;
-  if (latestPsnr === null) {
-    for (let i = log.training.length - 1; i >= 0; i--) {
-      const p = log.training[i].psnr;
-      if (p !== null && Number.isFinite(p)) {
-        latestPsnr = p;
-        break;
-      }
-    }
-  }
+  const latestPsnr = model?.psnr ?? log.psnr;
   const currentStep = model?.step ?? latestTrain?.step ?? null;
   const totalSteps = model?.total ?? null;
   const currentSplats = model?.splats ?? latestTrain?.splats ?? log.splats?.count ?? null;
@@ -555,6 +546,11 @@ function JobHeader({
           {model && !finished && lifecycle !== "training" && (
             <button className="btn-subtle btn-sm" type="button" onClick={studio.stepOnce}>
               {t("process.step_once")}
+            </button>
+          )}
+          {model && !finished && lifecycle !== "complete" && model.step > 0 && (
+            <button className="btn-subtle btn-sm" type="button" title={t("process.finish_hint")} onClick={studio.finish}>
+              {t("process.finish")}
             </button>
           )}
           {(canCancel || effectiveState === "sfm") && (

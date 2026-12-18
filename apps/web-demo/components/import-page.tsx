@@ -113,7 +113,7 @@ export function ImportPage() {
         </button>
       </div>
 
-      <CachedSession />
+      <LatestProject />
 
       {error && (
         <div className="card card-error">
@@ -125,31 +125,30 @@ export function ImportPage() {
   );
 }
 
-function CachedSession() {
+function LatestProject() {
   const t = useT();
-  const cached = useStudio((s) => s.cached);
+  const latest = useStudio((s) => s.latest);
   const busy = useStudio((s) => s.busy);
-  if (!cached) return null;
-  const { stats, label } = cached;
+  if (!latest) return null;
   return (
-    <div className="card card-compact opfs-card">
-      <div className="opfs-card-left">
-        <span className="pill pill-teal">OPFS</span>
+    <div className="card card-compact latest-card">
+      <div className="latest-card-left">
+        <span className="pill pill-teal">{t("import.latest")}</span>
         <span className="muted">
-          {t(
-            "import.opfs_ready",
-            label,
-            `${stats.registered_images}/${stats.total_images}`,
-            stats.num_points.toLocaleString()
-          )}
+          {latest.name} · {t(latest.state === "trained" ? "projects.state_trained" : "projects.state_cameras")}
         </span>
       </div>
-      <div className="opfs-card-actions">
-        <button className="btn-primary btn-sm" type="button" disabled={busy !== null} onClick={studio.restore}>
-          {t("import.opfs_restore")}
+      <div className="latest-card-actions">
+        <button
+          className="btn-primary btn-sm"
+          type="button"
+          disabled={busy !== null}
+          onClick={() => studio.openProject(latest.id)}
+        >
+          {t("projects.action_open")}
         </button>
         <button className="btn-subtle btn-sm" type="button" onClick={() => studio.navigate("projects")}>
-          {t("import.opfs_manage")}
+          {t("import.all_projects")}
         </button>
       </div>
     </div>

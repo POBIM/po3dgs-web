@@ -52,13 +52,10 @@ const STRINGS = {
   "rail.log_toggle": ["บันทึก", "Log"],
 
   // Common
-  "common.next": ["ถัดไป →", "Next →"],
   "common.back": ["← ย้อนกลับ", "← Back"],
   "common.clear": ["ล้าง", "Clear"],
   "common.cancel": ["ยกเลิก", "Cancel"],
   "common.close": ["ปิด", "Close"],
-  "common.refresh": ["รีเฟรช", "Refresh"],
-  "unit.steps": ["รอบ", "steps"],
 
   // Welcome page
   "welcome.eyebrow": ["ฟรีและเปิดซอร์ส", "Free and open source"],
@@ -137,6 +134,9 @@ const STRINGS = {
   "parts.all": ["เปิดข้อความสัญญาอนุญาตทั้งหมด ↗", "Open all licence texts ↗"],
 
   // Import page
+  "import.latest": ["งานล่าสุด", "Latest project"],
+  "import.open_latest": ["เปิดงานล่าสุด: {0}", "Open the latest: {0}"],
+  "import.all_projects": ["โปรเจกต์ทั้งหมด", "All projects"],
   "import.eyebrow": ["ขั้นที่ 1", "Step 1"],
   "import.title": ["เริ่มจากวิดีโอหรือชุดรูป", "Start from a video or photos"],
   "import.subtitle": [
@@ -148,22 +148,22 @@ const STRINGS = {
     "Drop a video or photo set here",
   ],
   "drop.formats": [
-    "รองรับวิดีโอ .mp4 .mov .webm · รูปภาพ .jpg .png .webp (5–40 ภาพ) · หรือโฟลเดอร์ COLMAP",
-    "Supports .mp4 .mov .webm video · .jpg .png .webp photos (5–40 images) · or a COLMAP folder",
+    "รองรับวิดีโอ .mp4 .mov .webm · รูปภาพ .jpg .png .webp (5 ภาพขึ้นไป) · หรือโฟลเดอร์ COLMAP",
+    "Supports .mp4 .mov .webm video · .jpg .png .webp photos (5 or more) · or a COLMAP folder",
   ],
   "drop.pick_photos": ["เลือกชุดรูปภาพ…", "Upload Photos…"],
   "drop.pick_video": ["เลือกวิดีโอ…", "Upload Video…"],
   "drop.pick_colmap": ["นำเข้าโฟลเดอร์ COLMAP…", "Load COLMAP…"],
   "drop.synthetic": ["ฉากตัวอย่าง (Synthetic Demo)", "Synthetic Demo"],
-  "drop.history": ["เซสชันที่แคชไว้…", "Cached sessions…"],
+  "drop.history": ["โปรเจกต์ที่บันทึกไว้…", "Saved projects…"],
   "import.staged.photos": ["ชุดรูปภาพ", "Photo set"],
   "import.staged.video": ["วิดีโอ", "Video"],
   "import.staged.colmap": ["ชุดข้อมูลที่จัดกล้องแล้ว (COLMAP)", "Registered dataset (COLMAP)"],
   "import.staged.count": ["{0} ไฟล์ · {1}", "{0} files · {1}"],
   "import.staged.video_meta": ["วิดีโอ · {0}", "Video · {0}"],
   "import.staged.hint_photos": [
-    "จัดตำแหน่งกล้องด้วย SfM Web Worker แล้วเริ่มเทรน 3DGS สดบน WebGPU",
-    "Runs SfM in a non-blocking Web Worker, caches to OPFS, and trains 3DGS live on WebGPU",
+    "จัดตำแหน่งกล้องเบื้องหลัง เก็บโปรเจกต์ไว้ในเบราว์เซอร์นี้ แล้วเทรนสดบนการ์ดจอของคุณ",
+    "Places the cameras in the background, keeps the project in this browser, and trains live on your graphics card",
   ],
   "import.staged.hint_video": [
     "คัดเฟรมคมชัดจากวิดีโอ แล้วจัดตำแหน่งกล้องด้วย SfM Worker และเทรน 3DGS บน WebGPU",
@@ -175,12 +175,6 @@ const STRINGS = {
   ],
   "import.configure": ["ตั้งค่าก่อน →", "Configure →"],
   "import.build_now": ["เริ่มสร้างโมเดล", "Build the model"],
-  "import.opfs_ready": [
-    "มีเซสชัน SfM ที่แคชไว้ในเบราว์เซอร์: {0} ({1} กล้อง · {2} จุด)",
-    "Cached SfM session available: {0} ({1} cams · {2} pts)",
-  ],
-  "import.opfs_restore": ["กู้คืนเลย", "Restore"],
-  "import.opfs_manage": ["จัดการในประวัติ", "Manage"],
   "import.drop_error": [
     "กรุณาวางไฟล์วิดีโอ (.mp4/.mov/.webm) หรือรูปภาพอย่างน้อย 2 รูป (.jpg/.png/.webp)",
     "Please drop a video (.mp4/.mov/.webm) or at least 2 photos (.jpg/.png/.webp)",
@@ -232,7 +226,6 @@ const STRINGS = {
     "No input selected yet — go back to Step 1 to pick photos, video, or demo",
   ],
   "settings.start": ["เริ่มสร้างโมเดล", "Build the model"],
-  "settings.go_import": ["ไปที่หน้านำเข้า →", "Go to Import →"],
 
   // Process page
   "process.eyebrow": ["ขั้นที่ 3", "Step 3"],
@@ -247,6 +240,11 @@ const STRINGS = {
   "process.pause": ["พัก", "Pause"],
   "process.resume": ["เทรนต่อ", "Resume Training"],
   "process.step_once": ["ทีละ 1 รอบ", "Step ×1"],
+  "process.finish": ["จบที่ตรงนี้", "Finish here"],
+  "process.finish_hint": [
+    "หยุดเทรนแล้วเก็บโมเดลที่ได้ตอนนี้ เทรนต่อภายหลังได้ตราบใดที่ยังไม่ปิดหน้านี้",
+    "Stops training and keeps the model as it is. You can train on until you close the page",
+  ],
   "process.cancel": ["ยกเลิก", "Cancel"],
   "process.open_result": ["ดูผลลัพธ์ →", "Open result →"],
   "process.details_short": ["บันทึก", "Log"],
@@ -258,38 +256,14 @@ const STRINGS = {
   "state.paused": ["พักไว้", "Paused"],
   "state.cancelled": ["ยกเลิกแล้ว", "Cancelled"],
   "state.failed": ["ไม่สำเร็จ", "Failed"],
-  "stage.prepare": ["เตรียมรูปภาพ", "Prepare images"],
-  "stage.cameras": ["จัดตำแหน่งกล้อง (SfM)", "Place cameras (SfM)"],
-  "stage.training": ["เทรน Splat (WebGPU)", "Train splats (WebGPU)"],
   "stat.step": ["รอบการเทรน", "Training step"],
-  "stat.loss": ["ค่า Loss", "Loss"],
-  "stat.splats": ["Splat", "Splats"],
-  "stat.speed": ["ความเร็ว / รอบ", "Step speed"],
   "process.sfm_running": ["กำลังรัน SfM Web Worker…", "Running SfM Web Worker…"],
-  "process.sfm_summary": [
-    "จัดกล้องสำเร็จ: {0}/{1} กล้อง · {2} จุด · RMSE {3} px ({4} วิ)",
-    "SfM OK: {0}/{1} cams · {2} pts · RMSE {3} px ({4}s)",
-  ],
   "process.low_coverage": [
     "หาตำแหน่งกล้องไม่ได้ {0} จาก {1} ภาพ โมเดลจะมีเฉพาะส่วนที่วางกล้องได้ ลองถ่ายให้ภาพซ้อนทับกันมากขึ้นและเดินช้าลง",
     "{0} of {1} photos found no place, so the model only covers the rest. Photos that overlap more, taken while moving slowly, work better.",
   ],
-  "process.export_colmap": ["ส่งออก COLMAP .bin", "Export COLMAP .bin"],
-  "process.loss_chart": ["กราฟค่า Loss ระหว่างเทรน", "Training loss"],
-  "process.loss_empty": [
-    "เริ่มเทรนเพื่อดูกราฟค่า Loss แบบเรียลไทม์",
-    "Start training to plot the live loss curve",
-  ],
-  "process.preview_title": ["พรีวิวสด (WebGPU)", "Live WebGPU preview"],
 
   // Viewer & Compare toolbar
-  "viewer.mode.compare": ["เทียบภาพจริง", "Compare"],
-  "viewer.mode.orbit": ["หมุนอิสระ", "Free Orbit"],
-  "viewer.layout.wipe": ["ลากเทียบ", "Wipe"],
-  "viewer.layout.split": ["คู่ขนาน", "Side-by-side"],
-  "viewer.view_n": ["ภาพที่ {0} / {1}", "View {0} / {1}"],
-  "viewer.prev_cam": ["กล้องก่อนหน้า (←)", "Previous camera (←)"],
-  "viewer.next_cam": ["กล้องถัดไป (→)", "Next camera (→)"],
   "viewer.reset": ["รีเซ็ต", "Reset"],
   "viewer.iso": ["เฉียง", "Iso"],
   "viewer.front": ["หน้า", "Front"],
@@ -300,72 +274,19 @@ const STRINGS = {
   "bg.studio": ["สตูดิโอ", "Studio"],
   "bg.daylight": ["กลางวัน", "Daylight"],
   "bg.paper": ["ขาว", "White"],
-  "compare.photo": ["ภาพจริง", "Photo"],
-  "compare.model": ["โมเดล", "Model"],
-  "compare.gt_caption": ["ภาพจริง (ต้นฉบับ)", "Ground Truth (Input Photo / Frame)"],
-  "compare.render_caption": ["โมเดล WebGPU Splat", "WebGPU Rendered Splats"],
-  "compare.hint": [
-    "ลากเส้นแบ่งเพื่อเทียบภาพจริงกับโมเดล · ←/→ เปลี่ยนกล้อง",
-    "Drag divider to compare photo and model · ←/→ switch view",
-  ],
-  "orbit.hint": [
-    "ลากซ้ายเพื่อหมุน · ล้อเมาส์เพื่อซูม (เรนเดอร์สดด้วย WebGPU)",
-    "Drag to orbit · Scroll to zoom (live WebGPU render)",
-  ],
-  "viewer.empty": [
-    "ยังไม่มีโมเดล — นำเข้าภาพหรือวิดีโอเพื่อเริ่มสร้าง",
-    "No model loaded — import photos or a video to start",
-  ],
 
   // Result page
-  "result.eyebrow": ["ขั้นที่ 4", "Step 4"],
   "result.title": ["ผลลัพธ์ 3 มิติ", "3D result"],
   "result.model": ["ข้อมูลโมเดล", "Model"],
-  "result.scene": ["ฉาก", "Scene"],
-  "result.views": ["มุมมอง", "Views"],
-  "result.splats": ["Splat", "Splats"],
   "result.steps": ["เทรนแล้ว", "Trained"],
   "result.state": ["สถานะ", "State"],
-  "result.cameras": ["กล้อง SfM", "SfM cameras"],
-  "result.points": ["จุด 3 มิติ", "3D points"],
-  "result.rmse": ["ความคลาดเคลื่อน", "Reproj. RMSE"],
   "result.no_model": ["ยังไม่มีโมเดล", "No model yet"],
   "result.actions": ["ทำอะไรต่อ", "Next steps"],
-  "result.export_ply": ["ดาวน์โหลด .ply", "Download .ply"],
   "result.export_colmap": ["ส่งออก COLMAP .bin", "Export COLMAP .bin"],
   "result.continue": ["เทรนต่อ", "Continue training"],
   "result.new_job": ["เริ่มงานใหม่", "New job"],
   "result.controls": ["การควบคุม", "Controls"],
-  "help.orbit": ["ลากซ้าย: หมุนรอบโมเดล", "Left drag: orbit model"],
-  "help.zoom": ["ล้อเมาส์: ซูมเข้า–ออก", "Wheel: zoom in / out"],
-  "help.compare": ["โหมดเทียบภาพ: ลากเส้นแบ่งเทียบภาพจริงกับโมเดล", "Compare mode: drag divider for photo vs model"],
-  "help.keys": ["← / → : เปลี่ยนมุมมองกล้อง", "← / → : step through camera views"],
 
-  // History page (OPFS)
-  "history.eyebrow": ["แคชเบราว์เซอร์", "Browser cache"],
-  "history.title": ["เซสชันที่บันทึกไว้ (OPFS)", "Cached sessions (OPFS)"],
-  "history.subtitle": [
-    "กู้คืนผลจัดตำแหน่งกล้อง (SfM) ที่แคชไว้ในเบราว์เซอร์ เพื่อเริ่มเทรน WebGPU ได้ทันทีโดยไม่ต้องรัน SfM ใหม่",
-    "Restore SfM reconstructions cached in browser OPFS to start WebGPU training immediately without re-running SfM",
-  ],
-  "history.kpi.sessions": ["เซสชันในแคช", "Cached sessions"],
-  "history.kpi.cameras": ["กล้องที่วางได้", "Cameras placed"],
-  "history.kpi.points": ["จุด 3 มิติ", "3D points"],
-  "history.kpi.rmse": ["RMSE เฉลี่ย", "Mean RMSE"],
-  "history.empty": ["ยังไม่มีเซสชันในแคช OPFS", "No cached OPFS session"],
-  "history.empty.hint": [
-    "เมื่อรันจัดตำแหน่งกล้อง (SfM) จากรูปภาพหรือวิดีโอ ระบบจะบันทึกไว้ใน OPFS ของเบราว์เซอร์โดยอัตโนมัติ",
-    "After running SfM on photos or video, the reconstruction is cached automatically in browser OPFS",
-  ],
-  "history.badge.ready": ["พร้อมกู้คืน", "Ready"],
-  "history.restore": ["กู้คืนและเปิดเทรน", "Restore & Train"],
-  "history.restoring": ["กำลังกู้คืน…", "Restoring…"],
-  "history.export_colmap": ["ส่งออก COLMAP .bin", "Export COLMAP .bin"],
-  "history.clear": ["ล้างแคช", "Clear cache"],
-  "history.meta_line": [
-    "บันทึกเมื่อ {0} · {1}/{2} กล้อง · {3} จุด · คู่ภาพ {4} · ใช้เวลา {5} วิ",
-    "Saved {0} · {1}/{2} cams · {3} pts · {4} verified pairs · {5}s",
-  ],
 
   // Log drawer
   "log.title": ["บันทึกการทำงาน (Log)", "Activity Log"],
@@ -376,13 +297,43 @@ const STRINGS = {
   "toast.smoke_fail": ["ทดสอบ WebGPU ไม่สำเร็จ", "WebGPU smoke test failed"],
   "toast.sfm_cancelled": ["ยกเลิกงาน SfM แล้ว", "Cancelled active SfM job"],
   "toast.train_done": ["เทรนครบ {0} รอบแล้ว ({1} splats)", "Finished {0} steps ({1} splats)"],
-  "toast.ply_exported": ["ดาวน์โหลด {0} แล้ว ({1} KiB)", "Downloaded {0} ({1} KiB)"],
   "toast.colmap_exported": [
     "ส่งออก cameras.bin, images.bin และ points3D.bin แล้ว",
     "Exported cameras.bin, images.bin, and points3D.bin",
   ],
-  "toast.opfs_restored": ["กู้คืนเซสชัน {0} จากแคช OPFS แล้ว", "Restored {0} from OPFS cache"],
-  "toast.opfs_cleared": ["ล้างแคช OPFS เรียบร้อยแล้ว", "Cleared OPFS session cache"],
+  "toast.train_done_unsaved": [
+    "เทรนครบ {0} รอบแล้ว ({1} splats) งานนี้ไม่ได้เก็บเป็นโปรเจกต์ ส่งออกโมเดลก่อนปิดหน้านี้",
+    "Finished {0} steps ({1} splats). This job is not kept as a project, so export the model before you close the page",
+  ],
+  "toast.model_exported": ["ดาวน์โหลด {0} แล้ว ({1} MB)", "Downloaded {0} ({1} MB)"],
+  "toast.dust_reduced": [
+    "ตัด splat โปร่งใสออก {0} จุด ไฟล์ที่ส่งออกจะไม่มีจุดเหล่านี้",
+    "Left out {0} transparent splats; exports leave them out too",
+  ],
+  "toast.job_running": [
+    "มีงานกำลังทำอยู่ ให้จบหรือยกเลิกงานนั้นก่อน",
+    "A job is still open. Finish or cancel it first",
+  ],
+  "error.open": ["เปิดไม่สำเร็จ", "Could not open it"],
+  "error.save": ["บันทึกโปรเจกต์ไม่สำเร็จ", "Could not save the project"],
+  "error.export": ["ส่งออกไม่สำเร็จ", "Export failed"],
+  "error.clean": ["ลดฝุ่นไม่สำเร็จ", "Could not reduce the dust"],
+  "error.training": ["การเทรนหยุดเพราะเกิดข้อผิดพลาด", "Training stopped with an error"],
+  "error.storage_quota": [
+    "พื้นที่ของเบราว์เซอร์ไม่พอ ต้องใช้ {0} MB แต่เหลือ {1} MB ลบโปรเจกต์เก่าแล้วลองใหม่",
+    "The browser has no room left: {0} MB needed, {1} MB free. Delete an old project and try again",
+  ],
+  "error.storage_unsupported": [
+    "เบราว์เซอร์นี้หรือโหมดส่วนตัวเก็บโปรเจกต์ไม่ได้",
+    "This browser, or its private mode, cannot keep projects",
+  ],
+  "error.storage_missing": ["ไม่มีโปรเจกต์นี้แล้ว", "This project is not there any more"],
+  "error.storage_damaged": ["ไฟล์ของโปรเจกต์นี้ไม่สมบูรณ์", "A file of this project is incomplete"],
+  "error.model_unknown": ["ไฟล์นี้ไม่ใช่โมเดล PLY, SOG หรือ SPZ", "This is not a PLY, SOG or SPZ model"],
+  "error.model_unsupported": ["ยังเปิดไฟล์แบบนี้ไม่ได้", "This variant of the file cannot be read yet"],
+  "error.model_damaged": ["ไฟล์เสียหายหรือไม่ครบ", "The file is damaged or incomplete"],
+  "error.model_empty": ["ไม่มี splat เหลือในโมเดล", "There are no splats in the model"],
+  "error.model_too-large": ["หน่วยความจำไม่พอสำหรับโมเดลนี้", "There is not enough memory for this model"],
   "toast.profile_switched": ["เปลี่ยนโปรไฟล์เป็น {0}", "Switched profile to {0}"],
 } as const satisfies Strings;
 

@@ -1,18 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { useJobLog } from "../../lib/job-log";
 import { studio } from "../../lib/session";
 import { useStudio, useT } from "../../lib/use-studio";
 import { formatBytes, formatDuration } from "../report/format";
-import { blobToDataUrl, isValidImageDataUrl, reportStore } from "../report/report-views";
+import { blobToDataUrl, reportStore } from "../report/report-views";
 import { SceneView } from "../viewer3d/scene-view";
-import { useResultHandlers, type ResultHandlers } from "./result-handlers";
+import { useResultActions } from "./result-actions";
 
-export interface ResultPageProps {
-  /** Optional handler overrides; merges on top of `connectResultHandlers`. */
-  handlers?: Partial<ResultHandlers>;
-}
-
-export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
+export function ResultPage() {
   const t = useT();
   const model = useStudio((s) => s.model);
   const scene = useStudio((s) => s.scene);
@@ -20,9 +15,10 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
   const lifecycle = useStudio((s) => s.lifecycle);
   const studioBusy = useStudio((s) => s.busy);
   const log = useJobLog();
-  const connected = useResultHandlers();
-
-  const handlers: ResultHandlers = propHandlers ? { ...connected, ...propHandlers } : connected;
+  const actions = useResultActions();
+  const opened = useStudio((s) => s.opened);
+  const dustFree = useStudio((s) => s.dustFree);
+  const busyPct = useStudio((s) => s.busyPct);
 
   const [pickedCamera, setPickedCamera] = useState<number | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
@@ -40,22 +36,14 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
 
   // Derive real model information; hide any value that does not exist yet.
   const latestTraining = log.training.at(-1) ?? null;
-  const splatsCount = model?.splats ?? log.splats?.count ?? latestTraining?.splats ?? null;
-  const has3dContent = model !== null || log.splats !== null || log.map !== null || Boolean(handlers.modelMeta?.fileName);
-  const photoCount = sfm?.stats.total_images ?? (log.photos.length > 0 ? log.photos.length : null);
-  const placedCameras = sfm?.stats.registered_images ?? (log.map ? log.map.photos.length : null);
-  const latestPsnr =
-    model?.psnr ??
-    (() => {
-      for (let i = log.training.length - 1; i >= 0; i--) {
-        const p = log.training[i].psnr;
-        if (p !== null && Number.isFinite(p)) return p;
-      }
-      return null;
-    })();
+  const splatsCount = (dustFree ? null : model?.splats) ?? log.splats?.count ?? latestTraining?.splats ?? null;
+  const has3dContent = model !== null || log.splats !== null || log.map !== null;
+  const photoCount = sfm?.total_images ?? (log.photos.length > 0 ? log.photos.length : null);
+  const placedCameras = sfm?.registered_images ?? (log.map ? log.map.photos.length : null);
+  const latestPsnr = model?.psnr ?? log.psnr;
   const trainMs = log.trainMs !== null && log.trainMs > 0 ? log.trainMs : null;
-  const fileBytes = handlers.modelMeta?.bytes && handlers.modelMeta.bytes > 0 ? handlers.modelMeta.bytes : null;
-  const fileName = handlers.modelMeta?.fileName || scene || null;
+  const fileBytes = opened?.bytes ?? null;
+  const fileName = opened?.name || scene || null;
   const trainedSteps = model?.step ?? latestTraining?.step ?? null;
   const totalSteps = model?.total ?? null;
   const isBusy = studioBusy !== null || actionBusy !== null;
@@ -73,31 +61,21 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
     (e: ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
       e.target.value = "";
-      if (!file || !handlers.openFile) return;
-      void runAction("openFile", () => handlers.openFile!(file));
+      if (file) void studio.openFile(file);
     },
-    [handlers.openFile, runAction]
+    []
   );
 
   const handleCaptureView = useCallback(() => {
-    if (!handlers.captureView) return;
+    const { captureView } = actions;
+    if (!captureView) return;
     void runAction("captureView", async () => {
-      const result = await handlers.captureView!();
-      if (!result) return;
-      const dataUrl = typeof result === "string" ? result : await blobToDataUrl(result);
-      if (!isValidImageDataUrl(dataUrl)) return;
+      const dataUrl = await blobToDataUrl(await captureView());
       const count = reportStore.getSnapshot().views.length + 1;
       reportStore.addView({ dataUrl, caption: t("report.view_caption", count) });
       showNotice(t("result.action_view_added", count));
     });
-  }, [handlers.captureView, runAction, showNotice, t]);
-
-  // Determine which actions are genuinely available (no dead buttons).
-  const onExportPly = handlers.exportPly ?? (model !== null ? studio.exportPly : undefined);
-  const onContinue =
-    handlers.continueTraining ??
-    (model !== null && model.step < model.total ? () => studio.navigate("process") : undefined);
-  const onViewReport = handlers.viewReport ?? (() => studio.navigate("report"));
+  }, [actions, runAction, showNotice, t]);
 
   const pickedPhotoName =
     pickedCamera !== null && log.map && pickedCamera >= 0 && pickedCamera < log.map.photos.length
@@ -106,7 +84,7 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
         ? log.photos[pickedCamera]?.name ?? null
         : null;
 
-  const heading = scene || handlers.modelMeta?.fileName || t("result.title");
+  const heading = scene || t("result.title");
 
   return (
     <section className="page result-page" id="page-result">
@@ -131,28 +109,16 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
         </div>
 
         <div className="result-top-actions">
-          {handlers.openFile && (
-            <>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".ply,.sog,.spz"
-                className="hidden"
-                aria-hidden="true"
-                tabIndex={-1}
-                onChange={handleOpenFileChange}
-              />
-              <button
-                className="btn-subtle btn-sm"
-                type="button"
-                disabled={isBusy}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                {t("result.action_open_file")}
-              </button>
-            </>
-          )}
-          {handlers.captureView && has3dContent && (
+          <input ref={fileInputRef} type="file" accept=".ply,.sog,.spz" hidden onChange={handleOpenFileChange} />
+          <button
+            className="btn-subtle btn-sm"
+            type="button"
+            disabled={isBusy}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            {t("result.action_open_file")}
+          </button>
+          {actions.captureView && (
             <button className="btn-primary btn-sm" type="button" disabled={isBusy} onClick={handleCaptureView}>
               {t("result.action_add_view")}
             </button>
@@ -172,16 +138,14 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
                 <button className="btn-primary btn-sm" type="button" onClick={() => studio.navigate("import")}>
                   {t("result.go_import")}
                 </button>
-                {handlers.openFile && (
-                  <button
-                    className="btn-subtle btn-sm"
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => fileInputRef.current?.click()}
-                  >
-                    {t("result.action_open_file")}
-                  </button>
-                )}
+                <button
+                  className="btn-subtle btn-sm"
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {t("result.action_open_file")}
+                </button>
               </div>
             </div>
           )}
@@ -296,88 +260,38 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
           <div className="card">
             <h2 className="section-title">{t("result.actions")}</h2>
             <div className="result-actions-list">
-              {handlers.reduceDust && has3dContent && (
-                <button
-                  className="btn-subtle btn-full result-action-btn"
-                  type="button"
-                  disabled={isBusy}
-                  title={t("result.action_reduce_dust_hint")}
-                  onClick={() => void runAction("reduceDust", handlers.reduceDust!)}
-                >
+              {actions.reduceDust && (
+                <ActionButton disabled={isBusy} hint={t("result.action_reduce_dust_hint")} onClick={actions.reduceDust}>
                   {t("result.action_reduce_dust")}
-                </button>
+                </ActionButton>
               )}
-
-              {onExportPly && has3dContent && (
-                <button
-                  className="btn-subtle btn-full result-action-btn"
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void runAction("exportPly", onExportPly)}
-                >
-                  {t("result.action_export_ply")}
-                </button>
-              )}
-
-              {handlers.exportSog && has3dContent && (
-                <button
-                  className="btn-subtle btn-full result-action-btn"
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void runAction("exportSog", handlers.exportSog!)}
-                >
-                  {t("result.action_export_sog")}
-                </button>
-              )}
-
-              {handlers.exportSpz && has3dContent && (
-                <button
-                  className="btn-subtle btn-full result-action-btn"
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void runAction("exportSpz", handlers.exportSpz!)}
-                >
-                  {t("result.action_export_spz")}
-                </button>
-              )}
-
-              {sfm && (
-                <button
-                  className="btn-subtle btn-full result-action-btn"
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void runAction("exportColmap", studio.exportColmap)}
-                >
+              {actions.exportModel &&
+                (["ply", "sog", "spz"] as const).map((format) => (
+                  <ActionButton key={format} disabled={isBusy} onClick={() => actions.exportModel!(format)}>
+                    {t(`result.action_export_${format}`)}
+                  </ActionButton>
+                ))}
+              {actions.exportColmap && (
+                <ActionButton disabled={isBusy} onClick={actions.exportColmap}>
                   {t("result.export_colmap")}
-                </button>
+                </ActionButton>
               )}
-
-              {onContinue && (
-                <button
-                  className="btn-subtle btn-full result-action-btn"
-                  type="button"
-                  disabled={isBusy}
-                  title={t("result.action_continue_hint")}
-                  onClick={() => void runAction("continueTraining", onContinue)}
-                >
+              {actions.continueTraining && (
+                <ActionButton disabled={isBusy} hint={t("result.action_continue_hint")} onClick={actions.continueTraining}>
                   {t("result.continue")}
-                </button>
+                </ActionButton>
               )}
-
-              {handlers.retrain && (
-                <button
-                  className="btn-subtle btn-full result-action-btn"
-                  type="button"
+              {actions.retrain && (
+                <ActionButton
                   disabled={isBusy}
-                  title={t("result.action_retrain_hint")}
-                  onClick={() => void runAction("retrain", handlers.retrain!)}
+                  hint={t(splatsCount ? "result.action_retrain_hint" : "projects.action_train_hint")}
+                  onClick={actions.retrain}
                 >
-                  {t("result.action_retrain")}
-                </button>
+                  {t(splatsCount ? "result.action_retrain" : "projects.action_train")}
+                </ActionButton>
               )}
-
               {has3dContent && (
-                <button className="btn-subtle btn-full result-action-btn" type="button" onClick={onViewReport}>
+                <button className="btn-subtle btn-full result-action-btn" type="button" onClick={() => studio.navigate("report")}>
                   {t("result.action_to_report")}
                 </button>
               )}
@@ -394,7 +308,10 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
             {isBusy && (
               <div className="result-busy-row" role="status" aria-live="polite">
                 <span className="spinner" aria-hidden="true" />
-                <span>{t("result.busy_working")}</span>
+                <span>
+                  {t("result.busy_working")}
+                  {busyPct !== null && ` ${busyPct}%`}
+                </span>
               </div>
             )}
           </div>
@@ -413,5 +330,19 @@ export function ResultPage({ handlers: propHandlers }: ResultPageProps = {}) {
         </aside>
       </div>
     </section>
+  );
+}
+
+function ActionButton(props: { disabled: boolean; hint?: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      className="btn-subtle btn-full result-action-btn"
+      type="button"
+      disabled={props.disabled}
+      title={props.hint}
+      onClick={props.onClick}
+    >
+      {props.children}
+    </button>
   );
 }

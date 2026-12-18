@@ -8,16 +8,13 @@ export const processStrings = {
   // Stage short labels for the header state chip
   "proc.stage.cameras": ["จัดกล้อง", "Cameras"],
   "proc.stage.training": ["เทรน", "Train"],
-  "proc.stage.running": ["กำลังทำงาน", "Running"],
 
   // Header telemetry & actions
-  "proc.stat.photos": ["ภาพ", "Photos"],
   "proc.stat.cameras": ["กล้อง", "Cameras"],
   "proc.stat.frames_n": ["{0} ภาพ", "{0} images"],
   "proc.stat.points": ["จุด 3 มิติ", "3D points"],
   "proc.stat.splats": ["Splat", "Splats"],
   "proc.stat.eta_short": ["เหลือ", "ETA"],
-  "proc.stat.elapsed": ["เวลาที่ใช้", "Elapsed"],
   "proc.action.log_show": ["แสดงบันทึก", "Show log"],
   "proc.action.log_hide": ["ซ่อนบันทึก", "Hide log"],
 
@@ -29,7 +26,6 @@ export const processStrings = {
   "proc.tab.pairs.hint": ["จับคู่ภาพ", "Matched pairs"],
   "proc.tab.charts": ["กราฟ", "Charts"],
   "proc.follow": ["ติดตามอัตโนมัติ", "Follow automatically"],
-  "proc.follow.short": ["ติดตามอัตโนมัติ", "Follow"],
   "proc.follow.hint": [
     "สลับมุมมองตามขั้นตอนที่กำลังทำ: ถอด feature → เฟรม, จับคู่ → จับคู่, วางกล้อง/เทรน → 3D",
     "Switches view to match what the job is doing: features → Frames, matching → Pairs, cameras/training → 3D",
@@ -134,8 +130,6 @@ export const processStrings = {
   // Log side panel
   "proc.log.title": ["ความคืบหน้าและบันทึก", "Progress & log"],
   "proc.log.steps": ["ขั้นตอน", "Steps"],
-  "proc.log.messages": ["ข้อความของงาน", "Job messages"],
   "proc.log.empty": ["ยังไม่มีข้อความบันทึก", "No messages yet"],
-  "proc.log.done": ["เสร็จแล้ว", "Done"],
   "proc.log.waiting": ["รอคิว", "Waiting"],
 } as const satisfies Strings;

@@ -2,35 +2,13 @@ import type { ProjectMeta } from "@po3dgs/web-sdk";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useStudio, useT } from "../../lib/use-studio";
 import { formatBytes, formatDateTime, formatSplatsCompact } from "../report/format";
-import {
-  useProjectsAdapter,
-  type ProjectsData,
-  type ProjectsHandlers,
-} from "./projects-adapter";
-
-export interface ProjectsPageProps {
-  /** Optional override for saved projects data; defaults to `useProjectsAdapter`. */
-  data?: ProjectsData;
-  /** Optional override for action handlers; defaults to `useProjectsAdapter`. */
-  handlers?: ProjectsHandlers;
-}
+import { useProjects, type ProjectsHandlers } from "./projects-adapter";
 
 type StateFilter = "all" | "trained" | "cameras";
 type SortBy = "newest" | "name" | "largest";
 
-export function ProjectsPage(props: ProjectsPageProps = {}) {
-  const adapted = useProjectsAdapter();
-  const data = props.data ?? adapted.data;
-  const handlers = props.handlers ?? adapted.handlers;
-  return <ProjectsView data={data} handlers={handlers} />;
-}
-
-interface ProjectsViewProps {
-  data: ProjectsData;
-  handlers: ProjectsHandlers;
-}
-
-function ProjectsView({ data, handlers }: ProjectsViewProps) {
+export function ProjectsPage() {
+  const { data, handlers } = useProjects();
   const t = useT();
   const lang = useStudio((s) => s.lang);
 
@@ -40,20 +18,19 @@ function ProjectsView({ data, handlers }: ProjectsViewProps) {
   const [renameTarget, setRenameTarget] = useState<ProjectMeta | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ProjectMeta | null>(null);
 
-  // Lazy-loaded object URLs for thumbnails fetched via `handlers.loadThumbnail`.
+  // Object URLs of the thumbnails, loaded once the list is shown.
   const [loadedThumbs, setLoadedThumbs] = useState<Record<string, string>>({});
   const thumbUrlsRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
-    const loader = handlers.loadThumbnail;
-    if (!loader) return;
     let cancelled = false;
     const missingIds = data.projects
       .map((p) => p.id)
-      .filter((id) => !data.thumbnails?.[id] && !thumbUrlsRef.current.has(id));
+      .filter((id) => !thumbUrlsRef.current.has(id));
 
     for (const id of missingIds) {
-      void loader(id)
+      void handlers
+        .loadThumbnail(id)
         .then((blob) => {
           if (cancelled || !blob) return;
           const url = URL.createObjectURL(blob);
@@ -66,7 +43,7 @@ function ProjectsView({ data, handlers }: ProjectsViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [data.projects, data.thumbnails, handlers.loadThumbnail]);
+  }, [data.projects, handlers]);
 
   // Revoke any object URLs on unmount to keep memory bounded.
   useEffect(() => {
@@ -89,7 +66,7 @@ function ProjectsView({ data, handlers }: ProjectsViewProps) {
     [data.projects]
   );
 
-  const storage = data.storage ?? null;
+  const { storage } = data;
   const usedBytes = storage ? storage.used : projectsBytes > 0 ? projectsBytes : null;
   const freeBytes = storage && storage.quota > 0 ? Math.max(0, storage.quota - storage.used) : null;
   const usedPct = storage && storage.quota > 0 ? Math.min(100, (storage.used / storage.quota) * 100) : null;
@@ -122,21 +99,17 @@ function ProjectsView({ data, handlers }: ProjectsViewProps) {
           <p className="page-subtitle">{t("projects.subtitle")}</p>
         </div>
         <div className="projects-head-actions">
-          {handlers.refresh && (
-            <button
-              className="btn-subtle btn-sm"
-              type="button"
-              disabled={Boolean(data.loading)}
-              onClick={() => void handlers.refresh!()}
-            >
-              {t("projects.refresh")}
-            </button>
-          )}
-          {handlers.goToImport && (
-            <button className="btn-primary btn-sm" type="button" onClick={handlers.goToImport}>
-              {t("projects.new_job")}
-            </button>
-          )}
+          <button
+            className="btn-subtle btn-sm"
+            type="button"
+            disabled={data.loading}
+            onClick={() => void handlers.refresh()}
+          >
+            {t("projects.refresh")}
+          </button>
+          <button className="btn-primary btn-sm" type="button" onClick={handlers.goToImport}>
+            {t("projects.new_job")}
+          </button>
         </div>
       </header>
 
@@ -299,9 +272,9 @@ function ProjectsView({ data, handlers }: ProjectsViewProps) {
           ) : (
             <div className="projects-list">
               {visibleProjects.map((project) => {
-                const thumbUrl = data.thumbnails?.[project.id] ?? loadedThumbs[project.id] ?? null;
+                const thumbUrl = loadedThumbs[project.id] ?? null;
                 const isBusy = data.busyId === project.id;
-                const anyBusy = data.busyId !== null && data.busyId !== undefined;
+                const anyBusy = data.busyId !== null;
                 return (
                   <ProjectCard
                     key={project.id}
@@ -320,23 +293,23 @@ function ProjectsView({ data, handlers }: ProjectsViewProps) {
         </>
       )}
 
-      {renameTarget && handlers.rename && (
+      {renameTarget && (
         <RenameDialog
           project={renameTarget}
           onClose={() => setRenameTarget(null)}
           onSubmit={async (name) => {
-            await handlers.rename!(renameTarget.id, name);
+            await handlers.rename(renameTarget.id, name);
             setRenameTarget(null);
           }}
         />
       )}
 
-      {deleteTarget && handlers.remove && (
+      {deleteTarget && (
         <DeleteDialog
           project={deleteTarget}
           onClose={() => setDeleteTarget(null)}
           onConfirm={async () => {
-            await handlers.remove!(deleteTarget.id);
+            await handlers.remove(deleteTarget.id);
             setDeleteTarget(null);
           }}
         />
@@ -397,9 +370,6 @@ function ProjectCard({
     facts.push(t("projects.fact_psnr", project.psnr.toFixed(1)));
   }
 
-  const hasPrimaryGroup = Boolean(handlers.open || handlers.continueTraining);
-  const hasManageGroup = Boolean(handlers.rename || handlers.remove);
-
   return (
     <article className="card projects-card">
       <div className="projects-thumb" aria-hidden={thumbUrl ? undefined : true}>
@@ -427,55 +397,32 @@ function ProjectCard({
 
         {facts.length > 0 && <div className="projects-meta-line">{facts.join("  ·  ")}</div>}
 
-        {(hasPrimaryGroup || hasManageGroup) && (
-          <div className="projects-actions">
-            {handlers.open && (
-              <button
-                className="btn-primary btn-sm"
-                type="button"
-                disabled={disabled}
-                onClick={() => void handlers.open!(project)}
-              >
-                {t(isBusy ? "projects.action_opening" : "projects.action_open")}
-              </button>
-            )}
-
-            {handlers.continueTraining && (
-              <button
-                className="btn-subtle btn-sm"
-                type="button"
-                disabled={disabled}
-                onClick={() => void handlers.continueTraining!(project)}
-              >
-                {t("projects.action_continue")}
-              </button>
-            )}
-
-            {hasPrimaryGroup && hasManageGroup && <span className="v-sep" aria-hidden="true" />}
-
-            {handlers.rename && (
-              <button
-                className="btn-subtle btn-sm"
-                type="button"
-                disabled={disabled}
-                onClick={onRequestRename}
-              >
-                {t("projects.action_rename")}
-              </button>
-            )}
-
-            {handlers.remove && (
-              <button
-                className="btn-danger-outline btn-sm"
-                type="button"
-                disabled={disabled}
-                onClick={onRequestDelete}
-              >
-                {t("projects.action_delete")}
-              </button>
-            )}
-          </div>
-        )}
+        <div className="projects-actions">
+          <button
+            className="btn-primary btn-sm"
+            type="button"
+            disabled={disabled}
+            onClick={() => void handlers.open(project)}
+          >
+            {t(isBusy ? "projects.action_opening" : "projects.action_open")}
+          </button>
+          <button
+            className="btn-subtle btn-sm"
+            type="button"
+            disabled={disabled}
+            title={t(project.state === "trained" ? "result.action_retrain_hint" : "projects.action_train_hint")}
+            onClick={() => void handlers.train(project)}
+          >
+            {t(project.state === "trained" ? "result.action_retrain" : "projects.action_train")}
+          </button>
+          <span className="v-sep" aria-hidden="true" />
+          <button className="btn-subtle btn-sm" type="button" disabled={disabled} onClick={onRequestRename}>
+            {t("projects.action_rename")}
+          </button>
+          <button className="btn-danger-outline btn-sm" type="button" disabled={disabled} onClick={onRequestDelete}>
+            {t("projects.action_delete")}
+          </button>
+        </div>
       </div>
     </article>
   );

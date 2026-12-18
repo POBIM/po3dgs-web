@@ -8,7 +8,7 @@ import { ProcessPage } from "./process/process-page";
 import { ProjectsPage } from "./projects/projects-page";
 import { ReportPage } from "./report/report-page";
 import { ResourceMeters } from "./resources/resource-meters";
-import { ResultPage } from "./result-page";
+import { ResultPage } from "./result/result-page";
 import { SettingsPage } from "./settings-page";
 import { WelcomePage } from "./welcome-page";
 
@@ -28,7 +28,9 @@ export default function Studio() {
   const Page = PAGES[useStudio((s) => s.page)];
   const toast = useStudio((s) => s.toast);
 
-  useEffect(() => void studio.boot(), []);
+  useEffect(() => {
+    void studio.boot();
+  }, []);
 
   return (
     <>
@@ -119,7 +121,7 @@ function isDone(s: StudioState, page: PageId): boolean {
 
 function Rail() {
   const t = useT();
-  const cached = useStudio((s) => s.cached !== null);
+  const saved = useStudio((s) => s.latest !== null);
   const logOpen = useStudio((s) => s.logOpen);
   const logCount = useStudio((s) => s.log.length);
   return (
@@ -130,7 +132,7 @@ function Rail() {
         ))}
         <hr className="rail-sep" />
         <RailItem page="report" mark="☰" />
-        <RailItem page="projects" mark="⟲" dot={cached} />
+        <RailItem page="projects" mark="⟲" dot={saved} />
         <RailItem page="welcome" mark="i" />
       </nav>
       <div className="rail-footer">
@@ -165,7 +167,7 @@ function RailItem({ page, mark, dot = false }: { page: PageId; mark: string; dot
       <span className="rail-text">
         <span className="rail-title">
           {t(`rail.${page}`)}
-          {dot && <span className="rail-opfs-dot" aria-hidden="true" />}
+          {dot && <span className="rail-saved-dot" aria-hidden="true" />}
         </span>
         <span className="rail-sub">{t(`rail.${page}.sub`)}</span>
       </span>

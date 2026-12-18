@@ -1,10 +1,7 @@
 import type { MapSnapshot, PipelineStep, RefinePoint, SfmStats, TrainingPoint } from "@po3dgs/web-sdk";
 import type { jobLog } from "../../lib/job-log";
-import type { Lang } from "../../lib/i18n";
 import type { StudioState } from "../../lib/session";
 import type { Translate } from "../../lib/use-studio";
-import { formatDateTime } from "./format";
-import type { ReportStoreSnapshot } from "./report-views";
 
 type JobLog = typeof jobLog;
 
@@ -131,12 +128,7 @@ function cameraForwardWorld(qx: number, qy: number, qz: number, qw: number): [nu
   return [fx, fy, fz];
 }
 
-export function buildCameraMapProjection(
-  map: MapSnapshot | null,
-  fallbackCameras: readonly number[] | null,
-  fallbackUp: [number, number, number] | null
-): CameraMapProjection | null {
-  const up = map?.up ?? fallbackUp ?? null;
+function buildCameraMapProjection({ up, poses, points: pts, colors: cols }: MapSnapshot): CameraMapProjection | null {
   const { u, v } = groundBasis(up);
   const project = (x: number, y: number, z: number): [number, number] => [
     x * u[0] + y * u[1] + z * u[2],
@@ -145,48 +137,24 @@ export function buildCameraMapProjection(
 
   const cameras: ProjectedCamera[] = [];
   const points: ProjectedPoint[] = [];
-  let totalPointCount = 0;
 
-  if (map && map.poses.length >= 7) {
-    const poses = map.poses;
-    for (let i = 0; i + 6 < poses.length; i += 7) {
-      const cx = poses[i];
-      const cy = poses[i + 1];
-      const cz = poses[i + 2];
-      if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) continue;
-      const [px, py] = project(cx, cy, cz);
-      const [fx, fy, fz] = cameraForwardWorld(poses[i + 3], poses[i + 4], poses[i + 5], poses[i + 6]);
-      const [dfx, dfy] = project(fx, fy, fz);
-      const dLen = Math.hypot(dfx, dfy);
-      cameras.push(dLen > 1e-4 ? { x: px, y: py, dx: dfx / dLen, dy: dfy / dLen } : { x: px, y: py });
-    }
-    totalPointCount = Math.floor(map.points.length / 3);
-    if (totalPointCount > 0) {
-      const stride = Math.max(1, Math.ceil(totalPointCount / MAX_DRAWN_POINTS));
-      const pts = map.points;
-      const cols = map.colors;
-      for (let i = 0; i < totalPointCount; i += stride) {
-        const pi = i * 3;
-        const x = pts[pi];
-        const y = pts[pi + 1];
-        const z = pts[pi + 2];
-        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
-        const [px, py] = project(x, y, z);
-        const r = pi + 2 < cols.length ? cols[pi] : 120;
-        const g = pi + 2 < cols.length ? cols[pi + 1] : 112;
-        const b = pi + 2 < cols.length ? cols[pi + 2] : 104;
-        points.push({ x: px, y: py, r, g, b });
-      }
-    }
-  } else if (fallbackCameras && fallbackCameras.length >= 3) {
-    for (let i = 0; i + 2 < fallbackCameras.length; i += 3) {
-      const cx = fallbackCameras[i];
-      const cy = fallbackCameras[i + 1];
-      const cz = fallbackCameras[i + 2];
-      if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) continue;
-      const [px, py] = project(cx, cy, cz);
-      cameras.push({ x: px, y: py });
-    }
+  for (let i = 0; i + 6 < poses.length; i += 7) {
+    const [cx, cy, cz] = poses.subarray(i, i + 3);
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) continue;
+    const [px, py] = project(cx, cy, cz);
+    const [fx, fy, fz] = cameraForwardWorld(poses[i + 3], poses[i + 4], poses[i + 5], poses[i + 6]);
+    const [dfx, dfy] = project(fx, fy, fz);
+    const dLen = Math.hypot(dfx, dfy);
+    cameras.push(dLen > 1e-4 ? { x: px, y: py, dx: dfx / dLen, dy: dfy / dLen } : { x: px, y: py });
+  }
+  const totalPointCount = Math.floor(pts.length / 3);
+  const stride = Math.max(1, Math.ceil(totalPointCount / MAX_DRAWN_POINTS));
+  for (let i = 0; i < totalPointCount; i += stride) {
+    const pi = i * 3;
+    const [x, y, z] = pts.subarray(pi, pi + 3);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+    const [px, py] = project(x, y, z);
+    points.push({ x: px, y: py, r: cols[pi], g: cols[pi + 1], b: cols[pi + 2] });
   }
 
   if (cameras.length === 0 && points.length === 0) return null;
@@ -209,16 +177,13 @@ export function buildCameraMapProjection(
   if (cameras.length === 0) {
     for (const p of points) include(p.x, p.y);
   } else if (points.length > 0) {
-    // Include points within 3x the camera bounding extent so the scene footprint is visible without extreme outliers.
-    const camSpan = Math.max(maxX - minX, maxY - minY, 1);
-    const camMidX = (minX + maxX) / 2;
-    const camMidY = (minY + maxY) / 2;
-    const limit = camSpan * 1.6;
-    for (const p of points) {
-      if (Math.abs(p.x - camMidX) <= limit && Math.abs(p.y - camMidY) <= limit) {
-        include(p.x, p.y);
-      }
-    }
+    // Show where most points lie. A few far ones must not make the rest small.
+    const xs = points.map((p) => p.x).sort((a, b) => a - b);
+    const ys = points.map((p) => p.y).sort((a, b) => a - b);
+    const low = Math.floor(points.length * 0.04);
+    const high = points.length - 1 - low;
+    include(xs[low], ys[low]);
+    include(xs[high], ys[high]);
   }
 
   if (!Number.isFinite(minX)) return null;
@@ -240,13 +205,13 @@ const projections = new WeakMap<MapSnapshot, CameraMapProjection | null>();
 function projectionOf(map: MapSnapshot): CameraMapProjection | null {
   let projection = projections.get(map);
   if (projection === undefined) {
-    projection = buildCameraMapProjection(map, null, null);
+    projection = buildCameraMapProjection(map);
     projections.set(map, projection);
   }
   return projection;
 }
 
-function buildPhotoContribution(log: JobLog, sfmStats: SfmStats | null): {
+function buildPhotoContribution(log: JobLog, sfm: SfmStats | null): {
   rows: PhotoContributionRow[];
   hasFeatures: boolean;
   hasPairs: boolean;
@@ -254,12 +219,12 @@ function buildPhotoContribution(log: JobLog, sfmStats: SfmStats | null): {
   const photoCount = log.photos.length;
   const hasFeatures = log.features.size > 0;
   const hasPairs = log.pairs.length > 0;
-  if (photoCount === 0 || (!hasFeatures && !hasPairs && !log.map)) {
+  if (photoCount === 0 || (!hasFeatures && !hasPairs)) {
     return { rows: [], hasFeatures, hasPairs };
   }
 
   const placedSet = log.map ? new Set<number>(Array.from(log.map.photos)) : null;
-  const missingNames = sfmStats ? new Set<string>(sfmStats.missing) : null;
+  const missingNames = sfm ? new Set<string>(sfm.missing) : null;
 
   const validPairs = new Int32Array(photoCount);
   const inliers = new Int32Array(photoCount);
@@ -316,77 +281,43 @@ function buildPhotoContribution(log: JobLog, sfmStats: SfmStats | null): {
   return { rows, hasFeatures, hasPairs };
 }
 
+/** What the report needs of the studio's state. */
+export type ReportJob = Pick<StudioState, "scene" | "source" | "sfm" | "model">;
+
 export function prepareReport(
-  studioState: StudioState,
+  job: ReportJob,
   log: JobLog,
-  store: ReportStoreSnapshot,
-  t: Translate,
-  lang: Lang
+  views: number,
+  t: Translate
 ): PreparedReport {
-  const hasLiveData =
-    studioState.model !== null ||
-    studioState.sfm !== null ||
-    log.steps.length > 0 ||
-    log.training.length > 0 ||
-    log.map !== null ||
-    log.splats !== null ||
-    log.photos.length > 0 ||
-    studioState.loss.length > 0;
-
-  const saved = !hasLiveData ? store.savedReport : null;
-  const sfmStats = studioState.sfm?.stats ?? null;
-
-  // Training series: prefer jobLog.training (has PSNR + splats), else savedReport.training, else studioState.loss.
-  const training: readonly TrainingPoint[] =
-    log.training.length > 0
-      ? log.training
-      : saved && saved.report.training.length > 0
-        ? saved.report.training
-        : studioState.loss.map((p) => ({
-            step: p.step,
-            loss: p.loss,
-            psnr: null,
-            splats: studioState.model?.splats ?? 0,
-          }));
-
-  const refines: readonly RefinePoint[] =
-    log.refines.length > 0 ? log.refines : saved ? saved.report.refines : [];
+  const { sfm, model, source } = job;
+  const { training, refines } = log;
 
   // Timing bars
   const timingBars: TimingBar[] = [];
-  if (log.steps.length > 0) {
-    const now = performance.now();
-    for (const s of log.steps) {
-      const ms = Math.max(0, (s.ended ?? now) - s.started);
-      if (ms <= 0 && s.done === 0) continue;
-      const key = STEP_LABELS[s.step] as Parameters<Translate>[0];
-      timingBars.push({ id: s.step, label: t(key), ms, tone: "accent" });
-    }
-  } else if (saved) {
-    for (const [step, ms] of Object.entries(saved.report.steps)) {
-      if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) continue;
-      const key = STEP_LABELS[step as PipelineStep] as Parameters<Translate>[0] | undefined;
-      timingBars.push({ id: step, label: key ? t(key) : step, ms, tone: "accent" });
-    }
-  } else if (sfmStats && sfmStats.elapsed_ms > 0) {
-    timingBars.push({ id: "sfm", label: t("report.step_sfm"), ms: sfmStats.elapsed_ms, tone: "accent" });
+  const now = performance.now();
+  for (const s of log.steps) {
+    const ms = Math.max(0, (s.ended ?? now) - s.started);
+    if (ms <= 0 && s.done === 0) continue;
+    timingBars.push({ id: s.step, label: t(STEP_LABELS[s.step] as Parameters<Translate>[0]), ms, tone: "accent" });
+  }
+  if (timingBars.length === 0 && sfm && sfm.elapsed_ms > 0) {
+    timingBars.push({ id: "sfm", label: t("report.step_sfm"), ms: sfm.elapsed_ms, tone: "accent" });
   }
 
-  const trainMs = log.trainMs ?? saved?.report.trainMs ?? null;
+  const { trainMs } = log;
   if (trainMs !== null && trainMs > 0) {
     timingBars.push({ id: "training", label: t("report.step_training"), ms: trainMs, tone: "teal" });
   }
 
   // Camera map projection
-  const cameraMap = log.map
-    ? projectionOf(log.map)
-    : buildCameraMapProjection(null, saved ? saved.report.cameras : null, saved ? saved.report.up : null);
+  const cameraMap = log.map && projectionOf(log.map);
 
   // KPIs — never invent values that do not exist.
   const totalPhotos =
-    sfmStats?.total_images ?? (log.photos.length > 0 ? log.photos.length : null);
+    sfm?.total_images ?? (log.photos.length > 0 ? log.photos.length : null);
   const registeredCameras =
-    sfmStats?.registered_images ??
+    sfm?.registered_images ??
     (log.map ? log.map.photos.length : cameraMap ? cameraMap.cameras.length : null);
   const registrationPct =
     registeredCameras !== null && totalPhotos !== null && totalPhotos > 0
@@ -394,59 +325,47 @@ export function prepareReport(
       : null;
 
   const pointsCount =
-    sfmStats?.num_points ??
+    sfm?.num_points ??
     (log.map && log.map.points.length >= 3 ? Math.floor(log.map.points.length / 3) : null);
 
   const lastTrain = training.at(-1) ?? null;
   const splatsCount =
-    studioState.model?.splats ??
+    model?.splats ??
     log.splats?.count ??
     (lastTrain && lastTrain.splats > 0 ? lastTrain.splats : null);
 
-  let latestPsnr: number | null = studioState.model?.psnr ?? null;
-  if (latestPsnr === null) {
-    for (let i = training.length - 1; i >= 0; i--) {
-      const p = training[i].psnr;
-      if (p !== null && Number.isFinite(p)) {
-        latestPsnr = p;
-        break;
-      }
-    }
-  }
+  const latestPsnr = model?.psnr ?? log.psnr;
 
   const totalTimeMs =
     timingBars.length > 0 ? timingBars.reduce((acc, b) => acc + b.ms, 0) : null;
 
-  const { rows: photoRows, hasFeatures, hasPairs } = buildPhotoContribution(log, sfmStats);
+  const { rows: photoRows, hasFeatures, hasPairs } = buildPhotoContribution(log, sfm);
 
   // Header title & subtitle (only real metadata parts)
-  const title = studioState.scene || saved?.name || t("report.title");
+  const title = job.scene || t("report.title");
   const subtitleParts: string[] = [];
-  const sourceKind = studioState.staged?.kind ?? saved?.source ?? null;
-  if (studioState.staged?.label && studioState.staged.label !== title) {
-    subtitleParts.push(studioState.staged.label);
-  }
-  if (sourceKind) {
+  if (source) {
     const key =
-      sourceKind === "video"
+      source === "video"
         ? "report.source_video"
-        : sourceKind === "colmap"
+        : source === "colmap"
           ? "report.source_colmap"
           : "report.source_photos";
     subtitleParts.push(t(key));
   }
-  if (sfmStats && Number.isFinite(sfmStats.mean_reproj_error_px) && sfmStats.mean_reproj_error_px > 0) {
-    subtitleParts.push(`RMSE ${sfmStats.mean_reproj_error_px.toFixed(2)} px`);
-  }
-  if (saved?.created) {
-    const dt = formatDateTime(saved.created, lang);
-    if (dt) subtitleParts.push(dt);
+  if (sfm && Number.isFinite(sfm.mean_reproj_error_px) && sfm.mean_reproj_error_px > 0) {
+    subtitleParts.push(`RMSE ${sfm.mean_reproj_error_px.toFixed(2)} px`);
   }
 
   const hasData =
-    hasLiveData ||
-    saved !== null ||
-    store.views.length > 0;
+    model !== null ||
+    sfm !== null ||
+    log.steps.length > 0 ||
+    log.training.length > 0 ||
+    log.map !== null ||
+    log.splats !== null ||
+    log.photos.length > 0 ||
+    views > 0;
 
   return {
     hasData,
@@ -466,7 +385,7 @@ export function prepareReport(
     photoRows,
     hasFeatures,
     hasPairs,
-    warnings: sfmStats?.warnings ?? [],
-    missingPhotos: sfmStats?.missing ?? [],
+    warnings: sfm?.warnings ?? [],
+    missingPhotos: sfm?.missing ?? [],
   };
 }

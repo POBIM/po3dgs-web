@@ -209,7 +209,7 @@ export function QualityStrip() {
 export function TrainingCharts() {
   const t = useT();
   const log = useJobLog();
-  const theme = useStudio((s) => s.theme);
+  const dark = useStudio((s) => s.dark);
   const lang = useStudio((s) => s.lang);
   const model = useStudio((s) => s.model);
   const settingsMaxSplats = useStudio((s) => s.settings.maxSplats);
@@ -286,7 +286,7 @@ export function TrainingCharts() {
       ro.disconnect();
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [log, log.version, totalSteps, maxSplats, plateauStep, theme, lang, t, splatsLegend]);
+  }, [log, log.version, totalSteps, maxSplats, plateauStep, dark, lang, t, splatsLegend]);
 
   return (
     <div className="process-charts-row">

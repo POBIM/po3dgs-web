@@ -68,7 +68,8 @@ export const projectsStrings = {
   // Card actions
   "projects.action_open": ["เปิดดู", "Open"],
   "projects.action_opening": ["กำลังเปิด…", "Opening…"],
-  "projects.action_continue": ["เทรนต่อ", "Continue"],
+  "projects.action_train": ["เทรน", "Train"],
+  "projects.action_train_hint": ["เทรนโมเดลจากตำแหน่งกล้องที่บันทึกไว้", "Trains a model from the saved cameras"],
   "projects.action_rename": ["เปลี่ยนชื่อ", "Rename"],
   "projects.action_delete": ["ลบ", "Delete"],
 

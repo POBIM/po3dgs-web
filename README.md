@@ -12,8 +12,10 @@ Give it a **video** or **overlapping photos** and it does what the PO3DGS deskto
 
 1. **Frames**: reads the video with WebCodecs and keeps the sharpest frame of each third of a second.
 2. **Cameras**: finds and matches features with the LoMa networks on WebGPU, then places the cameras with POMap compiled to WebAssembly. Focal length and lens distortion are worked out from the photos. Browsers that cannot run LoMa use SIFT, which finds fewer matches.
-3. **Training**: trains the splats on WebGPU with a live preview.
-4. **Result**: look around in 3D, compare with the photos, and export `.ply` or COLMAP `.bin`.
+3. **Training**: trains the splats on WebGPU, in a worker of its own, so the page stays smooth.
+4. **Result**: look around in 3D and export `.ply`, `.sog`, `.spz` or COLMAP `.bin`.
+
+Every step can be watched: the matches of each photo pair, the cameras and points as they are placed, the model as it grows, and how much CPU, GPU and memory the app uses. Each job is kept as a project in the browser's own storage, with its photos, cameras, model and report.
 
 ## Architecture
 
@@ -25,7 +27,8 @@ po3dgs-web/
 │   ├── splat-core/     # Cross-platform Burn + CubeCL + wgpu 3DGS trainer (native & wasm32)
 │   └── splat-wasm/     # wasm-bindgen bindings exposing async WebGPU trainer API
 ├── packages/
-│   └── sdk/            # TypeScript SDK (@po3dgs/web-sdk): video frames, LoMa, cameras, training
+│   └── sdk/            # TypeScript SDK (@po3dgs/web-sdk): video frames, LoMa, cameras, training,
+│                       #   3D viewer, file formats, projects
 ├── apps/
 │   └── web-demo/       # The studio: a Next.js app exported as static files, with no server
 ├── scripts/            # Build steps: WASM packages, LoMa models and licence texts
@@ -73,16 +76,17 @@ npm run dev
 ```
 
 Open http://localhost:3000 in a WebGPU browser:
-1. **Photos or video (full pipeline)**: choose overlapping JPG/PNG/WebP photos or a video, then **Build the model**. The browser places the cameras (SfM) and trains the splats; look around in **Free Orbit** and **Download `.ply`** (or **Export COLMAP `.bin`**).
+1. **Photos or video (full pipeline)**: choose overlapping JPG/PNG/WebP photos or a video, then **Build the model**. The browser places the cameras (SfM) and trains the splats; look around and export them on the **Result** page.
 2. **Existing COLMAP folder**: **Load COLMAP…** skips SfM and trains directly.
-3. **Instant demo**: **Synthetic Demo** trains a small scene with zero files.
+3. **Saved work**: the **Projects** page opens earlier jobs and trains them again without placing the cameras anew. **Open PLY / SOG / SPZ…** on the **Result** page shows a model file.
+4. **Instant demo**: **Synthetic Demo** trains a small scene with zero files.
 
 `npm run build` writes the static site to `apps/web-demo/out`. Set `BASE_PATH=/folder` when it is not served from the root of its domain.
 
 ## TypeScript SDK Usage
 
 ```ts
-import { initWebGpu, GaussianTrainer, downloadBytes } from "@po3dgs/web-sdk";
+import { initWebGpu, GaussianTrainer, convertSplats, downloadBytes } from "@po3dgs/web-sdk";
 
 await initWebGpu();
 
@@ -93,6 +97,8 @@ const { trainer, sfm } = await GaussianTrainer.createFromPhotos(photoFiles, {
   sfm: { lomaModelUrl: "/models/loma/" },
   trainConfig: { iterations: 10_000, max_splats: 500_000 },
   onProgress: (stage, pct) => console.log(`${Math.round(pct * 100)}% ${stage}`),
+  // Optional: every step, photo pair, camera and point as it is found.
+  onEvents: (events) => console.log(events),
 });
 
 console.log(
@@ -101,13 +107,17 @@ console.log(
 );
 
 // Short settings are raised to what growth needs, and runs stop early once growth saturates.
-while (trainer.stepCount < trainer.totalSteps) {
-  await trainer.step();
-}
+// `signal` pauses the training; the next `train()` goes on from there.
+await trainer.train({
+  onSteps: (steps) => console.log(steps.at(-1)),
+});
 
-downloadBytes(await trainer.exportPly(), "reconstructed.ply");
+const { bytes } = await convertSplats(await trainer.exportPly(), "spz");
+downloadBytes(bytes, "reconstructed.spz");
 trainer.dispose();
 ```
+
+The SDK also has the parts the studio is made of: `createSceneViewer` (3D view of cameras, points and splats), `createProjectStore` (projects in the browser's storage), `readSplats` / `convertSplats` (PLY, SOG and SPZ files) and `resourceMonitor` (what the app uses of CPU, GPU and memory).
 
 ## Licensing & Attribution
 

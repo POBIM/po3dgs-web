@@ -6,15 +6,17 @@ import { buildSelfContainedReportHtml, downloadSelfContainedHtml } from "./expor
 import { formatDuration, formatSplatsCompact } from "./format";
 import { drawCameraMap, drawQualityChart, drawTimingChart } from "./report-charts";
 import { prepareReport } from "./report-data";
-import { reportStore, useReportStore } from "./report-views";
+import { addStandardViews, reportStore, useReportStore } from "./report-views";
 
 const INITIAL_PHOTO_ROWS = 20;
 
 export function ReportPage() {
   const t = useT();
   const lang = useStudio((s) => s.lang);
-  const theme = useStudio((s) => s.theme);
-  const studioState = useStudio((s) => s);
+  const dark = useStudio((s) => s.dark);
+  const scene = useStudio((s) => s.scene);
+  const source = useStudio((s) => s.source);
+  const sfm = useStudio((s) => s.sfm);
   const log = useJobLog(1000);
   const store = useReportStore();
 
@@ -29,10 +31,11 @@ export function ReportPage() {
 
   useEffect(() => () => window.clearTimeout(noticeTimer.current), []);
 
+  // The model's numbers change many times a second; the log tells when to look at them again.
   const report = useMemo(
-    () => prepareReport(studioState, log, store, t, lang),
+    () => prepareReport({ scene, source, sfm, model: studio.state.model }, log, store.views.length, t),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [studioState, log.version, store, t, lang]
+    [scene, source, sfm, log.version, store.views.length, t]
   );
 
   // Redraw timing bar chart on data/theme/language/resize change (no polling).
@@ -44,7 +47,7 @@ export function ReportPage() {
     const ro = new ResizeObserver(draw);
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [report.timingBars, theme, lang, t]);
+  }, [report.timingBars, dark, lang, t]);
 
   // Redraw top-down camera map on data/theme/resize change.
   useEffect(() => {
@@ -55,7 +58,7 @@ export function ReportPage() {
     const ro = new ResizeObserver(draw);
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [report.cameraMap, theme, lang, t]);
+  }, [report.cameraMap, dark, lang, t]);
 
   // Redraw quality chart on data/theme/language/resize change. The curve grows in place, so its
   // identity says nothing; the report is a new object whenever something was added.
@@ -73,7 +76,7 @@ export function ReportPage() {
     const ro = new ResizeObserver(draw);
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [report, theme, lang, t]);
+  }, [report, dark, lang, t]);
 
   const handleSaveReport = useCallback(() => {
     const html = buildSelfContainedReportHtml(report, store.views, t, lang);
@@ -83,21 +86,15 @@ export function ReportPage() {
     noticeTimer.current = window.setTimeout(() => setSaveNotice(null), 4000);
   }, [report, store.views, t, lang]);
 
+  const canRender = log.map !== null || log.splats !== null;
   const handleRenderStandardViews = useCallback(async () => {
-    const fn = store.handlers.renderStandardViews;
-    if (!fn || renderingViews) return;
     setRenderingViews(true);
     try {
-      const rendered = await fn();
-      if (rendered.length > 0) {
-        for (const v of rendered) {
-          reportStore.addView({ dataUrl: v.dataUrl, caption: v.caption, preset: v.preset });
-        }
-      }
+      await addStandardViews(t);
     } finally {
       setRenderingViews(false);
     }
-  }, [store.handlers.renderStandardViews, renderingViews]);
+  }, [t]);
 
   if (!report.hasData) {
     return (
@@ -177,7 +174,7 @@ export function ReportPage() {
         </div>
 
         <div className="report-header-actions report-no-print">
-          {store.handlers.renderStandardViews && (
+          {canRender && (
             <button
               className="btn-subtle btn-sm"
               type="button"
@@ -318,10 +315,10 @@ export function ReportPage() {
         {store.views.length === 0 ? (
           <div className="report-views-empty">
             <p className="muted small">
-              {t(store.handlers.renderStandardViews ? "report.no_views_with_render" : "report.no_views")}
+              {t(canRender ? "report.no_views_with_render" : "report.no_views")}
             </p>
             <div className="report-views-footer report-no-print">
-              {store.handlers.renderStandardViews && (
+              {canRender && (
                 <button
                   className="btn-primary btn-sm"
                   type="button"
