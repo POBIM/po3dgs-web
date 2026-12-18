@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Adapted from POMap (shaders/guided_loma.wgsl, src/guided.rs: matches_impl).
+// Adapted from POMap (shaders/guided_loma.wgsl, src/guided.rs: matches_impl, src/loma.rs:
+// dense_tiled_pairs for where a feature is expected).
 /// <reference types="@webgpu/types" />
 
 const DESCRIPTOR = 128;
 /** Pairs in one submission at most; slow GPUs get fewer, so that no submission blocks the screen. */
 const BATCH = 8;
+/** Matches of a pair that predict where its features went, at most. */
+const ANCHORS = 4096;
 const FAST_MS = 100;
 /** Photos kept on the GPU. Most pairs are neighbours in time. */
 const RESIDENT = 96;
@@ -36,7 +39,14 @@ export function packDescriptors(descriptors: Float32Array): Int8Array<ArrayBuffe
 
 // One workgroup per feature of photo a. Its 64 lanes share the features of photo b, then merge
 // their best two. `reverse` collects the best partner of every feature of b meanwhile.
+//
+// With NEAR only the features around the expected place count, and then less is asked of the match:
+// there is little left to mix it up with.
 const SHADER = /* wgsl */ `
+override NEAR = false;
+override FARTHEST = 0.4; // squared distance of two descriptors; cosine 0.8
+override RATIO = 0.64; // 0.8, squared
+
 struct Pair { e: array<vec4f, 3>, r: array<vec4f, 3>, t: vec4f, center: vec4f, count: vec4u }
 @group(0) @binding(0) var<uniform> pair: Pair;
 @group(0) @binding(1) var<storage, read> rays_a: array<vec4f>;
@@ -45,12 +55,13 @@ struct Pair { e: array<vec4f, 3>, r: array<vec4f, 3>, t: vec4f, center: vec4f, c
 @group(0) @binding(4) var<storage, read> words_b: array<vec4u>;
 @group(0) @binding(5) var<storage, read_write> forward: array<vec2u>;
 @group(0) @binding(6) var<storage, read_write> reverse: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read> expected: array<vec2f>;
+@group(0) @binding(8) var<storage, read> anchors: array<vec4f>;
+@group(0) @binding(9) var<storage, read_write> places: array<vec2f>;
 
 const EPIPOLAR = 6.853876e-6; // sin^2 0.15 deg: distance from the epipolar line
 const PARALLAX = 3.046171e-6; // sin^2 0.1 deg: least angle between the two rays
 const MISS = 2.741532e-5; // sin^2 0.3 deg: ray to the point between both rays
-const FARTHEST = 0.4; // cosine 0.8
-const RATIO = 0.64; // 0.8, squared
 const NONE = 0xffffffffu;
 const FAR = 1e30;
 
@@ -96,19 +107,25 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
   let ray = rays_a[i].xyz;
   let line = vec3f(dot(pair.e[0].xyz, ray), dot(pair.e[1].xyz, ray), dot(pair.e[2].xyz, ray));
   let gate = EPIPOLAR * dot(line, line);
+  let goal = expected[i];
+  let radius = pair.e[0].w;
   var best = FAR;
   var second = FAR;
   var index = 0u;
   for (var j = lane; j < pair.count.y; j += 64u) {
     let other = rays_b[j].xyz;
+    if (NEAR) {
+      let off = other.xy - goal * other.z;
+      if (dot(off, off) > radius * radius * other.z * other.z) { continue; }
+    }
     let miss = dot(line, other);
     if (miss * miss > gate) { continue; }
     let back = pair.e[0].xyz * other.x + pair.e[1].xyz * other.y + pair.e[2].xyz * other.z;
-    if (miss * miss > EPIPOLAR * dot(back, back) || !meets(ray, other)) { continue; }
+    if (miss * miss > EPIPOLAR * dot(back, back) || (!NEAR && !meets(ray, other))) { continue; }
     let d = distance_of(i, j);
     if (d < best) { second = best; best = d; index = j + 1u; } else if (d < second) { second = d; }
     // Larger is nearer: 17 bits of distance above 15 bits of index.
-    if (d <= FARTHEST) { atomicMax(&reverse[j], ((131071u - u32(d * 327675.0)) << 15u) | (32767u - i)); }
+    if (d <= FARTHEST) { atomicMax(&reverse[j], ((131071u - u32(d / FARTHEST * 131070.0)) << 15u) | (32767u - i)); }
   }
   found[lane] = vec4f(best, second, f32(index), 0.0);
   workgroupBarrier();
@@ -117,8 +134,46 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     let other = found[k];
     if (other.x < best) { second = min(best, other.y); best = other.x; index = u32(other.z); } else { second = min(second, other.x); }
   }
-  let good = index > 0u && second < FAR && best <= FARTHEST && best < RATIO * second;
+  let good = index > 0u && (NEAR || second < FAR) && best <= FARTHEST && best < RATIO * second;
   forward[i] = select(vec2u(0u), vec2u(index, bitcast<u32>(best)), good);
+}
+
+fn middle(values: array<f32, 6>) -> f32 {
+  var sorted = values;
+  for (var i = 1u; i < 6u; i++) {
+    for (var k = i; k > 0u && sorted[k - 1u] > sorted[k]; k--) {
+      let swap = sorted[k];
+      sorted[k] = sorted[k - 1u];
+      sorted[k - 1u] = swap;
+    }
+  }
+  return 0.5 * (sorted[2] + sorted[3]);
+}
+
+/** Where a feature of a is expected in b: moved like the six verified matches next to it. */
+@compute @workgroup_size(64)
+fn predict(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= pair.count.x) { return; }
+  let here = rays_a[id.x].xy / rays_a[id.x].z;
+  var away = array<f32, 6>(FAR, FAR, FAR, FAR, FAR, FAR);
+  var x: array<f32, 6>;
+  var y: array<f32, 6>;
+  for (var j = 0u; j < pair.count.z; j++) {
+    let anchor = anchors[j];
+    let off = anchor.xy - here;
+    let d = dot(off, off);
+    if (d >= away[5]) { continue; }
+    var k = 5u;
+    for (; k > 0u && away[k - 1u] > d; k--) {
+      away[k] = away[k - 1u];
+      x[k] = x[k - 1u];
+      y[k] = y[k - 1u];
+    }
+    away[k] = d;
+    x[k] = anchor.z - anchor.x;
+    y[k] = anchor.w - anchor.y;
+  }
+  places[id.x] = here + vec2f(middle(x), middle(y));
 }`;
 
 interface Resident {
@@ -129,7 +184,7 @@ interface Resident {
 /** Buffers of one submission; two take turns, so that the GPU does not wait for this thread. */
 class Lane {
   busy: Promise<void> = Promise.resolve();
-  readonly slots: { pair: GPUBuffer; forward: GPUBuffer; reverse: GPUBuffer }[];
+  readonly slots: Record<"pair" | "forward" | "reverse" | "anchors" | "places", GPUBuffer>[];
   readonly results: GPUBuffer;
 
   constructor(device: GPUDevice, features: number) {
@@ -138,6 +193,8 @@ class Lane {
       pair: device.createBuffer({ size: 36 * 4, usage: UNIFORM | COPY_DST }),
       forward: device.createBuffer({ size: features * 8, usage: STORAGE | COPY_SRC }),
       reverse: device.createBuffer({ size: features * 4, usage: STORAGE | COPY_SRC | COPY_DST }),
+      anchors: device.createBuffer({ size: ANCHORS * 16, usage: STORAGE | COPY_DST }),
+      places: device.createBuffer({ size: features * 8, usage: STORAGE }),
     }));
     this.results = device.createBuffer({ size: BATCH * features * 12, usage: MAP_READ | COPY_DST });
   }
@@ -146,14 +203,17 @@ class Lane {
 /**
  * Matches pairs of photos whose cameras are known. Features belong together when they are each
  * other's nearest descriptors among those on their epipolar line, and clearly nearer than the
- * next. `pairs` holds a0, b0, a1, b1, …; results come in any order.
+ * next. Pairs with anchors are matched twice: first only `near` the places that these predict.
+ * `pairs` holds a0, b0, a1, b1, …; results come in any order.
  */
-export async function matchAlongLines(
+export async function matchWithCameras(
   pairs: Uint32Array,
   photo: (index: number) => GuidedPhoto,
   /** 32 numbers from `PomapSession.completionGeometry`. */
   geometry: (a: number, b: number) => Float32Array,
-  onMatches: (a: number, b: number, matches: Uint32Array, distances: Float32Array) => void
+  /** Verified matches from `PomapSession.completionAnchors`, or none. */
+  anchors: (a: number, b: number) => Float32Array,
+  onMatches: (a: number, b: number, matches: Uint32Array, distances: Float32Array, near: boolean) => void
 ): Promise<void> {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
   if (!adapter) throw new Error("WebGPU found no usable GPU.");
@@ -168,8 +228,13 @@ export async function matchAlongLines(
 
   try {
     const module = device.createShaderModule({ code: SHADER });
-    const pipeline = await device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint: "main" } });
-    const layout = pipeline.getBindGroupLayout(0);
+    const pipeline = (entryPoint: string, constants: Record<string, number> = {}) =>
+      device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint, constants } });
+    const [line, near, predict] = await Promise.all([
+      pipeline("main"),
+      pipeline("main", { NEAR: 1, FARTHEST: 0.6, RATIO: 0.81 }), // cosine 0.7, and 0.9 squared
+      pipeline("predict"),
+    ]);
 
     const residents = new Map<number, Resident>();
     const upload = (data: Float32Array<ArrayBuffer> | Int8Array<ArrayBuffer>) => {
@@ -197,49 +262,64 @@ export async function matchAlongLines(
       }
     };
 
+    const jobs: { a: number; b: number; anchors: Float32Array<ArrayBuffer> | null }[] = [];
+    for (let k = 0; k < pairs.length; k += 2) {
+      const [a, b] = [pairs[k], pairs[k + 1]];
+      const known = new Float32Array(anchors(a, b)).subarray(0, 4 * ANCHORS);
+      if (known.length > 0) jobs.push({ a, b, anchors: known });
+      jobs.push({ a, b, anchors: null });
+    }
+
     let features = 0;
     for (const index of new Set(pairs)) features = Math.max(features, photo(index).rays.length / 4);
     const lanes = [new Lane(device, features), new Lane(device, features)];
 
-    /** Submits pairs `from` to `to` before it first waits. */
+    /** Submits jobs `from` to `to` before it first waits. */
     const run = async (lane: Lane, from: number, to: number) => {
       const encoder = device.createCommandEncoder();
-      const jobs = lane.slots.slice(0, to - from).map((slot, k) => {
-        const [a, b] = [pairs[2 * (from + k)], pairs[2 * (from + k) + 1]];
+      const sent = jobs.slice(from, to).map(({ a, b, anchors }, k) => {
+        const slot = lane.slots[k];
         const [pa, pb] = [resident(a), resident(b)];
         const [na, nb] = [pa.rays.size / 16, pb.rays.size / 16];
         device.queue.writeBuffer(slot.pair, 0, new Float32Array(geometry(a, b)));
-        device.queue.writeBuffer(slot.pair, 128, new Uint32Array([na, nb, 0, 0]));
+        device.queue.writeBuffer(slot.pair, 128, new Uint32Array([na, nb, (anchors?.length ?? 0) / 4, 0]));
+        const dispatch = (pipeline: GPUComputePipeline, groups: number, buffers: Record<number, GPUBuffer>) => {
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(pipeline);
+          const entries = Object.entries(buffers).map(([binding, buffer]) => ({ binding: Number(binding), resource: { buffer } }));
+          pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+          pass.dispatchWorkgroups(groups);
+          pass.end();
+        };
+        if (anchors) {
+          device.queue.writeBuffer(slot.anchors, 0, anchors);
+          dispatch(predict, Math.ceil(na / 64), { 0: slot.pair, 1: pa.rays, 8: slot.anchors, 9: slot.places });
+        }
         encoder.clearBuffer(slot.reverse);
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(pipeline);
-        const buffers = [slot.pair, pa.rays, pb.rays, pa.words, pb.words, slot.forward, slot.reverse];
-        pass.setBindGroup(0, device.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) }));
-        pass.dispatchWorkgroups(na);
-        pass.end();
+        dispatch(anchors ? near : line, na, { ...[slot.pair, pa.rays, pb.rays, pa.words, pb.words, slot.forward, slot.reverse, slot.places] });
         const at = k * features * 12;
         encoder.copyBufferToBuffer(slot.forward, 0, lane.results, at, na * 8);
         encoder.copyBufferToBuffer(slot.reverse, 0, lane.results, at + features * 8, nb * 4);
-        return { a, b, na, nb, at };
+        return { a, b, na, nb, at, near: anchors !== null };
       });
       device.queue.submit([encoder.finish()]);
       evict();
-      await lane.results.mapAsync(GPUMapMode.READ, 0, jobs.length * features * 12);
+      await lane.results.mapAsync(GPUMapMode.READ, 0, sent.length * features * 12);
       if (failure) throw new Error(failure);
-      const bytes = lane.results.getMappedRange(0, jobs.length * features * 12);
-      for (const { a, b, na, nb, at } of jobs) {
+      const bytes = lane.results.getMappedRange(0, sent.length * features * 12);
+      for (const { a, b, na, nb, at, near } of sent) {
         const forward = new Uint32Array(bytes, at, na * 2);
         const reverse = new Uint32Array(bytes, at + features * 8, nb);
-        onMatches(a, b, ...mutual(forward, reverse));
+        onMatches(a, b, ...mutual(forward, reverse), near);
       }
       lane.results.unmap();
     };
 
     let size = 1;
-    for (let next = 0, turn = 0; next < pairs.length / 2; turn++) {
+    for (let next = 0, turn = 0; next < jobs.length; turn++) {
       const lane = lanes[turn % lanes.length];
       await lane.busy;
-      const [from, to] = [next, Math.min(next + size, pairs.length / 2)];
+      const [from, to] = [next, Math.min(next + size, jobs.length)];
       const started = performance.now();
       lane.busy = run(lane, from, to).then(() => {
         const ms = performance.now() - started;

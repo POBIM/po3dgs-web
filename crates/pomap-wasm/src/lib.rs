@@ -144,7 +144,7 @@ impl PomapSession {
         self.inner.add_dense_keypoints(image as usize, keypoints, rgb).map_err(to_js_err)
     }
 
-    /// After `refine`: pairs to match along their epipolar lines, like `planPairs`.
+    /// After `refine`: pairs to match again now that the cameras are known, like `planPairs`.
     #[wasm_bindgen(js_name = planCompletion)]
     pub fn plan_completion(&mut self) -> Result<Vec<u32>, JsValue> {
         self.inner.plan_completion().map(|p| flat(&p)).map_err(to_js_err)
@@ -156,16 +156,24 @@ impl PomapSession {
         self.inner.completion_rays(image as usize).map_err(to_js_err)
     }
 
-    /// 32 numbers, rows of four: essential matrix, rotation, translation, centre of `b` in `a`.
+    /// 32 numbers, rows of four: essential matrix, rotation, translation, centre of `b` in `a`. The
+    /// fourth number is how far a near match may lie from its predicted place.
     #[wasm_bindgen(js_name = completionGeometry)]
     pub fn completion_geometry(&self, a: u32, b: u32) -> Result<Vec<f32>, JsValue> {
         self.inner.completion_geometry(a as usize, b as usize).map(|rows| rows.to_vec()).map_err(to_js_err)
     }
 
-    /// Matches of a pair of `planCompletion`, with the squared distance of the descriptors each.
+    /// The pair's verified matches, xa, ya, xb, yb each, that predict where other features went.
+    #[wasm_bindgen(js_name = completionAnchors)]
+    pub fn completion_anchors(&self, a: u32, b: u32) -> Result<Vec<f32>, JsValue> {
+        self.inner.completion_anchors(a as usize, b as usize).map_err(to_js_err)
+    }
+
+    /// Matches of a pair of `planCompletion`, with the squared distance of the descriptors each:
+    /// those `near` the places that the anchors predict, or those along the whole epipolar line.
     #[wasm_bindgen(js_name = addCompletionMatches)]
-    pub fn add_completion_matches(&mut self, a: u32, b: u32, matches: &[u32], distances: &[f32]) -> Result<(), JsValue> {
-        self.inner.add_completion_matches(a as usize, b as usize, matches, distances).map_err(to_js_err)
+    pub fn add_completion_matches(&mut self, a: u32, b: u32, matches: &[u32], distances: &[f32], near: bool) -> Result<(), JsValue> {
+        self.inner.add_completion_matches(a as usize, b as usize, matches, distances, near).map_err(to_js_err)
     }
 
     /// Adds the points these matches support and returns the numbers.

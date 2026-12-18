@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from POMap src/completion.rs (f4d9086); see NOTICE.
-//! More points for a finished model: many more features per photo are matched along the epipolar
-//! lines of the known cameras, and the tracks that fit are triangulated. Cameras do not move.
+//! More points for a finished model: many more features per photo are matched with the help of the
+//! known cameras, and the tracks that fit are triangulated. Cameras do not move.
+//!
+//! Two kinds of matches come in. *Near* matches lie on the epipolar line and within a radius of the
+//! place that the pair's own matches predict; so little is left to confuse them with that two
+//! photos make a point. They stand in for the desktop's dense pairs (POMap src/loma.rs,
+//! `dense_tiled_pairs`), which run the LoMa matcher once per tile of a photo around the same
+//! predictions: on a hotel lobby of 199 photos they give as many points with the same depth error
+//! in 2% of the time. *Line* matches lie anywhere on the epipolar line and need three photos.
 //!
 //! The matching itself ([`crate::session::Session::completion_geometry`] says between what) runs
 //! on the caller's GPU. This module turns matches into points with the desktop's gates.
@@ -13,11 +20,13 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use nalgebra::{Matrix3, Vector3};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-/// Photos that have to see a point, in degrees the rays have to meet at and may miss by, and the
-/// angle within which two points are one.
+/// Photos that have to see a point of line and of near matches.
 const MINIMUM_BODIES: usize = 3;
+const MINIMUM_NEAR_BODIES: usize = 2;
+/// In degrees: the angle the rays have to meet at, by how much they may miss, and the angle within
+/// which two points are one.
 const MIN_ANGLE_DEG: f64 = 1.5;
 const MAX_ERROR_DEG: f64 = 0.3;
 const DEDUP_ANGLE_DEG: f64 = 0.1;
@@ -36,6 +45,8 @@ pub type Edges = Vec<(u32, u32, f32)>;
 /// What [`complete`] did, for logs.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct Report {
+    /// Points from near matches.
+    pub near: usize,
     pub edges: usize,
     pub conflicts: usize,
     pub tracks: usize,
@@ -92,18 +103,44 @@ impl Tracks {
     }
 }
 
-/// Adds the points that `edges` support to `base`.
+/// Adds the points that the near matches support to `base`, then those of the line matches.
 pub fn complete(
     base: &mut Model,
     scene: &Scene,
     keypoints: &BTreeMap<u32, Vec<Keypoint>>,
+    near: &BTreeMap<[u32; 2], Edges>,
+    line: &BTreeMap<[u32; 2], Edges>,
+) -> Result<Report> {
+    let first = if near.is_empty() { 0 } else { add(base, scene, keypoints, near, MINIMUM_NEAR_BODIES)?.added };
+    Ok(Report { near: first, ..add(base, scene, keypoints, line, MINIMUM_BODIES)? })
+}
+
+fn add(
+    base: &mut Model,
+    scene: &Scene,
+    keypoints: &BTreeMap<u32, Vec<Keypoint>>,
     edges: &BTreeMap<[u32; 2], Edges>,
+    minimum: usize,
 ) -> Result<Report> {
     let mut offsets = BTreeMap::new();
     let mut body = Vec::new();
     for (&id, keys) in keypoints {
         offsets.insert(id, body.len());
         body.resize(body.len() + keys.len(), id);
+    }
+    // A feature that already shows a point cannot show another one.
+    let place = |u: f32, v: f32| (u.to_bits(), v.to_bits());
+    let mut taken = vec![false; body.len()];
+    if minimum == MINIMUM_NEAR_BODIES {
+        let mut used = BTreeMap::<u32, HashSet<(u32, u32)>>::new();
+        for o in base.points.iter().flat_map(|p| &p.observations) {
+            used.entry(o.body).or_default().insert(place(o.pixel[0] as f32, o.pixel[1] as f32));
+        }
+        for (id, used) in &used {
+            for (i, key) in keypoints.get(id).into_iter().flatten().enumerate() {
+                taken[offsets[id] + i] = used.contains(&place(key.u, key.v));
+            }
+        }
     }
     let sensors: BTreeMap<u32, u32> = scene.frames.iter().map(|f| (f.id, f.views[0].sensor_id)).collect();
 
@@ -113,6 +150,7 @@ pub fn complete(
             let (a, b) = (offsets[&a] as u32, offsets[&b] as u32);
             matches.iter().map(move |&(i, j, distance)| (distance, a + i, b + j))
         })
+        .filter(|&(_, a, b)| !taken[a as usize] && !taken[b as usize])
         .collect();
     links.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut tracks = Tracks::new(body);
@@ -123,7 +161,7 @@ pub fn complete(
     let mut groups = BTreeMap::<usize, Vec<usize>>::new();
     for node in 0..tracks.body.len() {
         let root = root(&mut tracks.parent, node);
-        if tracks.members(root).len() >= MINIMUM_BODIES {
+        if tracks.members(root).len() >= minimum {
             groups.entry(root).or_default().push(node);
         }
     }
@@ -144,7 +182,7 @@ pub fn complete(
             colors.iter_mut().zip(key.rgb).for_each(|(channel, value)| channel.push(value));
         }
         let (rgb, spread) = median_rgb_and_mad(&mut colors);
-        // Three photos that disagree this much on the colour show different things.
+        // Two or three photos that disagree this much on the colour show different things.
         if observations.len() <= MINIMUM_BODIES && spread > 65 {
             continue;
         }
@@ -154,7 +192,7 @@ pub fn complete(
         };
         report.triangulated += 1;
         let point = Point { id: 0, xyz, rgb, observations };
-        if let Some(score) = quality(&point, &base.poses) {
+        if let Some(score) = quality(&point, &base.poses, minimum) {
             points.push(point);
             scores.push(score);
         }
@@ -204,9 +242,10 @@ fn angle(a: Vector3<f64>, b: Vector3<f64>) -> f64 {
 
 /// Radius within which another point is the same one, and the mean ray error in degrees. `None`
 /// when a ray misses the point, or when the point made without the middle photo misses that one.
-fn quality(p: &Point, poses: &BTreeMap<u32, Pose>) -> Option<(f64, f64)> {
+/// That last check needs three photos and is for line matches only.
+fn quality(p: &Point, poses: &BTreeMap<u32, Pose>, minimum: usize) -> Option<(f64, f64)> {
     let distinct = p.observations.iter().map(|o| o.body).collect::<BTreeSet<_>>().len();
-    if distinct < MINIMUM_BODIES || distinct != p.observations.len() {
+    if distinct < minimum || distinct != p.observations.len() {
         return None;
     }
     let mut obs: Vec<_> = p.observations.iter().collect();
@@ -232,14 +271,16 @@ fn quality(p: &Point, poses: &BTreeMap<u32, Pose>) -> Option<(f64, f64)> {
             b += proj * centers[i];
         }
     }
-    let sv = a.singular_values();
-    if sv.min() <= 0.0 || sv.max() / sv.min() >= 1e6 {
-        return None;
-    }
-    let x = a.lu().solve(&b)?;
-    let held_error = angle((x - centers[held]).normalize(), rays[held]);
-    if !held_error.is_finite() || held_error > MAX_ERROR_DEG {
-        return None;
+    if minimum >= MINIMUM_BODIES {
+        let sv = a.singular_values();
+        if sv.min() <= 0.0 || sv.max() / sv.min() >= 1e6 {
+            return None;
+        }
+        let x = a.lu().solve(&b)?;
+        let held_error = angle((x - centers[held]).normalize(), rays[held]);
+        if !held_error.is_finite() || held_error > MAX_ERROR_DEG {
+            return None;
+        }
     }
     Some((median(&mut depths) * DEDUP_ANGLE_DEG.to_radians().tan(), error / obs.len() as f64))
 }
@@ -323,15 +364,16 @@ mod tests {
             observations.push(Observation { body, sensor: 1, feature: body, ray: (xyz - center).normalize(), pixel: [0.0; 2] });
         }
         let point = Point { id: 1, xyz, rgb: [0; 3], observations };
-        let score = quality(&point, &poses).unwrap();
+        let score = quality(&point, &poses, 3).unwrap();
         assert!(score.1 < 1e-10);
         assert_eq!(deduplicate(&[], &[point.clone(), point.clone()], &[score, score]), [true, false]);
         assert_eq!(deduplicate(&[point.clone()], &[point.clone()], &[score]), [false]);
         let mut two = point.clone();
         two.observations.remove(1);
-        assert!(quality(&two, &poses).is_none());
+        assert!(quality(&two, &poses, 3).is_none());
+        assert!(quality(&two, &poses, 2).is_some(), "near matches need two photos");
         let mut bad = point;
         bad.observations[1].ray = Vector3::new(1.0, 0.0, 0.0);
-        assert!(quality(&bad, &poses).is_none());
+        assert!(quality(&bad, &poses, 2).is_none());
     }
 }
