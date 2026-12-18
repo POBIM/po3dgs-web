@@ -25,6 +25,13 @@ pub mod speculative;
 
 pub mod sh;
 
+#[cfg(test)]
+mod eval3d_tests;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod ut_tests;
+
 pub use crate::dataset::camera;
 pub use crate::model::bounds as bounding_box;
 pub use crate::model::splats as gaussian_splats;

@@ -4,15 +4,23 @@ Copyright 2026 POBIM / POSplats / POMap contributors
 This repository is dual-notice (`MIT AND Apache-2.0`):
 - Original po3dgs-web web bindings, TypeScript SDK, web demo, pure-Rust SIFT extractor,
   and original POSplats-owned modules are licensed under the MIT License (LICENSE).
-- SfM geometry, 5-point solver, incremental mapper, and Schur-complement bundle adjustment
-  components adapted from POMap retain the Apache License, Version 2.0 (LICENSE-APACHE).
+- The Structure-from-Motion back end (crates/pomap-core, crates/pomap-wasm) and the LoMa
+  feature frontend (packages/sdk/src/loma), adapted from POMap, retain the Apache License,
+  Version 2.0 (LICENSE-APACHE).
 - GPU kernels, rendering, loss, optimizer, refinement, and model components derived from
   POSplats / Brush retain the Apache License, Version 2.0 (LICENSE-APACHE).
+- The training plan adapted from the PO3DGS desktop app retains the Apache License,
+  Version 2.0 (LICENSE-APACHE).
   See docs/LICENSING.md for file-level scope.
 
 This product includes Structure-from-Motion components adapted from POMap (Apache-2.0)
 and P3P absolute pose estimation via the `lambda-twist` crate (MIT; see
-docs/LICENSE-lambda-twist.txt).
+docs/LICENSE-lambda-twist.txt). The POMap files come from its revision f4d9086 (Copyright 2026
+POBIM contributors); each names its source. File access, GPU code and 360 degree cameras were
+taken out so that they run in a browser.
+
+A built app also includes the LoMa feature models (MIT; the matcher builds on LightGlue,
+Apache-2.0), converted for WebGPU; see docs/LICENSE-loma.txt.
 
 This product includes rendering, loss, prefix-sum, radix-sort, Adam, scale initialization,
 and refinement components adapted from POSplats (MIT AND Apache-2.0) and upstream Brush
@@ -25,4 +33,4 @@ original GPU radix sort. File origins and local modifications from POSplats are 
 docs/ORIGINS.json and file-level SPDX headers.
 
 External Rust and JavaScript/TypeScript dependencies (Burn, CubeCL, wgpu, nalgebra,
-lambda-twist, wasm-bindgen, Vite, etc.) retain their respective licenses.
+lambda-twist, wasm-bindgen, ONNX Runtime Web, Next.js, React, etc.) retain their respective licenses.

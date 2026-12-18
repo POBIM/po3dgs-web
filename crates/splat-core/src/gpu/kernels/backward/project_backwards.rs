@@ -19,6 +19,10 @@ use burn::cubecl::prelude::*;
 
 pub const WG_SIZE: u32 = 256;
 
+/// Floats per row of `v_rows`: transforms (10), raw opacity, refine weight.
+/// One buffer, because WebGPU guarantees browsers only 10 storage buffers per kernel.
+pub const ROW: u32 = 12;
+
 #[cube]
 fn vec3_cross(a: Vec3A, b: Vec3A) -> Vec3A {
     Vec3A::new(
@@ -192,25 +196,21 @@ fn ut_projection_vjp(
 /// Zero one row of the compact gradient outputs.
 #[cube]
 fn write_zero_row(
-    v_transforms: &mut Tensor<f32>,
+    v_rows: &mut Tensor<f32>,
     v_coeffs: &mut Tensor<f32>,
-    v_raw_opac: &mut Tensor<f32>,
-    v_refine_weight: &mut Tensor<f32>,
     row: u32,
     #[comptime] sh_degree: u32,
     #[comptime] color_grads: bool,
 ) {
-    let vbase = (row * 10u32) as usize;
+    let vbase = (row * ROW) as usize;
     let width = comptime![if color_grads { 3u32 } else { num_sh_coeffs(sh_degree) * 3u32 }];
     let coeff_base = row * width;
-    for k in 0u32..10u32 {
-        v_transforms[vbase + k as usize] = 0.0f32;
+    for k in 0u32..ROW {
+        v_rows[vbase + k as usize] = 0.0f32;
     }
     for k in 0u32..width {
         v_coeffs[(coeff_base + k) as usize] = 0.0f32;
     }
-    v_raw_opac[row as usize] = 0.0f32;
-    v_refine_weight[row as usize] = 0.0f32;
 }
 
 /// Outputs are compact with a zero row in front: row 0 is what culled splats
@@ -225,10 +225,8 @@ pub fn project_backwards_kernel(
     min_scale: &Tensor<f32>,
     global_from_compact_gid: &Tensor<u32>,
     v_rasterize_grads: &Tensor<f32>,
-    v_transforms: &mut Tensor<f32>,
+    v_rows: &mut Tensor<f32>,
     v_coeffs: &mut Tensor<f32>,
-    v_raw_opac: &mut Tensor<f32>,
-    v_refine_weight: &mut Tensor<f32>,
     v_pose_blocks: &mut Tensor<f32>,
     u: ProjectUniforms,
     num_blocks: u32,
@@ -240,6 +238,8 @@ pub fn project_backwards_kernel(
     #[comptime] projection: Projection,
     #[comptime] color_grads: bool,
     #[comptime] track_pose: bool,
+    // The device has subgroup operations.
+    #[comptime] planes: bool,
 ) {
     let row = ABSOLUTE_POS as u32;
     let mut dp_x = 0.0f32;
@@ -254,10 +254,8 @@ pub fn project_backwards_kernel(
     }
     if row == 0u32 {
         write_zero_row(
-            v_transforms,
+            v_rows,
             v_coeffs,
-            v_raw_opac,
-            v_refine_weight,
             row,
             sh_degree,
             color_grads,
@@ -293,16 +291,14 @@ pub fn project_backwards_kernel(
 
         if !any_grad && !comptime![projection.eval3d()] {
             write_zero_row(
-                v_transforms,
+                v_rows,
                 v_coeffs,
-                v_raw_opac,
-                v_refine_weight,
                 row,
                 sh_degree,
                 color_grads,
             );
         } else {
-            let vbase = (row * 10u32) as usize;
+            let vbase = (row * ROW) as usize;
             let coeff_out_base = row * comptime![if color_grads { 3u32 } else { num_sh_coeffs(sh_degree) * 3u32 }];
 
             let tbase = (global_gid * 10u32) as usize;
@@ -355,12 +351,12 @@ pub fn project_backwards_kernel(
                 else { compensate_cov2d(gauss2d.cov, mip_splatting) };
             // Gradient w.r.t. the (compensated, clamped) opacity, zero if clamped.
             let v_opac_base = select(floor.opac_open, filter_comp * v_alpha_in, 0.0f32);
-            v_raw_opac[row as usize] = v_opac_base * floor.coef * opac_sig * (1.0f32 - opac_sig);
+            v_rows[vbase + 10] = v_opac_base * floor.coef * opac_sig * (1.0f32 - opac_sig);
 
             // Make sure to keep refine weight >= 0 and finite. Helps with super large degenerate splats
             // that sum up their refine weight to some massive value.
             let refine_clean = select(is_finite_f32(v_refine_in), v_refine_in, 0.0f32);
-            v_refine_weight[row as usize] = clamp(refine_clean, 0.0f32, 1.0e32f32);
+            v_rows[vbase + 11] = clamp(refine_clean, 0.0f32, 1.0e32f32);
 
             let conic_inv = cov.inverse();
             let v_inv = Sym2 {
@@ -442,16 +438,16 @@ pub fn project_backwards_kernel(
             let v_q = apply_normalize_vjp(quat_unorm, q_grad);
 
             // Write gradients to the compact row.
-            v_transforms[vbase] = v_mean.x();
-            v_transforms[vbase + 1] = v_mean.y();
-            v_transforms[vbase + 2] = v_mean.z();
-            v_transforms[vbase + 3] = v_q.w();
-            v_transforms[vbase + 4] = v_q.x();
-            v_transforms[vbase + 5] = v_q.y();
-            v_transforms[vbase + 6] = v_q.z();
-            v_transforms[vbase + 7] = v_scale_exp.x();
-            v_transforms[vbase + 8] = v_scale_exp.y();
-            v_transforms[vbase + 9] = v_scale_exp.z();
+            v_rows[vbase] = v_mean.x();
+            v_rows[vbase + 1] = v_mean.y();
+            v_rows[vbase + 2] = v_mean.z();
+            v_rows[vbase + 3] = v_q.w();
+            v_rows[vbase + 4] = v_q.x();
+            v_rows[vbase + 5] = v_q.y();
+            v_rows[vbase + 6] = v_q.z();
+            v_rows[vbase + 7] = v_scale_exp.x();
+            v_rows[vbase + 8] = v_scale_exp.y();
+            v_rows[vbase + 9] = v_scale_exp.z();
         }
     }
 
@@ -471,16 +467,24 @@ pub fn project_backwards_kernel(
             dw_y = 0.0f32;
             dw_z = 0.0f32;
         }
-        let s_px = plane_sum(dp_x);
-        let s_py = plane_sum(dp_y);
-        let s_pz = plane_sum(dp_z);
-        let s_wx = plane_sum(dw_x);
-        let s_wy = plane_sum(dw_y);
-        let s_wz = plane_sum(dw_z);
-        let mut sh = Shared::new_slice(96usize); // up to 16 planes * 6 floats (WG_SIZE = 256)
-        let plane_id = UNIT_POS / PLANE_DIM;
-        let num_planes = WG_SIZE / PLANE_DIM;
-        if UNIT_POS_PLANE == 0u32 {
+        // Without subgroups every unit is a plane of its own.
+        let s_px = if comptime![planes] { plane_sum(dp_x) } else { dp_x };
+        let s_py = if comptime![planes] { plane_sum(dp_y) } else { dp_y };
+        let s_pz = if comptime![planes] { plane_sum(dp_z) } else { dp_z };
+        let s_wx = if comptime![planes] { plane_sum(dw_x) } else { dw_x };
+        let s_wy = if comptime![planes] { plane_sum(dw_y) } else { dw_y };
+        let s_wz = if comptime![planes] { plane_sum(dw_z) } else { dw_z };
+        let mut plane_dim = 1u32;
+        let mut lane = 0u32;
+        if comptime![planes] {
+            plane_dim = PLANE_DIM;
+            lane = UNIT_POS_PLANE;
+        }
+        // 6 floats for each of at most 64 planes (some GPUs run planes of 4), or 256 units.
+        let mut sh = Shared::new_slice(comptime![if planes { 384usize } else { 1536usize }]);
+        let plane_id = UNIT_POS / plane_dim;
+        let num_planes = WG_SIZE / plane_dim;
+        if lane == 0u32 {
             let sb = (plane_id * 6u32) as usize;
             sh[sb] = s_px;
             sh[sb + 1] = s_py;
@@ -518,201 +522,4 @@ pub fn project_backwards_kernel(
             }
         }
     }
-}
-
-/// WebGPU-portable backward projection using 7 tensor bindings (+1 info = 8 storage buffers).
-/// `v_packed` has shape `[rows, 12]`: cols `0..10` = `v_transforms`, col `10` = `v_raw_opac`,
-/// col `11` = `v_refine_weight`. Zero subgroup ops.
-#[cube(launch)]
-#[allow(clippy::too_many_arguments)]
-pub fn project_backwards_web_kernel(
-    transforms: &Tensor<f32>,
-    sh_coeffs: &Tensor<f32>,
-    raw_opac: &Tensor<f32>,
-    global_from_compact_gid: &Tensor<u32>,
-    v_rasterize_grads: &Tensor<f32>,
-    v_packed: &mut Tensor<f32>,
-    v_coeffs: &mut Tensor<f32>,
-    u: ProjectUniforms,
-    #[comptime] mip_splatting: bool,
-    #[comptime] sh_degree: u32,
-    #[comptime] sh_eval_degree: u32,
-    #[comptime] camera_model: CameraModel,
-    #[comptime] projection: Projection,
-    #[comptime] color_grads: bool,
-) {
-    let row = ABSOLUTE_POS as u32;
-    if row > u.num_visible {
-        terminate!();
-    }
-
-    let pbase = (row * 12u32) as usize;
-    let coeff_width = comptime![if color_grads { 3u32 } else { num_sh_coeffs(sh_degree) * 3u32 }];
-    let coeff_out_base = row * coeff_width;
-
-    if row == 0u32 {
-        for k in 0u32..12u32 {
-            v_packed[pbase + k as usize] = 0.0f32;
-        }
-        for k in 0u32..coeff_width {
-            v_coeffs[(coeff_out_base + k) as usize] = 0.0f32;
-        }
-        terminate!();
-    }
-
-    let compact_gid = row - 1u32;
-    let global_gid = global_from_compact_gid[compact_gid as usize];
-
-    let rg_base =
-        compact_gid as usize * comptime![if projection.eval3d() { 19usize } else { 10usize }];
-    let v_mean2d_x = v_rasterize_grads[rg_base];
-    let v_mean2d_y = v_rasterize_grads[rg_base + 1];
-    let v_conics_x = v_rasterize_grads[rg_base + 2];
-    let v_conics_y = v_rasterize_grads[rg_base + 3];
-    let v_conics_z = v_rasterize_grads[rg_base + 4];
-    let v_color_r = v_rasterize_grads[rg_base + 5];
-    let v_color_g = v_rasterize_grads[rg_base + 6];
-    let v_color_b = v_rasterize_grads[rg_base + 7];
-    let v_alpha_in = v_rasterize_grads[rg_base + 8];
-    let v_refine_in = v_rasterize_grads[rg_base + 9];
-
-    let any_grad = v_mean2d_x != 0.0f32
-        || v_mean2d_y != 0.0f32
-        || v_conics_x != 0.0f32
-        || v_conics_y != 0.0f32
-        || v_conics_z != 0.0f32
-        || v_color_r != 0.0f32
-        || v_color_g != 0.0f32
-        || v_color_b != 0.0f32
-        || v_alpha_in != 0.0f32
-        || v_refine_in != 0.0f32;
-
-    if !any_grad && !comptime![projection.eval3d()] {
-        for k in 0u32..12u32 {
-            v_packed[pbase + k as usize] = 0.0f32;
-        }
-        for k in 0u32..coeff_width {
-            v_coeffs[(coeff_out_base + k) as usize] = 0.0f32;
-        }
-        terminate!();
-    }
-
-    let tbase = (global_gid * 10u32) as usize;
-    let mean = Vec3A::new(
-        transforms[tbase],
-        transforms[tbase + 1],
-        transforms[tbase + 2],
-    );
-    let scale = read_scale(transforms, tbase);
-    let quat_unorm = read_quat_unorm(transforms, tbase);
-    let quat = quat_unorm.normalize();
-    let opac_sig = sigmoid(raw_opac[global_gid as usize]);
-
-    let u_world = mean.sub(u.camera_pos());
-    let u_len = u_world.length();
-    let v = u_world.scale(1.0f32 / u_len);
-    let coeff_base = global_gid * comptime![num_sh_coeffs(sh_degree) * 3u32];
-    let v_color = Vec3A::new(v_color_r, v_color_g, v_color_b);
-    if comptime![color_grads] {
-        v_coeffs[coeff_out_base as usize] = v_color_r;
-        v_coeffs[(coeff_out_base + 1u32) as usize] = v_color_g;
-        v_coeffs[(coeff_out_base + 2u32) as usize] = v_color_b;
-    } else {
-        sh_coeffs_to_color_vjp(v_coeffs, coeff_out_base, sh_eval_degree, v, v_color);
-        for k in comptime![num_sh_coeffs(sh_eval_degree) * 3u32]
-            ..comptime![num_sh_coeffs(sh_degree) * 3u32]
-        {
-            v_coeffs[(coeff_out_base + k) as usize] = 0.0f32;
-        }
-    }
-    let v_v_sh = sh_color_viewdir_vjp(sh_coeffs, coeff_base, sh_eval_degree, v, v_color);
-    let v_dot_vv = v.dot(v_v_sh);
-    let v_mean_from_sh = v_v_sh.sub(v.scale(v_dot_vv)).scale(1.0f32 / u_len);
-
-    let mean_c = world_to_cam(mean, u);
-    let r = quat.to_mat3();
-    let m = r.mul_diag(scale);
-
-    let gauss2d = project_gaussian(scale, quat, mean_c, u, camera_model, projection);
-    let (cov, filter_comp) = if comptime![projection.eval3d()] {
-        (gauss2d.cov, 1.0f32)
-    } else {
-        compensate_cov2d(gauss2d.cov, mip_splatting)
-    };
-    let v_opac_base = filter_comp * v_alpha_in;
-    v_packed[pbase + 10] = v_opac_base * opac_sig * (1.0f32 - opac_sig);
-
-    let refine_clean = select(is_finite_f32(v_refine_in), v_refine_in, 0.0f32);
-    v_packed[pbase + 11] = clamp(refine_clean, 0.0f32, 1.0e32f32);
-
-    let conic_inv = cov.inverse();
-    let v_inv = Sym2 {
-        c00: v_conics_x,
-        c01: v_conics_y * 0.5f32,
-        c11: v_conics_z,
-    };
-    let v_cov2d = inverse2x2_vjp(conic_inv, v_inv);
-
-    let view_rot = u.view_rotation();
-    let v_mean2d = Vec2::new(v_mean2d_x, v_mean2d_y);
-    let grads = if comptime![projection.eval3d()] {
-        let vp = Sym3 {
-            c00: v_rasterize_grads[rg_base + 13],
-            c01: v_rasterize_grads[rg_base + 14] * 0.5f32,
-            c02: v_rasterize_grads[rg_base + 15] * 0.5f32,
-            c11: v_rasterize_grads[rg_base + 16],
-            c12: v_rasterize_grads[rg_base + 17] * 0.5f32,
-            c22: v_rasterize_grads[rg_base + 18],
-        }
-        .transpose_congruence(view_rot);
-        let inv_scale = Vec3A::new(1.0f32 / scale.x(), 1.0f32 / scale.y(), 1.0f32 / scale.z());
-        let precision = r.mul_diag(inv_scale).outer_product_self();
-        ProjectionGrads {
-            v_mean_c: Vec3A::new(
-                v_rasterize_grads[rg_base + 10],
-                v_rasterize_grads[rg_base + 11],
-                v_rasterize_grads[rg_base + 12],
-            ),
-            v_m: precision
-                .scale(-2.0f32)
-                .mul_mat3(vp.mul_mat3(precision.mul_mat3(m))),
-        }
-    } else if comptime![projection.sigma_points()] {
-        ut_projection_vjp(
-            scale,
-            quat,
-            mean_c,
-            view_rot,
-            u,
-            v_cov2d,
-            v_mean2d,
-            camera_model,
-            comptime![projection.moves_centre()],
-        )
-    } else {
-        ewa_projection_vjp(m, mean_c, view_rot, u, v_cov2d, v_mean2d, camera_model)
-    };
-
-    let v_mean = view_rot
-        .transpose_mul_vec3(grads.v_mean_c)
-        .add(v_mean_from_sh);
-    let v_m = grads.v_m;
-    let v_scale_exp = Vec3A::new(
-        r.col0().dot(v_m.col0()) * scale.x(),
-        r.col1().dot(v_m.col1()) * scale.y(),
-        r.col2().dot(v_m.col2()) * scale.z(),
-    );
-    let q_grad = quat_to_mat_vjp(quat, v_m.mul_diag(scale));
-    let v_q = apply_normalize_vjp(quat_unorm, q_grad);
-
-    v_packed[pbase] = v_mean.x();
-    v_packed[pbase + 1] = v_mean.y();
-    v_packed[pbase + 2] = v_mean.z();
-    v_packed[pbase + 3] = v_q.w();
-    v_packed[pbase + 4] = v_q.x();
-    v_packed[pbase + 5] = v_q.y();
-    v_packed[pbase + 6] = v_q.z();
-    v_packed[pbase + 7] = v_scale_exp.x();
-    v_packed[pbase + 8] = v_scale_exp.y();
-    v_packed[pbase + 9] = v_scale_exp.z();
 }

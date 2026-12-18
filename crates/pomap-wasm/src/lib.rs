@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+//! JavaScript bindings of [`pomap_core::Session`]. Runs in one worker: no threads, no files.
+//!
+//! The calls block until they are done. `onProgress(stage, fraction, detail)` runs meanwhile;
+//! returning `false` from it stops the call.
+
+use js_sys::{Function, Uint8Array};
+use pomap_core::{
+    ImageInput, Options, Session,
+    colmap::{self, Lens},
+    scene::Sensor,
+    session::Progress,
+    sift,
+};
+use serde::Serialize;
+use std::sync::Once;
+use wasm_bindgen::prelude::*;
+
+static INIT_HOOKS: Once = Once::new();
+
+fn install_hooks() {
+    INIT_HOOKS.call_once(|| {
+        console_error_panic_hook::set_once();
+        wasm_logger::init(wasm_logger::Config::new(log::Level::Warn));
+    });
+}
+
+fn to_js_err(err: impl std::fmt::Display) -> JsValue {
+    JsValue::from_str(&format!("{err:#}"))
+}
+
+/// Plain objects and `null`, not `Map` and `undefined`, so the result survives `postMessage`
+/// and `JSON.stringify` unchanged.
+fn to_js(value: &impl Serialize) -> Result<JsValue, JsValue> {
+    value.serialize(&serde_wasm_bindgen::Serializer::json_compatible()).map_err(to_js_err)
+}
+
+fn flat(pairs: &[[usize; 2]]) -> Vec<u32> {
+    pairs.iter().flatten().map(|&i| i as u32).collect()
+}
+
+fn lens(undistorted: Option<bool>) -> Lens {
+    if undistorted.unwrap_or(false) { Lens::Undistorted } else { Lens::Original }
+}
+
+#[derive(Serialize)]
+struct Detail {
+    registered: usize,
+    total: usize,
+    points: usize,
+}
+
+/// Calls `on_progress`; only an explicit `false` stops. An exception in it is ignored.
+fn reporter(on_progress: Option<Function>) -> impl FnMut(Progress) -> bool + 'static {
+    move |p: Progress| {
+        let Some(callback) = &on_progress else { return true };
+        let detail = to_js(&Detail { registered: p.registered, total: p.total, points: p.points }).unwrap_or(JsValue::NULL);
+        callback
+            .call3(&JsValue::NULL, &JsValue::from_str(p.stage), &JsValue::from_f64(p.fraction), &detail)
+            .map_or(true, |answer| answer != JsValue::FALSE)
+    }
+}
+
+/// One reconstruction. Call in this order: `addImage` for every photo, `planPairs`, `addMatches`
+/// for every planned pair, `reconstruct`, `planFinePairs`, `addMatches` for those, `refine`,
+/// `output`. Then `free()`. For many more points, `addDenseKeypoints` for every photo and, after
+/// `refine`, `planCompletion`, `addCompletionMatches` and `complete`.
+#[wasm_bindgen]
+pub struct PomapSession {
+    inner: Session,
+}
+
+#[wasm_bindgen]
+impl PomapSession {
+    /// `options` is JSON with any of the fields of `pomap_core::Options`; the rest keep the
+    /// desktop app's values.
+    #[wasm_bindgen(constructor)]
+    pub fn new(options: Option<String>) -> Result<PomapSession, JsValue> {
+        install_hooks();
+        let options: Options = match options {
+            Some(text) if !text.trim().is_empty() => serde_json::from_str(&text).map_err(to_js_err)?,
+            _ => Options::default(),
+        };
+        Ok(Self { inner: Session::new(options).map_err(to_js_err)? })
+    }
+
+    /// Adds the next photo in capture order and returns its index.
+    ///
+    /// `keypoints` holds x, y in pixels of the photo (the centre of the first pixel is 0.5, 0.5),
+    /// `descriptors` 128 values and `rgb` 3 bytes per feature, strongest feature first. Leave
+    /// `focalPx` out when the focal length is unknown.
+    #[allow(clippy::too_many_arguments)]
+    #[wasm_bindgen(js_name = addImage)]
+    pub fn add_image(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        keypoints: &[f32],
+        scores: &[f32],
+        descriptors: &[f32],
+        rgb: &[u8],
+        #[wasm_bindgen(js_name = focalPx)] focal_px: Option<f64>,
+    ) -> Result<u32, JsValue> {
+        let image = ImageInput { name, width, height, focal_px, keypoints, scores, descriptors, rgb };
+        self.inner.add_image(&image).map(|i| i as u32).map_err(to_js_err)
+    }
+
+    /// Photo pairs to match first: `[a0, b0, a1, b1, ...]`.
+    #[wasm_bindgen(js_name = planPairs)]
+    pub fn plan_pairs(&mut self) -> Result<Vec<u32>, JsValue> {
+        self.inner.plan_pairs().map(|p| flat(&p)).map_err(to_js_err)
+    }
+
+    /// Verifies the matches of one planned pair: `[i0, j0, i1, j1, ...]`, feature indices of photo
+    /// `a` and `b`, mutual, with one confidence (0..1) each. Returns the number that fit the
+    /// relative pose, 0 when the pair is rejected. Call it for pairs without matches too.
+    #[wasm_bindgen(js_name = addMatches)]
+    pub fn add_matches(&mut self, a: u32, b: u32, matches: &[u32], confidence: &[f32]) -> Result<u32, JsValue> {
+        self.inner.add_matches(a as usize, b as usize, matches, confidence).map(|n| n as u32).map_err(to_js_err)
+    }
+
+    /// First pass.
+    pub fn reconstruct(&mut self, #[wasm_bindgen(js_name = onProgress)] on_progress: Option<Function>) -> Result<(), JsValue> {
+        self.inner.reconstruct(reporter(on_progress)).map_err(to_js_err)
+    }
+
+    /// Pairs to match for the second pass, like `planPairs`; may be empty.
+    #[wasm_bindgen(js_name = planFinePairs)]
+    pub fn plan_fine_pairs(&mut self) -> Result<Vec<u32>, JsValue> {
+        self.inner.plan_fine_pairs().map(|p| flat(&p)).map_err(to_js_err)
+    }
+
+    /// Second pass. When it cannot improve on the first, the first stays the result and
+    /// `stats().warnings` says why.
+    pub fn refine(&mut self, #[wasm_bindgen(js_name = onProgress)] on_progress: Option<Function>) -> Result<(), JsValue> {
+        self.inner.refine(reporter(on_progress)).map_err(to_js_err)
+    }
+
+    /// Gives a photo the many features that only completion uses; `keypoints` and `rgb` as in
+    /// `addImage`. Their descriptors stay with the caller.
+    #[wasm_bindgen(js_name = addDenseKeypoints)]
+    pub fn add_dense_keypoints(&mut self, image: u32, keypoints: &[f32], rgb: &[u8]) -> Result<(), JsValue> {
+        self.inner.add_dense_keypoints(image as usize, keypoints, rgb).map_err(to_js_err)
+    }
+
+    /// After `refine`: pairs to match along their epipolar lines, like `planPairs`.
+    #[wasm_bindgen(js_name = planCompletion)]
+    pub fn plan_completion(&mut self) -> Result<Vec<u32>, JsValue> {
+        self.inner.plan_completion().map(|p| flat(&p)).map_err(to_js_err)
+    }
+
+    /// Viewing directions of a photo's dense features: x, y, z, 0 each.
+    #[wasm_bindgen(js_name = completionRays)]
+    pub fn completion_rays(&self, image: u32) -> Result<Vec<f32>, JsValue> {
+        self.inner.completion_rays(image as usize).map_err(to_js_err)
+    }
+
+    /// 32 numbers, rows of four: essential matrix, rotation, translation, centre of `b` in `a`.
+    #[wasm_bindgen(js_name = completionGeometry)]
+    pub fn completion_geometry(&self, a: u32, b: u32) -> Result<Vec<f32>, JsValue> {
+        self.inner.completion_geometry(a as usize, b as usize).map(|rows| rows.to_vec()).map_err(to_js_err)
+    }
+
+    /// Matches of a pair of `planCompletion`, with the squared distance of the descriptors each.
+    #[wasm_bindgen(js_name = addCompletionMatches)]
+    pub fn add_completion_matches(&mut self, a: u32, b: u32, matches: &[u32], distances: &[f32]) -> Result<(), JsValue> {
+        self.inner.add_completion_matches(a as usize, b as usize, matches, distances).map_err(to_js_err)
+    }
+
+    /// Adds the points these matches support and returns the numbers.
+    pub fn complete(&mut self) -> Result<JsValue, JsValue> {
+        to_js(&self.inner.complete().map_err(to_js_err)?)
+    }
+
+    /// The model so far, valid after `reconstruct` and better after `refine`. By default its
+    /// cameras are SIMPLE_RADIAL and describe the photos as they are. With `undistorted` they are
+    /// SIMPLE_PINHOLE and describe photos passed through `undistort`.
+    pub fn output(&self, undistorted: Option<bool>) -> Result<PomapOutput, JsValue> {
+        let lens = lens(undistorted);
+        let binaries = self.inner.export(lens).map_err(to_js_err)?;
+        Ok(PomapOutput {
+            binaries,
+            stats: to_js(&self.inner.stats().map_err(to_js_err)?)?,
+            cameras: to_js(&self.inner.cameras(lens).map_err(to_js_err)?)?,
+        })
+    }
+}
+
+/// A model as COLMAP binaries, with its numbers.
+#[wasm_bindgen]
+pub struct PomapOutput {
+    binaries: colmap::Binaries,
+    stats: JsValue,
+    cameras: JsValue,
+}
+
+#[wasm_bindgen]
+impl PomapOutput {
+    #[wasm_bindgen(js_name = camerasBin)]
+    pub fn cameras_bin(&self) -> Uint8Array {
+        Uint8Array::from(self.binaries.cameras.as_slice())
+    }
+
+    #[wasm_bindgen(js_name = imagesBin)]
+    pub fn images_bin(&self) -> Uint8Array {
+        Uint8Array::from(self.binaries.images.as_slice())
+    }
+
+    #[wasm_bindgen(js_name = points3dBin)]
+    pub fn points3d_bin(&self) -> Uint8Array {
+        Uint8Array::from(self.binaries.points3d.as_slice())
+    }
+
+    pub fn stats(&self) -> JsValue {
+        self.stats.clone()
+    }
+
+    pub fn cameras(&self) -> JsValue {
+        self.cameras.clone()
+    }
+}
+
+/// `rgba` of a photo without the radial distortion `k` (from `cameras()[i]` of an output made
+/// without `undistorted`). Pixels without a source are transparent.
+#[wasm_bindgen]
+pub fn undistort(rgba: &[u8], width: u32, height: u32, focal: f64, cx: f64, cy: f64, k: f64) -> Result<Vec<u8>, JsValue> {
+    let sensor = Sensor {
+        id: 1,
+        model: "SIMPLE_RADIAL".into(),
+        width,
+        height,
+        params: vec![focal, cx, cy, k],
+        body_from_sensor_qwxyz: [1., 0., 0., 0.],
+        body_from_sensor_xyz: [0.; 3],
+    };
+    pomap_core::undistort::rgba(&sensor, rgba).map_err(to_js_err)
+}
+
+/// Features of one image from [`extract_sift`], ready for `addImage`.
+#[wasm_bindgen]
+pub struct SiftFeatures {
+    inner: sift::SiftFeatures,
+}
+
+#[wasm_bindgen]
+impl SiftFeatures {
+    pub fn keypoints(&self) -> Vec<f32> {
+        self.inner.keypoints.clone()
+    }
+
+    pub fn scores(&self) -> Vec<f32> {
+        self.inner.scores.clone()
+    }
+
+    pub fn descriptors(&self) -> Vec<f32> {
+        self.inner.descriptors.clone()
+    }
+
+    pub fn rgb(&self) -> Vec<u8> {
+        self.inner.rgb.clone()
+    }
+}
+
+/// SIFT features of an RGBA image, for browsers that cannot run LoMa.
+#[wasm_bindgen(js_name = extractSift)]
+pub fn extract_sift(rgba: &[u8], width: u32, height: u32, max_features: u32) -> Result<SiftFeatures, JsValue> {
+    install_hooks();
+    Ok(SiftFeatures { inner: sift::extract(rgba, width, height, max_features as usize).map_err(to_js_err)? })
+}
+
+/// Matches of two images' SIFT descriptors as `addMatches` takes them.
+#[wasm_bindgen(js_name = matchSift)]
+pub fn match_sift(a: &[f32], b: &[f32], ratio: f32) -> Vec<u32> {
+    sift::match_descriptors(a, b, ratio).into_flattened()
+}
+
+/// Bytes of WebAssembly memory in use or kept for reuse; it never shrinks, so this is the peak.
+#[wasm_bindgen(js_name = memoryBytes)]
+pub fn memory_bytes() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::arch::wasm32::memory_size(0) as f64 * 65536.
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.
+    }
+}

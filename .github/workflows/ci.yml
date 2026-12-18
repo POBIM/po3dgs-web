@@ -1,8 +1,7 @@
 name: CI
 
+# Pushes to main are built by the Pages workflow.
 on:
-  push:
-    branches: [main]
   pull_request:
 
 jobs:
@@ -10,29 +9,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain & wasm32 target
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install npm dependencies
-        run: npm ci
-
-      - name: Build splat-wasm and sfm-wasm
-        run: npm run build:wasm
-
-      - name: Typecheck & build web demo
-        run: npm run build:web
+      - uses: ./.github/actions/build-app

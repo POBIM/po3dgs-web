@@ -8,31 +8,46 @@ Open-source **Photo/Video-to-3D Gaussian Splatting** full pipeline in **Rust →
 - **Live WebGPU Studio**: https://pobim.github.io/po3dgs-web/
 - **Repository**: https://github.com/POBIM/po3dgs-web
 
-> **Status: Phase 3 (Full Browser Studio)** — Upload a **video (MP4/MOV/WebM)** or **overlapping photos (JPG/PNG/WebP)** directly in the browser → sharpness-aware frame sampling → non-blocking **Dedicated SfM Web Worker** (`sfm-wasm`: multi-scale SIFT-128 + 5-point RANSAC + Lambda-Twist P3P + Schur LM BA) → automatic **OPFS session cache/resume** → auto GPU presets (`Lite` / `Balanced` / `High`) → live WebGPU 3DGS training (`splat-wasm`) → interactive 3D orbit preview & binary `.ply` / COLMAP `.bin` export.
+Give it a **video** or **overlapping photos** and it does what the PO3DGS desktop app does, in the browser:
+
+1. **Frames**: reads the video with WebCodecs and keeps the sharpest frame of each third of a second.
+2. **Cameras**: finds and matches features with the LoMa networks on WebGPU, then places the cameras with POMap compiled to WebAssembly. Focal length and lens distortion are worked out from the photos. Browsers that cannot run LoMa use SIFT, which finds fewer matches.
+3. **Training**: trains the splats on WebGPU with a live preview.
+4. **Result**: look around in 3D, compare with the photos, and export `.ply` or COLMAP `.bin`.
 
 ## Architecture
 
 ```text
 po3dgs-web/
 ├── crates/
-│   ├── sfm-core/       # Pure-Rust SfM (SIFT-128, POMap 5-point solver, Lambda-Twist P3P, Schur BA)
-│   ├── sfm-wasm/       # wasm-bindgen bindings (~460 KB gzipped) for in-browser SfM
+│   ├── pomap-core/     # POMap's camera placement without files, GPU or threads; SIFT fallback
+│   ├── pomap-wasm/     # wasm-bindgen bindings of pomap-core
 │   ├── splat-core/     # Cross-platform Burn + CubeCL + wgpu 3DGS trainer (native & wasm32)
 │   └── splat-wasm/     # wasm-bindgen bindings exposing async WebGPU trainer API
 ├── packages/
-│   └── sdk/            # TypeScript SDK (@po3dgs/web-sdk) combining sfm-wasm + splat-wasm
+│   └── sdk/            # TypeScript SDK (@po3dgs/web-sdk): video frames, LoMa, cameras, training
 ├── apps/
-│   └── web-demo/       # Interactive WebGPU Studio (Upload Photos -> SfM -> Train -> Orbit -> .ply)
+│   └── web-demo/       # The studio: a Next.js app exported as static files, with no server
+├── scripts/            # Build steps: WASM packages and LoMa models
+├── tools/              # Benchmarks and the LoMa model converter
 └── docs/
     ├── LICENSING.md    # File-level MIT / Apache-2.0 scope
-    ├── ORIGINS.json    # Upstream POSplats / Brush provenance
+    ├── ORIGINS.json    # Upstream POSplats / Brush / POMap provenance
+    ├── LICENSE-loma.txt
     └── LICENSE-lambda-twist.txt
 ```
 
-### Roadmap
-- [x] **MVP 1**: `splat-core` + `splat-wasm` (WebGPU 3DGS training, COLMAP `.bin`/`.txt` loader, synthetic 3D scene, orbit preview, `.ply` export)
-- [x] **Phase 2**: `sfm-core` + `sfm-wasm` (in-browser SIFT-128 + 5-point + P3P + Schur BA from raw photos → COLMAP `.bin` → WebGPU 3DGS training, plus pluggable `reconstructFromExternalFeatures` API for `onnxruntime-web` LoMa/XFeat/LightGlue)
-- [x] **Phase 3**: Dedicated SfM Web Worker + cancellation, sharpness-aware video frame extraction (MP4/MOV/WebM), OPFS session cache/resume, auto WebGPU device profiles (`Lite`/`Balanced`/`High`), and pluggable `FeatureMatcherFrontend` / `MaskFrontend` interfaces for `onnxruntime-web`
+### Training engine
+
+`splat-core` runs the trainer of the PO3DGS desktop app (POSplats, policy v8): the same growth and refinement, learned exposure, camera pose refinement, fisheye ray response, saturation stop and Compact Sharp. `TrainConfig` takes the desktop's settings and plans a run the same way.
+
+Training needs 10 storage buffers per shader, which Chrome and Edge offer on desktop GPUs; `initWebGpu()` explains it when a browser has fewer. Subgroups are used when the browser has them and make training faster. Not in the browser version yet: checkpoints, and reading photos on demand, so every photo has to fit in memory.
+
+`node tools/browser-bench/run.mjs --scene <COLMAP folder>` trains a scene in headless Chrome and prints speed, splat count and held-out scores; `cargo run --release --example bench_train` does the same natively.
+
+### Camera placement
+
+`pomap-core` is the mapper of the desktop app with the same settings: pair planning, geometric verification, focal length search, a coarse pass over all photos and a second pass with the pairs found around the placed cameras. With the cameras final, up to 16,384 features per photo are matched along the epipolar lines on the GPU and become extra points, as the desktop app does. The mapper runs on one thread, because static hosts such as GitHub Pages cannot send the headers that shared memory needs. Not in the browser version yet: masks for moving people, the desktop's extra dense pairs, and 360 degree cameras.
 
 ## Prerequisites
 
@@ -41,7 +56,8 @@ po3dgs-web/
   rustup target add wasm32-unknown-unknown
   ```
 - [`wasm-pack`](https://rustwasm.github.io/wasm-pack/)
-- Node.js 18+ and npm
+- Node.js 20.9+ and npm
+- Python 3.9+, to convert the LoMa models; without it the app falls back to SIFT
 - A WebGPU-enabled browser (Chrome 113+, Edge 113+, Safari 18+, Firefox Nightly)
 
 ## Quick Start
@@ -50,17 +66,17 @@ po3dgs-web/
 # 1. Install JS/TS workspace dependencies
 npm install
 
-# 2. Build both Rust -> WASM packages (splat-wasm + sfm-wasm)
-npm run build:wasm
-
-# 3. Start the interactive WebGPU studio
+# 2. Start the studio. The first run compiles the Rust packages to WASM and downloads the LoMa
+#    models; later runs only do so again after a change to their sources.
 npm run dev
 ```
 
-Open the local Vite URL in a WebGPU browser:
-1. **Real Photos (Full Pipeline)**: Click **Upload Real Photos (Full Pipeline)…** and pick 5–40 overlapping JPG/PNG/WebP photos of an object or scene → watch in-browser SfM register cameras & triangulate 3D points → click **Start Training** → inspect in **Free Orbit Preview** → **Download `.ply`** (or **Export COLMAP `.bin`**).
-2. **Existing COLMAP Folder**: Click **Load COLMAP Folder…** to skip SfM and train directly.
-3. **Instant Demo**: Click **Synthetic Demo** → **Start Training** to verify WebGPU training with zero files.
+Open http://localhost:3000 in a WebGPU browser:
+1. **Photos or video (full pipeline)**: choose overlapping JPG/PNG/WebP photos or a video, then **Build the model**. The browser places the cameras (SfM) and trains the splats; look around in **Free Orbit** and **Download `.ply`** (or **Export COLMAP `.bin`**).
+2. **Existing COLMAP folder**: **Load COLMAP…** skips SfM and trains directly.
+3. **Instant demo**: **Synthetic Demo** trains a small scene with zero files.
+
+`npm run build` writes the static site to `apps/web-demo/out`. Set `BASE_PATH=/folder` when it is not served from the root of its domain.
 
 ## TypeScript SDK Usage
 
@@ -71,9 +87,10 @@ await initWebGpu();
 
 // Full pipeline: Raw Photos -> In-Browser SfM -> WebGPU 3DGS Trainer
 const { trainer, sfm } = await GaussianTrainer.createFromPhotos(photoFiles, {
-  maxDim: 512,
-  sfmConfig: { max_image_dim: 800, max_features: 1800 },
-  trainConfig: { total_steps: 1000, max_splats: 150_000 },
+  maxDim: 1280,
+  // The folder `npm run build:models` writes. Without it, SIFT is used.
+  sfm: { lomaModelUrl: "/models/loma/" },
+  trainConfig: { iterations: 10_000, max_splats: 500_000 },
   onProgress: (stage, pct) => console.log(`${Math.round(pct * 100)}% ${stage}`),
 });
 
@@ -82,7 +99,8 @@ console.log(
   `${sfm.stats.num_points} points, RMSE ${sfm.stats.mean_reproj_error_px.toFixed(2)} px`
 );
 
-for (let i = 0; i < 1000; i++) {
+// Short settings are raised to what growth needs, and runs stop early once growth saturates.
+while (trainer.stepCount < trainer.totalSteps) {
   await trainer.step();
 }
 
@@ -93,9 +111,10 @@ trainer.dispose();
 ## Licensing & Attribution
 
 This repository is licensed under **`MIT AND Apache-2.0`** to faithfully preserve all upstream licenses:
-- Original `po3dgs-web` code (`crates/sfm-core/src/{features,colmap_export,lib}.rs`, `crates/sfm-wasm`, `crates/splat-wasm`, `packages/sdk`, `apps/web-demo`, and original POSplats modules): **MIT** ([LICENSE](LICENSE))
-- SfM geometry, 5-point solver, incremental mapper, and Schur BA adapted from `POMap`: **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+- Original `po3dgs-web` code (`crates/splat-wasm`, most of `packages/sdk`, `apps/web-demo`, and original POSplats modules): **MIT** ([LICENSE](LICENSE))
+- Camera placement (`crates/pomap-core`, `crates/pomap-wasm`) and the LoMa frontend (`packages/sdk/src/loma`) adapted from `POMap`: **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - GPU kernels, rendering, loss, optimizer, and model modules adapted from POSplats / [Brush](https://github.com/ArthurBrussee/brush): **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+- LoMa models, which the build downloads and converts: **MIT**, with a matcher that builds on LightGlue (**Apache-2.0**) ([docs/LICENSE-loma.txt](docs/LICENSE-loma.txt))
 - P3P solver via `lambda-twist`: **MIT** ([docs/LICENSE-lambda-twist.txt](docs/LICENSE-lambda-twist.txt))
 
 See [NOTICE](NOTICE) and [docs/LICENSING.md](docs/LICENSING.md) for complete attribution and file-level scope.

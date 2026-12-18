@@ -10,8 +10,7 @@ fn end_to_end_smoke_synthetic_train_and_ply_export() {
         let cfg = splat_core::TrainConfig {
             total_steps: 20,
             max_splats: 5_000,
-            sh_degree: 1,
-            refine_every: 100,
+            loss_every: 1,
             ..Default::default()
         };
         let mut trainer = splat_core::WebTrainerCore::create_synthetic(

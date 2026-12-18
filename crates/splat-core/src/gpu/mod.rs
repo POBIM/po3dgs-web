@@ -20,6 +20,8 @@
 #![allow(clippy::should_implement_trait)]
 
 mod host;
+#[cfg(test)]
+pub mod test_helpers;
 use burn_wgpu::CubeBackend;
 pub use host::*;
 

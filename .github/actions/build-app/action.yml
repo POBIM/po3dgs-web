@@ -1,0 +1,60 @@
+name: Build the web app
+description: >
+  Build the static app into apps/web-demo/out. The WASM packages come from the cache unless their
+  Rust sources have changed, and then no Rust toolchain is installed either.
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 22
+        cache: npm
+
+    - name: Install npm dependencies
+      shell: bash
+      run: npm ci
+
+    - name: Key of the Rust sources
+      id: sources
+      shell: bash
+      run: echo "key=$(node scripts/build-wasm.mjs --key)" >> "$GITHUB_OUTPUT"
+
+    - name: Cached WASM packages
+      id: wasm
+      uses: actions/cache@v4
+      with:
+        path: |
+          packages/sdk/pkg
+          packages/sdk/pkg-pomap
+        key: wasm-${{ steps.sources.outputs.key }}
+
+    - name: Key of the LoMa models
+      id: models
+      shell: bash
+      run: echo "key=$(node scripts/build-models.mjs --key)" >> "$GITHUB_OUTPUT"
+
+    - name: Cached LoMa models
+      uses: actions/cache@v4
+      with:
+        path: apps/web-demo/public/models
+        key: loma-${{ steps.models.outputs.key }}
+
+    - name: Install Rust toolchain & wasm32 target
+      if: steps.wasm.outputs.cache-hit != 'true'
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+
+    - name: Cache Cargo artifacts
+      if: steps.wasm.outputs.cache-hit != 'true'
+      uses: Swatinem/rust-cache@v2
+
+    - name: Install wasm-pack
+      if: steps.wasm.outputs.cache-hit != 'true'
+      uses: jetli/wasm-pack-action@v0.4.0
+
+    - name: Build WASM packages, LoMa models and the app
+      shell: bash
+      run: npm run build

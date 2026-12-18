@@ -1,0 +1,31 @@
+[package]
+name = "pomap-core"
+version.workspace = true
+edition.workspace = true
+license = "MIT AND Apache-2.0"
+description = "POMap's Structure-from-Motion back end (pair planning, verification, focal calibration, incremental mapping, coarse-to-fine refinement) without files, GPU or threads."
+
+[features]
+default = []
+# Apple only: solve the reduced camera system with Accelerate's LAPACK, as the desktop app does.
+# For parity runs against desktop models; the portable solver is the product path everywhere.
+accelerate = []
+
+[dependencies]
+anyhow.workspace = true
+half = "2"
+log.workspace = true
+nalgebra.workspace = true
+rayon.workspace = true
+serde = { workspace = true, features = ["std"] }
+# float_roundtrip: a scene saved as JSON must come back bit for bit.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+cv-core.workspace = true
+lambda-twist.workspace = true
+web-time.workspace = true
+
+# cv-core and lambda-twist still pull old getrandom versions, which need the browser source.
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }

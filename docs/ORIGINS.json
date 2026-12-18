@@ -641,5 +641,120 @@
       "checkpoint schema and RNG schedule"
     ],
     "scope": "Fusion/render/loss/scan migration; units_per_meter CLI and Desktop integration are separate."
+  },
+  "pomap": {
+    "upstream": "POMap (POBIM), Apache-2.0",
+    "revision": "f4d9086",
+    "files": [
+      {
+        "file": "crates/pomap-core/src/ba.rs",
+        "source": "POMap/src/ba.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/coarse_to_fine.rs",
+        "source": "POMap/src/coarse_to_fine.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/completion.rs",
+        "source": "POMap/src/completion.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/consistency.rs",
+        "source": "POMap/src/consistency.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/features.rs",
+        "source": "POMap/src/features.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/five_point.rs",
+        "source": "POMap/src/five_point.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/focal.rs",
+        "source": "POMap/src/focal.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/geometry.rs",
+        "source": "POMap/src/geometry.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/guided.rs",
+        "source": "POMap/src/guided.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/mapper.rs",
+        "source": "POMap/src/mapper.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/matching.rs",
+        "source": "POMap/src/matching.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/model.rs",
+        "source": "POMap/src/model.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/orientation.rs",
+        "source": "POMap/src/orientation.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/pair_graph.rs",
+        "source": "POMap/src/pair_graph.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/pinhole_ba.rs",
+        "source": "POMap/src/pinhole_ba.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/retrieval.rs",
+        "source": "POMap/src/retrieval.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/scene.rs",
+        "source": "POMap/src/scene.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/colmap.rs",
+        "source": "POMap/src/export.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/session.rs",
+        "source": "POMap/src/pipeline.rs, src/loma.rs, src/coarse_to_fine.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/undistort.rs",
+        "source": "POMap/src/undistort.rs, src/projection.rs"
+      },
+      {
+        "file": "crates/pomap-core/tests/ba.rs",
+        "source": "POMap/tests/ba.rs"
+      },
+      {
+        "file": "crates/pomap-core/tests/geometry.rs",
+        "source": "POMap/tests/geometry.rs"
+      },
+      {
+        "file": "crates/pomap-core/tests/mapper.rs",
+        "source": "POMap/tests/mapper.rs"
+      },
+      {
+        "file": "crates/pomap-core/tests/pinhole_calibration.rs",
+        "source": "POMap/tests/pinhole_calibration.rs"
+      },
+      {
+        "file": "packages/sdk/src/loma/",
+        "source": "POMap/src/loma.rs"
+      },
+      {
+        "file": "packages/sdk/src/sfm/guided.ts",
+        "source": "POMap/shaders/guided_loma.wgsl, src/guided.rs"
+      },
+      {
+        "file": "tools/loma-bench/convert.py",
+        "source": "POMap/scripts/prepare_loma_coreml.py, POMap/scripts/build_loma_coreml_program.py"
+      }
+    ],
+    "modifications": "File access, GPU code and 360 degree cameras removed; inputs and outputs are arrays. Numeric settings are unchanged."
   }
 }

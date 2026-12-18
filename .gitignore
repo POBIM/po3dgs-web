@@ -2,6 +2,12 @@
 **/node_modules
 **/dist
 **/pkg
-**/pkg-sfm
+**/pkg-pomap
+/apps/*/.next
+/apps/*/out
+/apps/web-demo/public/models
+/.cache
+next-env.d.ts
+*.tsbuildinfo
 .DS_Store
 *.log

@@ -1,6 +1,6 @@
 //! End-to-end test of the FULL Photo-to-3DGS pipeline:
 //! Raw encoded PNG photos (ZERO known camera poses) ->
-//!   `sfm_core::reconstruct_from_images` (SIFT-128 + 5-point RANSAC + P3P + Schur BA) ->
+//!   `pomap_core::{sift, Session}` (the browser's fallback without LoMa) ->
 //!   COLMAP binary bundle ->
 //!   `splat_core::parse_colmap_memory` ->
 //!   `splat_core::WebTrainerCore` (GPU 3DGS training steps + preview + `.ply` export).
@@ -10,7 +10,7 @@
 fn full_pipeline_raw_photos_to_sfm_to_3dgs_training() {
     use glam::{Mat3, Quat, Vec3};
     use image::{ImageFormat, Rgb, RgbImage};
-    use sfm_core::{RawImageInput, SfmConfig, reconstruct_from_images};
+    use pomap_core::{ImageInput, Options, Session, colmap::Lens, sift};
     use splat_core::dataset::{ColmapBytes, parse_colmap_memory};
     use splat_core::{TrainConfig, WebTrainerCore};
     use std::collections::HashMap;
@@ -162,58 +162,59 @@ fn full_pipeline_raw_photos_to_sfm_to_3dgs_training() {
             .expect("encode png");
         let name = format!("photo_{vi:02}.png");
         image_map.insert(name.clone(), png_bytes.clone());
-        raw_inputs.push(RawImageInput {
-            name,
-            bytes: png_bytes,
-            focal_px: None, // Unknown focal length — SfM estimates/uses prior automatically!
-        });
+        raw_inputs.push((name, image::DynamicImage::ImageRgb8(img).to_rgba8()));
     }
 
-    // 2. Run pure-Rust SfM strictly from raw PNG bytes!
-    let sfm_cfg = SfmConfig {
-        max_image_dim: 320,
-        max_features: 1200,
-        ..Default::default()
+    // 2. Features, matches and mapping, with the focal length unknown.
+    let mut session = Session::new(Options { feature_long_side: w, ..Default::default() }).unwrap();
+    let mut descriptors = Vec::new();
+    for (name, rgba) in &raw_inputs {
+        let f = sift::extract(rgba, w, h, 1200).unwrap();
+        session
+            .add_image(&ImageInput {
+                name,
+                width: w,
+                height: h,
+                focal_px: None,
+                keypoints: &f.keypoints,
+                scores: &f.scores,
+                descriptors: &f.descriptors,
+                rgb: &f.rgb,
+            })
+            .unwrap();
+        descriptors.push(f.descriptors);
+    }
+    let matched = |session: &mut Session, pairs: Vec<[usize; 2]>| {
+        for [a, b] in pairs {
+            let matches = sift::match_descriptors(&descriptors[a], &descriptors[b], 0.8);
+            let confidence = vec![1.; matches.len()];
+            session.add_matches(a, b, matches.as_flattened(), &confidence).unwrap();
+        }
     };
-    let sfm = reconstruct_from_images(&raw_inputs, &sfm_cfg, |stage, p| {
-        eprintln!("[SfM {:3.0}%] {stage}", p * 100.0);
-    })
-    .expect("SfM reconstruction from raw photos failed");
-
-    eprintln!(
-        "SfM finished: {}/{} cameras registered, {} 3D points, RMSE {:.3} px in {:.1} ms",
-        sfm.stats.registered_images,
-        sfm.stats.total_images,
-        sfm.stats.num_points,
-        sfm.stats.mean_reproj_error_px,
-        sfm.stats.elapsed_ms,
-    );
-    assert!(
-        sfm.stats.registered_images >= 6,
-        "Expected at least 6/8 views registered, got {}",
-        sfm.stats.registered_images
-    );
-    assert!(
-        sfm.stats.num_points >= 40,
-        "Expected >= 40 triangulated 3D points, got {}",
-        sfm.stats.num_points
-    );
-    assert!(
-        sfm.stats.mean_reproj_error_px < 3.0,
-        "Reprojection error too high: {:.3} px",
-        sfm.stats.mean_reproj_error_px
-    );
+    let pairs = session.plan_pairs().unwrap();
+    matched(&mut session, pairs);
+    session.reconstruct(|_| true).expect("first pass failed");
+    let pairs = session.plan_fine_pairs().unwrap();
+    matched(&mut session, pairs);
+    session.refine(|_| true).expect("second pass failed");
+    let stats = serde_json::to_value(session.stats().unwrap()).unwrap();
+    eprintln!("SfM finished: {stats:#}");
+    assert!(stats["registered_images"].as_u64().unwrap() >= 6, "{stats:#}");
+    assert!(stats["num_points"].as_u64().unwrap() >= 40, "{stats:#}");
+    assert!(stats["mean_reproj_error_px"].as_f64().unwrap() < 3., "{stats:#}");
+    let colmap = session.export(Lens::Undistorted).unwrap();
 
     // 3. Hand reconstructed COLMAP binary bundle + raw PNG photos directly into GPU 3DGS trainer!
     let dataset = parse_colmap_memory(
         ColmapBytes {
-            cameras: &sfm.colmap.cameras_bin,
+            cameras: &colmap.cameras,
             cameras_is_text: false,
-            images: &sfm.colmap.images_bin,
+            images: &colmap.images,
             images_is_text: false,
-            points3d: &sfm.colmap.points3d_bin,
+            points3d: &colmap.points3d,
             points3d_is_text: false,
             image_files: &image_map,
+            mask_files: &HashMap::new(),
             max_dim: 160,
         },
         50_000,
@@ -225,21 +226,20 @@ fn full_pipeline_raw_photos_to_sfm_to_3dgs_training() {
         let train_cfg = TrainConfig {
             total_steps: 30,
             max_splats: 10_000,
-            sh_degree: 1,
-            refine_every: 100,
+            loss_every: 1,
             ..Default::default()
         };
         let mut trainer =
             WebTrainerCore::from_dataset(ctx.device, dataset, train_cfg).expect("trainer init");
 
-        let s1 = trainer.step().await.expect("step 1");
-        let mut last = s1.clone();
+        let mut last = trainer.step().await.expect("step 1");
+        let first_loss = last.loss;
         for _ in 0..14 {
             last = trainer.step().await.expect("train step");
         }
         eprintln!(
             "3DGS training from SfM output: step 1 loss={:.4} -> step {} loss={:.4} ({} splats)",
-            s1.loss, last.step, last.loss, last.num_splats
+            first_loss, last.step, last.loss, last.num_splats
         );
         assert!(last.loss.is_finite());
 

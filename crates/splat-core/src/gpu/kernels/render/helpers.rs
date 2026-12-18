@@ -232,29 +232,6 @@ pub fn count_contributing_tiles(
     num_tiles_hit
 }
 
-/// Unmasked tile contribution count (avoids binding `active_tiles` on WebGPU).
-#[cube]
-pub fn count_contributing_tiles_unmasked(
-    bb: TileBbox,
-    xy_x: f32,
-    xy_y: f32,
-    conic: Sym2,
-    power_threshold: f32,
-) -> u32 {
-    let bb_w = bb.max_x - bb.min_x;
-    let num_tiles_bbox = (bb.max_y - bb.min_y) * bb_w;
-    let mut num_tiles_hit = 0u32;
-    for tile_idx in 0u32..num_tiles_bbox {
-        let tx = (tile_idx % bb_w) + bb.min_x;
-        let ty = (tile_idx / bb_w) + bb.min_y;
-        let rect = tile_rect(tx, ty);
-        if will_primitive_contribute(rect, xy_x, xy_y, conic, power_threshold) {
-            num_tiles_hit += 1u32;
-        }
-    }
-    num_tiles_hit
-}
-
 /// Conservative tile-vs-gaussian intersection test (StopThePop).
 #[cube]
 pub fn will_primitive_contribute(
