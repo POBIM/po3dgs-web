@@ -251,6 +251,12 @@ impl WebTrainerCore {
         crate::storage::ply::export_ply_bytes(splats, self.step_count(), self.session.options.total_steps).await
     }
 
+    /// The splats packed for a viewer, see [`crate::storage::cloud`]. They are copied on the GPU
+    /// before this returns, so training may go on while the future waits for the bytes.
+    pub fn splat_cloud(&self) -> Result<impl Future<Output = Result<impl std::ops::Deref<Target = [u8]> + use<>>> + use<>> {
+        Ok(crate::storage::cloud::read(self.session.splats()?))
+    }
+
     /// Mean opacity summary (useful for UI diagnostics).
     pub async fn mean_opacity(&self) -> Result<f32> {
         let op = sigmoid(self.session.splats()?.raw_opacities.val())

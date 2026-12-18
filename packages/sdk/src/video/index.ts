@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import type { ExtractRequest, ExtractResponse } from "./extract.worker";
 import { extractBySeeking } from "./seek";
+import { workerName } from "../resources/names";
 
 export interface VideoExtractOptions {
   /** Photos per second of video (default 3, like the desktop app). */
@@ -35,7 +36,7 @@ function extractInWorker(
   signal?: AbortSignal
 ): Promise<Extracted | null> {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./extract.worker.ts", import.meta.url), { type: "module" });
+    const worker = new Worker(new URL("./extract.worker.ts", import.meta.url), { type: "module", name: workerName("video") });
     const abort = () => settle(() => reject(signal?.reason));
     const settle = (act: () => void) => {
       signal?.removeEventListener("abort", abort);

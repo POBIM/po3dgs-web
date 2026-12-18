@@ -3,6 +3,7 @@
  * Decode every frame of a clip once with WebCodecs, keep the sharpest of each slot, and
  * write those as JPEG photos. Runs in its own worker so the page stays responsive.
  */
+import "../resources/probe";
 import type { Mp4Video } from "./mp4";
 import { readMp4Video } from "./mp4";
 import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, type Picked } from "./select";

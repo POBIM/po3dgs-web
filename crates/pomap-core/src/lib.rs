@@ -41,6 +41,7 @@ pub mod scene;
 pub mod colmap;
 pub mod session;
 pub mod sift;
+pub mod snapshot;
 pub mod undistort;
 
 pub use session::{ImageInput, Options, Session};

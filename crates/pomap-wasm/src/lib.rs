@@ -4,13 +4,14 @@
 //! The calls block until they are done. `onProgress(stage, fraction, detail)` runs meanwhile;
 //! returning `false` from it stops the call.
 
-use js_sys::{Function, Uint8Array};
+use js_sys::{Array, Float32Array, Function, Object, Reflect, Uint8Array, Uint32Array};
 use pomap_core::{
     ImageInput, Options, Session,
     colmap::{self, Lens},
     scene::Sensor,
     session::Progress,
     sift,
+    snapshot::Snapshot,
 };
 use serde::Serialize;
 use std::sync::Once;
@@ -61,6 +62,24 @@ fn reporter(on_progress: Option<Function>) -> impl FnMut(Progress) -> bool + 'st
     }
 }
 
+/// The snapshot as a plain object whose arrays are JavaScript's own, so that they can be transferred.
+fn map_object(map: &Snapshot) -> Object {
+    let object = Object::new();
+    let up = map.up.map_or(JsValue::NULL, |up| Array::from_iter(up.map(JsValue::from_f64)).into());
+    for (name, value) in [
+        ("photos", Uint32Array::from(map.photos.as_slice()).into()),
+        ("poses", Float32Array::from(map.poses.as_slice()).into()),
+        ("fov", Float32Array::from(map.fov.as_slice()).into()),
+        ("points", Float32Array::from(map.points.as_slice()).into()),
+        ("colors", Uint8Array::from(map.colors.as_slice()).into()),
+        ("up", up),
+    ] {
+        // A new plain object takes any property.
+        let _ = Reflect::set(&object, &JsValue::from_str(name), &value);
+    }
+    object
+}
+
 /// One reconstruction. Call in this order: `addImage` for every photo, `planPairs`, `addMatches`
 /// for every planned pair, `reconstruct`, `planFinePairs`, `addMatches` for those, `refine`,
 /// `output`. Then `free()`. For many more points, `addDenseKeypoints` for every photo and, after
@@ -82,6 +101,17 @@ impl PomapSession {
             _ => Options::default(),
         };
         Ok(Self { inner: Session::new(options).map_err(to_js_err)? })
+    }
+
+    /// Calls `listener` with `{photos, poses, fov, points, colors, up}` while `reconstruct` and
+    /// `refine` run, about once a second, and at the end of those two and of `complete`. The arrays
+    /// are described at `pomap_core::snapshot::Snapshot` and belong to the listener, which must not
+    /// call this session. An exception in it is ignored.
+    #[wasm_bindgen(js_name = onMap)]
+    pub fn on_map(&mut self, listener: Function) {
+        self.inner.on_map(move |map| {
+            let _ = listener.call1(&JsValue::NULL, &map_object(&map));
+        });
     }
 
     /// Adds the next photo in capture order and returns its index.
@@ -118,6 +148,21 @@ impl PomapSession {
     #[wasm_bindgen(js_name = addMatches)]
     pub fn add_matches(&mut self, a: u32, b: u32, matches: &[u32], confidence: &[f32]) -> Result<u32, JsValue> {
         self.inner.add_matches(a as usize, b as usize, matches, confidence).map(|n| n as u32).map_err(to_js_err)
+    }
+
+    /// Matches, verified matches and 1 or 0 for a valid pair, of a pair that `addMatches` or
+    /// `addCompletionMatches` took.
+    #[wasm_bindgen(js_name = pairCounts)]
+    pub fn pair_counts(&self, a: u32, b: u32) -> Result<Vec<u32>, JsValue> {
+        let counts = self.inner.pair_counts(a as usize, b as usize).map_err(to_js_err)?;
+        Ok(vec![counts.matches as u32, counts.inliers as u32, counts.valid.into()])
+    }
+
+    /// Up to 48 verified matches of such a pair, spread over the photo: xa, ya, xb, yb each, from 0
+    /// to 1 of the photo.
+    #[wasm_bindgen(js_name = pairSample)]
+    pub fn pair_sample(&self, a: u32, b: u32) -> Result<Vec<f32>, JsValue> {
+        self.inner.pair_sample(a as usize, b as usize).map_err(to_js_err)
     }
 
     /// First pass.

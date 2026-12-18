@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: MIT
+/// <reference types="@webgpu/types" />
+/**
+ * The WASM trainer behind calls that can be sent to another thread. It runs in `trainer.worker.ts`,
+ * or on the page itself where workers have no WebGPU.
+ */
+import initSplatWasm, { initWebGpu, runSmokeTest, WebTrainer } from "../../pkg/splat_wasm.js";
+import type { AdapterSummary, Evaluation, StepStats, TrainPlan } from "../types";
+import type { SplatCloud } from "../viewer/types";
+
+/** A file of a COLMAP model. Files of the user are read here, not on the page. */
+export interface ModelFile {
+  data: Blob | Uint8Array;
+  isText: boolean;
+}
+
+/** What the page has to know about a trainer without asking for it. */
+export interface Model {
+  views: Array<{ width: number; height: number }>;
+  plan: TrainPlan;
+  step: number;
+  total: number;
+  splats: number;
+}
+
+/** While it trains by itself, a trainer reports its steps this often. */
+const BATCH_MS = 100;
+
+/** Lets waiting messages in. Timers would wait at least 4 ms. */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
+const bytesOf = async (data: Blob | Uint8Array) =>
+  data instanceof Uint8Array ? data : new Uint8Array(await data.arrayBuffer());
+
+export class TrainerEngine {
+  private trainer: WebTrainer | null = null;
+  private files: Record<"photo" | "mask", { names: string[]; data: Array<Blob | Uint8Array> }> = {
+    photo: { names: [], data: [] },
+    mask: { names: [], data: [] },
+  };
+  /** The call that was made last: the WASM trainer can only do one thing at a time. */
+  private last: Promise<unknown> = Promise.resolve();
+  private stopped = false;
+  private readonly onSteps: (steps: StepStats[]) => void;
+
+  constructor(onSteps: (steps: StepStats[]) => void) {
+    this.onSteps = onSteps;
+  }
+
+  /** Load the WASM module. False when this thread finds no GPU. */
+  async load(): Promise<boolean> {
+    await initSplatWasm();
+    return Boolean(await navigator.gpu?.requestAdapter().catch(() => null));
+  }
+
+  async adapter(): Promise<AdapterSummary> {
+    return (await initWebGpu()) as AdapterSummary;
+  }
+
+  smokeTest(): Promise<void> {
+    return runSmokeTest();
+  }
+
+  async createSynthetic(views: number, width: number, height: number, config?: string): Promise<Model> {
+    return this.opened(await WebTrainer.createSynthetic(views, width, height, config));
+  }
+
+  /** Hand over a photo or mask for `createFromColmap`, one at a time so that the page never copies many at once. */
+  addFile(kind: "photo" | "mask", name: string, data: Blob | Uint8Array): void {
+    this.files[kind].names.push(name);
+    this.files[kind].data.push(data);
+  }
+
+  async createFromColmap(
+    cameras: ModelFile,
+    images: ModelFile,
+    points: ModelFile,
+    maxDim: number,
+    config?: string
+  ): Promise<Model> {
+    const { photo, mask } = this.files;
+    const read = (data: Array<Blob | Uint8Array>) => Promise.all(data.map(bytesOf));
+    const [model, photos, masks] = await Promise.all([
+      read([cameras.data, images.data, points.data]),
+      read(photo.data),
+      read(mask.data),
+    ]);
+    photo.data = mask.data = [];
+    return this.opened(
+      await WebTrainer.createFromColmap(
+        model[0],
+        cameras.isText,
+        model[1],
+        images.isText,
+        model[2],
+        points.isText,
+        photo.names,
+        photos,
+        maxDim,
+        config,
+        mask.names,
+        masks
+      )
+    );
+  }
+
+  private opened(trainer: WebTrainer): Model {
+    this.trainer = trainer;
+    return {
+      views: Array.from({ length: trainer.numViews() }, (_, i) => ({
+        width: trainer.viewWidth(i),
+        height: trainer.viewHeight(i),
+      })),
+      plan: trainer.plan() as TrainPlan,
+      step: trainer.stepCount(),
+      total: trainer.totalSteps(),
+      splats: trainer.numSplats(),
+    };
+  }
+
+  /** Runs `work` once every earlier call is done. */
+  private next<T>(work: (trainer: WebTrainer) => T | Promise<T>): Promise<T> {
+    const run = this.last.then(() => {
+      if (!this.trainer) throw new Error("There is no model to train.");
+      return work(this.trainer);
+    });
+    this.last = run.catch(() => undefined);
+    return run;
+  }
+
+  step(): Promise<StepStats> {
+    return this.next((t) => t.step() as Promise<StepStats>);
+  }
+
+  /** Trains by itself and reports the steps in batches. Other calls run between two steps. */
+  async train(steps: number): Promise<void> {
+    this.stopped = false;
+    let batch: StepStats[] = [];
+    let sent = performance.now();
+    const send = () => {
+      if (batch.length > 0) this.onSteps(batch);
+      batch = [];
+      sent = performance.now();
+    };
+    let ended = await this.next((t) => t.stepCount() >= t.totalSteps());
+    try {
+      for (let done = 0; done < steps && !ended && !this.stopped; done++) {
+        const stats = await this.step();
+        batch.push(stats);
+        if (performance.now() - sent >= BATCH_MS) send();
+        ended = stats.step >= stats.total;
+        await nextTask();
+      }
+    } finally {
+      send();
+    }
+  }
+
+  /** Ends `train` after the step it is at. */
+  stop(): void {
+    this.stopped = true;
+  }
+
+  evaluate(): Promise<Evaluation> {
+    return this.next((t) => t.evaluate() as Promise<Evaluation>);
+  }
+
+  photo(view: number): Promise<Uint8Array> {
+    return this.next((t) => t.viewGroundTruthRgba(view));
+  }
+
+  renderView(view: number): Promise<Uint8Array> {
+    return this.next((t) => t.renderViewRgba(view));
+  }
+
+  renderOrbit(yaw: number, pitch: number, radius: number, width: number, height: number): Promise<Uint8Array> {
+    return this.next((t) => t.renderOrbitRgba(yaw, pitch, radius, width, height));
+  }
+
+  async splatCloud(): Promise<SplatCloud | null> {
+    // The trainer copies the splats on the GPU at once, so the next step does not wait for the bytes:
+    // inside an object, their promise does not hold up the queue.
+    const { step, bytes } = await this.next((t: WebTrainer & { splatCloud?: () => Promise<Uint8Array> }) => ({
+      step: t.stepCount(),
+      bytes: t.splatCloud?.(),
+    }));
+    const data = await bytes;
+    return data ? { count: data.length / 32, step, data } : null;
+  }
+
+  exportPly(): Promise<Uint8Array> {
+    return this.next((t) => t.exportPly());
+  }
+
+  dispose(): void {
+    this.stopped = true;
+    void this.next((t) => {
+      this.trainer = null;
+      t.free();
+    }).catch(() => undefined);
+  }
+}
+
+/** The calls a link can send. */
+export type TrainerCall = Exclude<keyof TrainerEngine, "dispose">;
+export type CallArgs<K extends TrainerCall> = Parameters<TrainerEngine[K]>;
+export type CallResult<K extends TrainerCall> = Awaited<ReturnType<TrainerEngine[K]>>;
+
+export interface CallMessage<K extends TrainerCall = TrainerCall> {
+  id: number;
+  call: K;
+  args: CallArgs<K>;
+}
+
+export type TrainerMessage =
+  | { id: number; result: unknown }
+  | { id: number; error: unknown }
+  | { steps: StepStats[] };

@@ -1,6 +1,7 @@
-import type { CameraPoseExport, SfmReconstruction, SfmStats } from "./types";
-
-const CACHE_DIR = "po3dgs-web-session-v2";
+// SPDX-License-Identifier: MIT
+/** Saves a session the way the app did before there were projects, to test that the store takes it over. */
+import { SESSION_DIR as CACHE_DIR } from "../src/projects/session";
+import type { CameraPoseExport, SfmReconstruction, SfmStats } from "../src/types";
 
 export interface CachedSessionMeta {
   savedAtIso: string;

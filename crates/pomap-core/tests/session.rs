@@ -306,6 +306,90 @@ fn completed(near: bool) {
     session.export(Lens::Undistorted).unwrap();
 }
 
+/// Someone who watches sees the cameras grow into the result, which is the same bytes as alone.
+#[test]
+fn a_live_view_ends_with_the_result_and_changes_nothing() {
+    let _shared = STOPPING.read().unwrap_or_else(|e| e.into_inner());
+    let c = capture();
+    let maps = Rc::new(RefCell::new(Vec::new()));
+    let run = |watched: bool| {
+        let mut session = Session::new(Options::default()).unwrap();
+        if watched {
+            let sink = maps.clone();
+            session.on_map(move |map| sink.borrow_mut().push(map));
+        }
+        for (i, view) in c.views.iter().enumerate() {
+            add(&mut session, i, view, None).unwrap();
+            let keypoints: Vec<f32> = view.iter().flat_map(|(_, p)| p.map(|v| v as f32)).collect();
+            session.add_dense_keypoints(i, &keypoints, &vec![100; view.len() * 3]).unwrap();
+        }
+        let look = |session: &Session, a: usize, b: usize, given: usize| {
+            if !watched {
+                return;
+            }
+            let counts = session.pair_counts(a, b).unwrap();
+            assert_eq!(counts.matches, given);
+            assert!(counts.inliers <= counts.matches && (!counts.valid || counts.inliers > 0), "{counts:?}");
+            // Every pair of pixels shown is one point seen by both photos.
+            let sample = session.pair_sample(a, b).unwrap();
+            assert_eq!(sample.len(), 4 * counts.inliers.min(48));
+            let seen = |image: usize, x: f32, y: f32| -> Option<usize> {
+                let near = |p: &[f64; 2]| (p[0] - f64::from(x) * 1080.).hypot(p[1] - f64::from(y) * 1920.) < 0.01;
+                c.views[image].iter().find(|(_, p)| near(p)).map(|(id, _)| *id)
+            };
+            for m in sample.chunks(4) {
+                let point = seen(a, m[0], m[1]);
+                assert!(point.is_some() && point == seen(b, m[2], m[3]), "{m:?}");
+            }
+        };
+        let pairs = session.plan_pairs().unwrap();
+        assert!(session.pair_counts(0, 1).is_err(), "no matches yet");
+        for &[a, b] in &pairs {
+            feed(&mut session, &c, &[[a, b]]);
+            look(&session, a, b, matches(&c.views[a], &c.views[b]).1.len());
+        }
+        session.reconstruct(quiet).unwrap();
+        for [a, b] in session.plan_fine_pairs().unwrap() {
+            feed(&mut session, &c, &[[a, b]]);
+            look(&session, a, b, matches(&c.views[a], &c.views[b]).1.len());
+        }
+        session.refine(quiet).unwrap();
+        for [a, b] in session.plan_completion().unwrap() {
+            let (m, _) = matches(&c.views[a], &c.views[b]);
+            let n = m.len() / 2;
+            // The near search finds the first half, the one along the line all but the first.
+            session.add_completion_matches(a, b, &m[..n / 2 * 2], &vec![0.1; n / 2], true).unwrap();
+            session.add_completion_matches(a, b, &m[2.min(m.len())..], &vec![0.1; n.saturating_sub(1)], false).unwrap();
+            look(&session, a, b, n - usize::from(n == 1));
+        }
+        session.complete().unwrap();
+        session
+    };
+    let alone = run(false).export(Lens::Original).unwrap();
+    assert!(maps.borrow().is_empty());
+    let session = run(true);
+    let b = session.export(Lens::Original).unwrap();
+    assert!((b.cameras, b.images, b.points3d) == (alone.cameras, alone.images, alone.points3d), "the same bytes");
+
+    let maps = maps.borrow();
+    assert!(maps.len() >= 4, "one when the cameras start to come and one after each of three steps, not {}", maps.len());
+    assert!((2..CAMERAS).contains(&maps[0].photos.len()), "the first comes early: {:?}", maps[0].photos);
+    for map in maps.iter() {
+        let (cameras, points) = (map.photos.len(), map.points.len() / 3);
+        assert_eq!((map.poses.len(), map.fov.len(), map.colors.len()), (7 * cameras, 2 * cameras, 3 * points));
+        assert!(points >= 30 && map.points.iter().chain(&map.poses).all(|v| v.is_finite()));
+    }
+    let last = maps.last().unwrap();
+    assert_eq!(last.photos, (0..CAMERAS as u32).collect::<Vec<_>>());
+    assert_eq!(last.points.len(), 3 * session.stats().unwrap().num_points);
+    assert_eq!(last.up, session.stats().unwrap().orientation.unwrap().up);
+    for (camera, pose) in session.cameras(Lens::Original).unwrap().iter().zip(last.poses.chunks(7)) {
+        let [w, x, y, z] = camera.qwxyz;
+        let expected = [camera.center[0], camera.center[1], camera.center[2], -x, -y, -z, w].map(|v| v as f32);
+        assert_eq!(pose, expected, "camera to world is the inverse of COLMAP's rotation");
+    }
+}
+
 #[test]
 fn features_and_matches_may_come_in_any_order_and_bad_ones_are_dropped() {
     let _shared = STOPPING.read().unwrap_or_else(|e| e.into_inner());

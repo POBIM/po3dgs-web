@@ -34,6 +34,9 @@ export function savePrefs(prefs: StoredPrefs): void {
 
 let current: ThemeChoice = "system";
 
+/** Whether the page is dark now. */
+export const isDark = (): boolean => document.documentElement.dataset.theme === "dark";
+
 export function applyTheme(choice: ThemeChoice): void {
   current = choice;
   const dark = choice === "dark" || (choice === "system" && matchMedia("(prefers-color-scheme: dark)").matches);

@@ -2,6 +2,11 @@ import type { Metadata } from "next";
 import { Sarabun } from "next/font/google";
 import type { ReactNode } from "react";
 import "./globals.css";
+import "./styles/process.css";
+import "./styles/projects.css";
+import "./styles/report.css";
+import "./styles/resources.css";
+import "./styles/viewer.css";
 
 // Downloaded at build time and served with the app: visitors make no request to Google.
 const sarabun = Sarabun({ subsets: ["latin", "thai"], weight: ["400", "600", "700"], variable: "--font-sarabun" });
