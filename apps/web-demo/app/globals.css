@@ -1906,3 +1906,9 @@ a.btn-subtle {
     grid-template-columns: 1fr;
   }
 }
+
+@media (max-width: 480px) {
+  .app-name {
+    display: none;
+  }
+}
