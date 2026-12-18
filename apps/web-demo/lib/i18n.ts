@@ -179,6 +179,10 @@ const STRINGS = {
     "จัดกล้องสำเร็จ: {0}/{1} กล้อง · {2} จุด · RMSE {3} px ({4} วิ)",
     "SfM OK: {0}/{1} cams · {2} pts · RMSE {3} px ({4}s)",
   ],
+  "process.low_coverage": [
+    "หาตำแหน่งกล้องไม่ได้ {0} จาก {1} ภาพ โมเดลจะมีเฉพาะส่วนที่วางกล้องได้ ลองถ่ายให้ภาพซ้อนทับกันมากขึ้นและเดินช้าลง",
+    "{0} of {1} photos found no place, so the model only covers the rest. Photos that overlap more, taken while moving slowly, work better.",
+  ],
   "process.export_colmap": ["ส่งออก COLMAP .bin", "Export COLMAP .bin"],
   "process.loss_chart": ["กราฟค่า Loss ระหว่างเทรน", "Training loss"],
   "process.loss_empty": [

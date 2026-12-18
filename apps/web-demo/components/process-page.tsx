@@ -4,6 +4,9 @@ import { studio, type JobLifecycle } from "../lib/session";
 import { useStudio, useT } from "../lib/use-studio";
 import { Viewer } from "./viewer";
 
+/** Share of photos that need a place; the desktop app stops below it. */
+const MIN_COVERAGE = 0.95;
+
 type StageStatus = "pending" | "active" | "done" | "failed";
 
 /** Share of the reconstruction's progress that goes into reading photos and video frames. */
@@ -198,6 +201,11 @@ function Stages() {
           </div>
         )}
       </div>
+      {sfm && sfm.stats.registered_images < MIN_COVERAGE * sfm.stats.total_images && (
+        <div className="card card-compact coverage-warning" role="alert">
+          {t("process.low_coverage", sfm.stats.total_images - sfm.stats.registered_images, sfm.stats.total_images)}
+        </div>
+      )}
       {lifecycle === "sfm" && (
         <div className="card card-compact sfm-progress-card">
           <div className="sfm-progress-head">
