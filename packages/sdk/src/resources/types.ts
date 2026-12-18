@@ -16,13 +16,16 @@ export interface ResourceSample {
     pressure: "nominal" | "fair" | "serious" | "critical" | null;
   };
   gpu: {
-    /** Share of the time since the last sample in which the GPU worked for this app, 0 to 1. */
+    /**
+     * Share of the time since the last sample in which the GPU had work of this app waiting or
+     * running, 0 to 1. The GPU itself can be less busy, while the browser prepares that work.
+     */
     busy: number | null;
     /** Bytes in GPU buffers and textures the app holds. */
     bytes: number | null;
   };
   ram: {
-    /** Bytes the app holds in main memory. */
+    /** Bytes the app holds in main memory, as far as the browser tells: the sum of `parts`. */
     bytes: number;
     /** The computer's memory, as coarse as the browser gives it. */
     total: number | null;
@@ -33,6 +36,6 @@ export interface ResourceSample {
 export interface ResourceMonitor {
   /** The newest sample, the same object until the next one. */
   readonly latest: ResourceSample | null;
-  /** Samples every two seconds while someone listens and the page is visible. */
+  /** Samples once a second while someone listens and the page is visible. */
   subscribe(listener: () => void): () => void;
 }

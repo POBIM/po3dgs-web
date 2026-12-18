@@ -264,6 +264,17 @@ impl WebTrainer {
         Ok(Uint8Array::from(bytes.as_slice()))
     }
 
+    /// The splats as they are now, 32 bytes each, in a buffer of its own: position (3 x f32),
+    /// scale (3 x f32), colour and opacity (4 x u8), rotation w, x, y, z (4 x u8). They are copied
+    /// on the GPU before this returns, so the next `step` need not wait for the promise.
+    #[wasm_bindgen(js_name = splatCloud, unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn splat_cloud(&self) -> Result<js_sys::Promise, JsValue> {
+        let bytes = self.inner.splat_cloud().map_err(to_js_err)?;
+        Ok(wasm_bindgen_futures::future_to_promise(async move {
+            Ok(Uint8Array::from(&*bytes.await.map_err(to_js_err)?).into())
+        }))
+    }
+
     /// Export current Gaussian splats as a standard binary `.ply` byte array.
     #[wasm_bindgen(js_name = exportPly)]
     pub async fn export_ply(&self) -> Result<Uint8Array, JsValue> {
