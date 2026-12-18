@@ -669,8 +669,11 @@ button:disabled {
   margin: 0;
 }
 
+/* Thai stacks vowels and tone marks above the letters, so the lines need more room. */
 .welcome-title {
+  margin: 4px 0 6px;
   font-size: 32px;
+  line-height: 1.4;
   text-wrap: balance;
 }
 
@@ -1836,7 +1839,17 @@ a.btn-subtle {
   }
 
   .shell-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+  }
+
+  .app-version {
+    display: none;
+  }
+
+  .titlebar-right .btn-subtle {
+    padding-inline: 8px;
+    white-space: nowrap;
   }
 
   .rail {
@@ -1881,11 +1894,21 @@ a.btn-subtle {
     grid-template-columns: 1fr;
   }
 
+  .welcome-title {
+    font-size: 26px;
+  }
+
   .gpu-chip {
     display: none;
   }
 
   .compare-container.compare-split {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 480px) {
+  .app-name {
+    display: none;
   }
 }

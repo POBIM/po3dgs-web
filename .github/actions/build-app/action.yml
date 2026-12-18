@@ -54,6 +54,9 @@ runs:
     - name: Install wasm-pack
       if: steps.wasm.outputs.cache-hit != 'true'
       uses: jetli/wasm-pack-action@v0.4.0
+      with:
+        # Looking up "latest" sometimes returns the years-old v0.9.1, which lacks the options we use.
+        version: v0.15.2
 
     - name: Build WASM packages, LoMa models and the app
       shell: bash
