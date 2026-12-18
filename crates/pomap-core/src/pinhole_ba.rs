@@ -784,6 +784,10 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
     for iteration in 0..iterations {
         // Added to POMap: a sign of life, and the moment a caller can ask to stop.
         eprintln!("{}", serde_json::json!({"stage":"ba_iteration","iteration":iteration,"of":iterations}));
+        // With `active` the model is only a window of the whole.
+        if active.is_none() {
+            crate::events::show(model, scene);
+        }
         ensure!(
             !crate::features::STOP.load(std::sync::atomic::Ordering::Relaxed),
             "interrupted"

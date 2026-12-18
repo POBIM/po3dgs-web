@@ -6,7 +6,9 @@
  */
 import { PomapSession, undistort } from "../../pkg-pomap/pomap_wasm.js";
 import type { LomaFeatures, LomaMatches } from "../loma";
+import type { MapSnapshot, PairPass } from "../pipeline";
 import type { CameraPoseExport, SfmStats } from "../types";
+import type { PipelineReporter } from "./events";
 import { focal35mm, focalPixels } from "./exif";
 import { matchWithCameras, packDescriptors } from "./guided";
 
@@ -56,9 +58,12 @@ async function matchPairs(
   frontend: FeatureFrontend,
   features: LomaFeatures[],
   pairs: Uint32Array,
-  report: (done: number, total: number) => void
+  pass: PairPass,
+  report: (done: number, total: number) => void,
+  events?: PipelineReporter
 ): Promise<void> {
   const total = pairs.length / 2;
+  events?.progress(0, total);
   const start = (k: number) => frontend.match(features[pairs[2 * k]], features[pairs[2 * k + 1]]);
   // The GPU works on the next pair while this thread checks the geometry of the last one.
   let next = total > 0 ? start(0) : null;
@@ -67,6 +72,7 @@ async function matchPairs(
     next = k + 1 < total ? start(k + 1) : null;
     next?.catch(() => undefined);
     session.addMatches(pairs[2 * k], pairs[2 * k + 1], found.matches, found.confidence);
+    events?.pair(session, pairs[2 * k], pairs[2 * k + 1], pass);
     report(k + 1, total);
   }
 }
@@ -121,20 +127,31 @@ export async function reconstruct(
   photos: SfmPhoto[],
   frontend: FeatureFrontend,
   options: { photoMaxDim: number },
-  report: Report
+  report: Report,
+  /** Gets every step, pair and camera; without it none of that is prepared. */
+  events?: PipelineReporter
 ): Promise<SfmOutput> {
-  const during = (from: number, to: number, what: string) => (done: number, total: number) =>
+  const during = (from: number, to: number, what: string) => (done: number, total: number) => {
+    events?.progress(done, total);
     report(`${what} ${done}/${total}…`, from + (to - from) * (done / Math.max(1, total)));
+  };
+  // The second pass starts with the cameras of the first and does not count them again.
+  let placed = 0;
   const mapping = (from: number, to: number, what: string) =>
-    (_stage: string, fraction: number, detail: { registered: number; total: number; points: number } | null) =>
+    (_stage: string, fraction: number, detail: { registered: number; total: number; points: number } | null) => {
+      placed = detail?.registered || placed;
+      events?.progress(placed, photos.length);
       report(
         detail?.registered ? `${what}: ${detail.registered}/${detail.total} cameras, ${detail.points.toLocaleString("en")} points` : `${what}…`,
         from + (to - from) * fraction
       );
+    };
 
   const started = performance.now();
   const session = new PomapSession(JSON.stringify(frontend.mapperOptions ?? {}));
   try {
+    if (events) session.onMap((map: MapSnapshot) => events.map(map));
+    events?.begin("features", photos.length);
     const features: LomaFeatures[] = [];
     const dense: Int8Array<ArrayBuffer>[] = [];
     const extracted = during(STEPS.extract, STEPS.match, "Finding features in photo");
@@ -165,16 +182,26 @@ export async function reconstruct(
         session.addDenseKeypoints(i, all.keypoints, all.rgb);
         dense[i] = packDescriptors(all.descriptors);
       }
+      events?.features(i, all.count, f.count);
       extracted(i + 1, photos.length);
     }
     await frontend.releaseExtractor();
+    events?.end();
 
-    await matchPairs(session, frontend, features, session.planPairs(), during(STEPS.match, STEPS.map, "Matching photo pair"));
+    events?.begin("matching");
+    await matchPairs(session, frontend, features, session.planPairs(), "coarse", during(STEPS.match, STEPS.map, "Matching photo pair"), events);
+    events?.end();
+    events?.begin("cameras", photos.length);
     session.reconstruct(mapping(STEPS.map, STEPS.matchFine, "Placing cameras"));
-    await matchPairs(session, frontend, features, session.planFinePairs(), during(STEPS.matchFine, STEPS.refine, "Matching closer pair"));
+    events?.end();
+    events?.begin("radius");
+    await matchPairs(session, frontend, features, session.planFinePairs(), "radius", during(STEPS.matchFine, STEPS.refine, "Matching closer pair"), events);
     await frontend.dispose();
     features.length = 0;
+    events?.end();
+    events?.begin("refine", photos.length);
     session.refine(mapping(STEPS.refine, STEPS.complete, "Refining cameras"));
+    events?.end();
 
     // The cameras are final, so the photos are straightened while the GPU looks for more points.
     const original = session.output(false);
@@ -193,6 +220,7 @@ export async function reconstruct(
     straightened.catch(() => undefined);
     const warnings: string[] = [];
     if (matching) {
+      events?.begin("completion");
       const pairs = session.planCompletion();
       const added = during(STEPS.complete, STEPS.photos, "Adding points from photo pair");
       let done = 0;
@@ -204,7 +232,9 @@ export async function reconstruct(
           (a, b) => session.completionAnchors(a, b),
           (a, b, matches, distances, near) => {
             session.addCompletionMatches(a, b, matches, distances, near);
-            if (!near) added(++done, pairs.length / 2);
+            if (near) return;
+            events?.pair(session, a, b, "completion");
+            added(++done, pairs.length / 2);
           }
         );
         session.complete();
@@ -212,13 +242,17 @@ export async function reconstruct(
         warnings.push(`No extra points were added (${err instanceof Error ? err.message : String(err)}).`);
       }
       matching = false;
+      events?.end();
     }
+    // Only what is left of it counts as a step of its own, so that the steps follow each other.
+    events?.begin("export", lenses.length);
+    events?.progress(straight.length, lenses.length);
     await straightened;
 
     const model = session.output(true);
     try {
       const stats = model.stats() as SfmStats;
-      return {
+      const output: SfmOutput = {
         camerasBin: model.camerasBin() as Uint8Array<ArrayBuffer>,
         imagesBin: model.imagesBin() as Uint8Array<ArrayBuffer>,
         points3dBin: model.points3dBin() as Uint8Array<ArrayBuffer>,
@@ -227,6 +261,8 @@ export async function reconstruct(
         cameras: model.cameras() as CameraPoseExport[],
         photos: straight,
       };
+      events?.end();
+      return output;
     } finally {
       model.free();
     }

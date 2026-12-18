@@ -15,6 +15,9 @@
 //!    [`Session::add_completion_matches`] for both and [`Session::complete`].
 //! 7. [`Session::export`], [`Session::cameras`] and [`Session::stats`].
 //!
+//! For a live view there are [`Session::on_map`], [`Session::pair_counts`] and
+//! [`Session::pair_sample`]. They only read; the result is the same without them.
+//!
 //! The desktop also matches dense pairs (12288 features for two pairs a camera) between
 //! [`Session::plan_fine_pairs`] and [`Session::refine`], where they replace the fine pairs they
 //! repeat, see `coarse_to_fine::refine`. Here the near matches of [`completion`] take their place,
@@ -25,17 +28,20 @@ use crate::{
     completion::{self, Edges, Keypoint},
     features::{Feature, MapFeature, STOP, descriptor_from_f32},
     focal,
-    geometry::{self, Pose},
+    geometry::{self, Pose, Verification},
     mapper,
     matching::{Match, Pair},
     model::Model,
     orientation, pair_graph, retrieval,
     scene::{Frame, MAX_BODIES, Scene, Sensor, View},
+    snapshot::{Live, Snapshot},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
     sync::atomic::Ordering,
 };
 use web_time::Instant;
@@ -49,6 +55,8 @@ const MAX_TEMPORAL_GAP: u32 = 64;
 const MIN_ANCHORS: usize = 12;
 /// How far from the predicted place a near match may lie, as a share of the photo's long side.
 const NEAR_RADIUS: f64 = 80. / 1920.;
+/// Most matches of a pair that are shown.
+const SAMPLE: usize = 48;
 
 /// Settings with the values the desktop app writes for an ordinary camera.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,6 +133,16 @@ pub struct Progress {
     pub registered: usize,
     pub total: usize,
     pub points: usize,
+}
+
+/// What came out of one pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PairCounts {
+    /// Matches the pair was given, and those of them that fit its relative pose.
+    pub matches: usize,
+    pub inliers: usize,
+    /// The pair can place cameras; in completion: it has matches at all.
+    pub valid: bool,
 }
 
 /// Milliseconds of work in each step, without the matcher that runs outside.
@@ -213,6 +231,7 @@ pub struct Session {
     plan_report: serde_json::Value,
     warnings: Vec<String>,
     times: StageTimes,
+    live: Option<Rc<RefCell<Live>>>,
 }
 
 /// Frame ids are 1-based and follow the order of [`Session::add_image`].
@@ -258,7 +277,27 @@ impl Session {
             plan_report: serde_json::Value::Null,
             warnings: vec![],
             times: StageTimes::default(),
+            live: None,
         })
+    }
+
+    /// Shows `listener` the cameras and points while [`Session::reconstruct`] and
+    /// [`Session::refine`] run, about once a second, and at the end of those two and of
+    /// [`Session::complete`].
+    pub fn on_map(&mut self, listener: impl FnMut(Snapshot) + 'static) {
+        self.live = Some(Rc::new(RefCell::new(Live::new(listener))));
+    }
+
+    fn watch(&self) -> Option<events::Watching> {
+        let live = self.live.clone()?;
+        Some(events::watch(move |model, scene| live.borrow_mut().offer(model, scene)))
+    }
+
+    /// Shows the model that a pass ended with.
+    fn show(&self) {
+        if let (Some(live), Ok(Solved { model, scene })) = (&self.live, self.result()) {
+            live.borrow_mut().show(model, scene);
+        }
     }
 
     /// Adds the next photo in capture order and returns its index, which pairs refer to.
@@ -423,6 +462,62 @@ impl Session {
         Ok(inliers)
     }
 
+    /// Numbers of a pair that [`Session::add_matches`] or [`Session::add_completion_matches`] took.
+    pub fn pair_counts(&self, a: usize, b: usize) -> Result<PairCounts> {
+        let key = [body(a), body(b)];
+        if self.step == Step::Completion {
+            // Both searches may find the same match. They only look where the cameras allow one.
+            let mut partner = vec![u32::MAX; self.dense.get(&key[0]).map_or(0, Vec::len)];
+            let [near, line] = self.completion_matches(key);
+            near.iter().for_each(|&(i, j, _)| partner[i as usize] = j);
+            let matches = near.len() + line.iter().filter(|&&(i, j, _)| partner[i as usize] != j).count();
+            return Ok(PairCounts { matches, inliers: matches, valid: matches > 0 });
+        }
+        let pair = self.matched(key)?;
+        let Verification { label, inliers, .. } = &pair.verification;
+        Ok(PairCounts { matches: pair.matches.len(), inliers: inliers.len(), valid: label == "valid_translation" })
+    }
+
+    /// Up to 48 verified matches of such a pair, spread over photo `a`: `xa, ya, xb, yb` each, from
+    /// 0 to 1 of the photo's width and height.
+    pub fn pair_sample(&self, a: usize, b: usize) -> Result<Vec<f32>> {
+        let key = [body(a), body(b)];
+        let size = |image: usize| -> Result<[f64; 2]> {
+            let sensor = self.scene.sensor(self.scene.frames.get(image).context("no such photo")?.views[0].sensor_id)?;
+            Ok([f64::from(sensor.width), f64::from(sensor.height)])
+        };
+        let (wide, other) = (size(a)?, size(b)?);
+        let share = |u: f64, v: f64, [w, h]: [f64; 2]| [(u / w) as f32, (v / h) as f32];
+        let places: Vec<[[f32; 2]; 2]> = if self.step == Step::Completion {
+            let at = |id: u32, i: u32, size| {
+                let key = &self.dense[&id][i as usize];
+                share(f64::from(key.u), f64::from(key.v), size)
+            };
+            let matches = self.completion_matches(key).into_iter().flatten();
+            matches.map(|&(i, j, _)| [at(key[0], i, wide), at(key[1], j, other)]).collect()
+        } else {
+            let pair = self.matched(key)?;
+            let at = |id: u32, i: usize, size| {
+                let f = &self.features[&id][i];
+                share(f.u, f.v, size)
+            };
+            let verified = pair.verification.inliers.iter().map(|&i| &pair.matches[i]);
+            verified.map(|m| [at(key[0], m.a, wide), at(key[1], m.b, other)]).collect()
+        };
+        let grid = if wide[0] >= wide[1] { [8, 6] } else { [6, 8] };
+        Ok(spread(&places, grid, SAMPLE).into_iter().flat_map(|i| places[i].into_iter().flatten()).collect())
+    }
+
+    /// The pair as the running pass has it.
+    fn matched(&self, key: [u32; 2]) -> Result<&Pair> {
+        self.fine_pairs.get(&key).or_else(|| self.pairs.get(&key)).context("the pair has no matches yet")
+    }
+
+    /// Near and line matches that completion has of a pair so far.
+    fn completion_matches(&self, key: [u32; 2]) -> [&[(u32, u32, f32)]; 2] {
+        [&self.near_edges, &self.completion_edges].map(|edges| edges.get(&key).map_or(&[][..], Vec::as_slice))
+    }
+
     /// Checks the matcher's output and brings it into the desktop's form: above the score limit,
     /// kept features only, ordered by the feature of `a`.
     fn accept(&self, a: usize, b: usize, matches: &[u32], confidence: &[f32]) -> Result<(Vec<Match>, Vec<f32>)> {
@@ -464,6 +559,7 @@ impl Session {
         ensure!(self.step == Step::Pairs, "reconstruct belongs after plan_pairs and its matches");
         let started = Instant::now();
         let _listening = track_progress(self.scene.frames.len(), COARSE_STAGES, progress);
+        let _watching = self.watch();
         let mut scene = self.scene.clone();
         let mut pairs: Vec<Pair> = self.pairs.values().cloned().collect();
         ensure!(
@@ -476,12 +572,13 @@ impl Session {
         }
         let report = pair_graph::filter(&mut pairs, None);
         eprintln!("{}", serde_json::json!({"stage":"pair_graph_filter","detail":report}));
-        let (mut model, _) = mapper::reconstruct_calibrated(&mut scene, &self.features, &pairs, None, |_, _| Ok(()))?;
+        let (mut model, _) = mapper::reconstruct_calibrated(&mut scene, &self.features, &pairs, None, checkpoint)?;
         if model.poses.len() >= 3 {
             ba::pinhole::refine(&mut model, &mut scene)?;
         }
         self.coarse = Some(Solved { model, scene });
         self.step = Step::Coarse;
+        self.show();
         self.times.reconstruct = elapsed_ms(started);
         Ok(())
     }
@@ -534,11 +631,12 @@ impl Session {
         let started = Instant::now();
         if !self.fine_plan.is_empty() {
             let _listening = track_progress(self.scene.frames.len(), FINE_STAGES, progress);
+            let _watching = self.watch();
             let coarse = self.coarse.as_ref().context("no first pass")?;
             let fine = self.fine_pairs.values().cloned().collect();
             let retained = self.pairs.values().cloned().collect();
             let refined = coarse_to_fine::refine(
-                &self.scene, &coarse.scene, &self.features, fine, retained, &coarse.model, self.options.planner, |_, _| Ok(()),
+                &self.scene, &coarse.scene, &self.features, fine, retained, &coarse.model, self.options.planner, checkpoint,
             );
             match refined {
                 Ok((model, scene, report)) => {
@@ -548,6 +646,7 @@ impl Session {
                 Err(error) if STOP.load(Ordering::Relaxed) => return Err(error),
                 Err(error) => self.warnings.push(format!("the second pass failed: {error:#}")),
             }
+            self.show();
         }
         self.step = Step::Fine;
         self.times.refine = elapsed_ms(started);
@@ -680,6 +779,7 @@ impl Session {
         let report = completion::complete(model, scene, &dense, &near, &line)?;
         self.completion_plan.clear();
         self.times.complete = elapsed_ms(started);
+        self.show();
         Ok(report)
     }
 
@@ -748,6 +848,31 @@ impl Session {
             stages_ms: self.times,
         })
     }
+}
+
+/// Where the mapper offers its model.
+fn checkpoint(model: &Model, scene: &Scene) -> Result<()> {
+    events::show(model, scene);
+    Ok(())
+}
+
+/// Picks up to `most` matches so that every part of the first photo has its share: the first of
+/// each cell of a `grid` (columns, rows), then the second of each, and so on.
+fn spread(places: &[[[f32; 2]; 2]], grid: [usize; 2], most: usize) -> Vec<usize> {
+    let mut seen = vec![0; grid[0] * grid[1]];
+    let cell = |share: f32, cells: usize| ((share * cells as f32) as usize).min(cells - 1);
+    let mut order: Vec<(usize, usize)> = places
+        .iter()
+        .enumerate()
+        .map(|(i, [[x, y], _])| {
+            let seen = &mut seen[cell(*y, grid[1]) * grid[0] + cell(*x, grid[0])];
+            *seen += 1;
+            (*seen, i)
+        })
+        .collect();
+    order.sort_unstable();
+    order.truncate(most);
+    order.into_iter().map(|(_, i)| i).collect()
 }
 
 /// Pose of `b` as seen from `a`.
@@ -844,4 +969,21 @@ fn mapped(line: &str) -> Option<(usize, usize)> {
     let registered = line.strip_prefix(MAPPED)?.split('/').next()?.parse().ok()?;
     let points = line.rsplit(", ").next()?.split(' ').next()?.parse().ok()?;
     Some((registered, points))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_reaches_every_part_of_the_photo_before_it_repeats_one() {
+        // 300 matches in the first corner come before one in each of the other cells.
+        let mut places = vec![[[0.01, 0.01], [0.5, 0.5]]; 300];
+        places.extend((1..48).map(|c| [[((c % 8) as f32 + 0.5) / 8., ((c / 8) as f32 + 0.5) / 6.], [0., 0.]]));
+        let chosen = spread(&places, [8, 6], 48);
+        assert_eq!(chosen.iter().copied().collect::<BTreeSet<_>>(), (300..347).chain([0]).collect());
+        assert_eq!(spread(&places[..60], [8, 6], 48), (0..48).collect::<Vec<_>>(), "all in one cell");
+        assert_eq!(spread(&[[[1., 1.], [0., 0.]]], [8, 6], 48), [0], "the far edge belongs to the last cell");
+        assert!(spread(&[], [8, 6], 48).is_empty());
+    }
 }
