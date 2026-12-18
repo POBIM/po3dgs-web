@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 import type { MapSnapshot } from "../pipeline";
 
+export { createSceneViewer } from "./scene-viewer";
+
 /** Splats as the trainer packs them for a viewer; see `layout` for what one splat holds. */
 export interface SplatCloud {
   count: number;
@@ -25,6 +27,35 @@ export interface ViewerOptions {
   pointSize: number;
   backdrop: "studio" | "daylight" | "paper";
   tool: ViewerTool;
+  /** Size of the splats, 0.1 to 1.5; 1 as they were trained. */
+  splatScale: number;
+  /** Size of the drawn cameras, 0.02 to 5; 1 fits their distances. */
+  cameraScale: number;
+  /** 0.1 to 10. */
+  flySpeed: number;
+  /** Turn around the scene until the user takes hold of it. */
+  autoRotate: boolean;
+}
+
+export const VIEWER_DEFAULTS: Readonly<ViewerOptions> = {
+  layer: "splats",
+  showCameras: true,
+  showHorizon: false,
+  pointSize: 3,
+  backdrop: "studio",
+  tool: "orbit",
+  splatScale: 1,
+  cameraScale: 1,
+  flySpeed: 1,
+  autoRotate: false,
+};
+
+export interface CaptureOptions {
+  /** A preset view of the whole scene instead of the current one, which stays as it is. */
+  from?: ViewerPreset;
+  /** In pixels; the size of the canvas when left out. */
+  width?: number;
+  height?: number;
 }
 
 /** A 3D view on a canvas of any size. It only draws when something changes. */
@@ -37,7 +68,9 @@ export interface SceneViewer {
   reset(): void;
   /** The camera under the pointer was clicked; null for a click beside all cameras. */
   onPick: ((camera: number | null) => void) | null;
-  /** The current view as a PNG. */
-  capture(): Promise<Blob>;
+  /** The viewer changed its options itself, e.g. the flying speed with a key. */
+  onOptions: ((options: Readonly<ViewerOptions>) => void) | null;
+  /** The current view as a PNG: the scene and the shown cameras, without the helper lines. */
+  capture(options?: CaptureOptions): Promise<Blob>;
   dispose(): void;
 }
