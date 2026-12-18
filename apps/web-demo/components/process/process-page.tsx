@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
-import { drawLossChart } from "../lib/chart";
-import { studio, type JobLifecycle } from "../lib/session";
-import { useStudio, useT } from "../lib/use-studio";
-import { Viewer } from "./viewer";
+import { drawLossChart } from "../../lib/chart";
+import { studio, type JobLifecycle } from "../../lib/session";
+import { useStudio, useT } from "../../lib/use-studio";
+import { Viewer } from "../viewer";
 
 /** Share of photos that need a place; the desktop app stops below it. */
 const MIN_COVERAGE = 0.95;

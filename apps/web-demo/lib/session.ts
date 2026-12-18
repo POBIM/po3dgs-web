@@ -14,14 +14,16 @@ import {
   type AdapterSummary,
   type CachedSessionMeta,
   type DeviceProfileId,
+  type PipelineEvent,
   type SfmReconstruction,
   type StepStats,
 } from "@po3dgs/web-sdk";
 import type { LossPoint } from "./chart";
+import { jobLog } from "./job-log";
 import { translate, type I18nKey, type Lang } from "./i18n";
 import { applyTheme, loadPrefs, onSystemThemeChange, savePrefs, type ThemeChoice } from "./theme";
 
-export type PageId = "welcome" | "import" | "settings" | "process" | "result" | "history";
+export type PageId = "welcome" | "import" | "settings" | "process" | "result" | "report" | "projects";
 export type JobLifecycle =
   | "idle"
   | "sfm"
@@ -240,7 +242,7 @@ class StudioSession {
 
   navigate = (page: PageId): void => {
     this.set({ page });
-    if (page === "history") void this.refreshCache();
+    if (page === "projects") void this.refreshCache();
   };
 
   setTheme = (theme: ThemeChoice): void => {
@@ -394,6 +396,9 @@ class StudioSession {
           denseFeatures: DEVICE_PROFILES[this.state.profile].denseFeatures,
         },
         signal,
+        onEvents: (events: PipelineEvent[]) => {
+          if (!signal.aborted) jobLog.add(events);
+        },
         onProgress: (stage: string, progress: number) => {
           if (signal.aborted) return;
           this.set({ sfmStage: stage, sfmPct: Math.round(Math.max(0, Math.min(1, progress)) * 100) });
@@ -476,6 +481,7 @@ class StudioSession {
     // Free the old model first: two of them may not fit on the GPU.
     await this.dispose();
     if (job.signal.aborted) return;
+    jobLog.clear();
     this.set({
       page: "process",
       lifecycle: "sfm",
@@ -608,6 +614,7 @@ class StudioSession {
         const stats = await this.use((t) => t.step());
         if (!stats) break;
         last = stats;
+        jobLog.trained(stats);
         if (Number.isFinite(stats.loss) && stats.loss !== points.at(-1)?.loss) {
           points.push({ step: stats.step, loss: stats.loss });
           // Keep the whole run in view: thin the curve out instead of dropping its start.
@@ -794,3 +801,6 @@ class StudioSession {
 }
 
 export const studio = new StudioSession();
+
+// Lets tests feed the pages without a GPU. Not in production builds.
+if (process.env.NODE_ENV !== "production") Object.assign(globalThis, { po3dgs: { studio, jobLog } });

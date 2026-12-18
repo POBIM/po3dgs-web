@@ -1,8 +1,8 @@
-import { studio } from "../lib/session";
-import { useStudio, useT } from "../lib/use-studio";
-import { Kpi } from "./process-page";
+import { studio } from "../../lib/session";
+import { useStudio, useT } from "../../lib/use-studio";
+import { Kpi } from "../process/process-page";
 
-export function HistoryPage() {
+export function ProjectsPage() {
   const t = useT();
   const cached = useStudio((s) => s.cached);
   const busy = useStudio((s) => s.busy);

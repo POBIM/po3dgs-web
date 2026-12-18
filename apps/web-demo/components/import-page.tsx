@@ -108,7 +108,7 @@ export function ImportPage() {
         <button className="btn-subtle" type="button" disabled={busy !== null} onClick={studio.buildSynthetic}>
           {t("drop.synthetic")}
         </button>
-        <button className="btn-subtle" type="button" onClick={() => studio.navigate("history")}>
+        <button className="btn-subtle" type="button" onClick={() => studio.navigate("projects")}>
           {t("drop.history")}
         </button>
       </div>
@@ -148,7 +148,7 @@ function CachedSession() {
         <button className="btn-primary btn-sm" type="button" disabled={busy !== null} onClick={studio.restore}>
           {t("import.opfs_restore")}
         </button>
-        <button className="btn-subtle btn-sm" type="button" onClick={() => studio.navigate("history")}>
+        <button className="btn-subtle btn-sm" type="button" onClick={() => studio.navigate("projects")}>
           {t("import.opfs_manage")}
         </button>
       </div>

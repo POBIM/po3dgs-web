@@ -14,11 +14,18 @@ import type {
 import { reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
 import { extractSharpFramesFromVideo, type VideoExtractOptions } from "./video";
 import { DEVICE_PROFILES, unsupportedReason } from "./profile";
+import type { PipelineListener } from "./pipeline";
+import type { SplatCloud } from "./viewer/types";
 
 export * from "./types";
 export * from "./video";
 export * from "./opfs";
 export * from "./profile";
+export * from "./pipeline";
+export * from "./formats/types";
+export * from "./projects/types";
+export * from "./resources/types";
+export * from "./viewer/types";
 export { reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
 
 /** Long side of the training photos when the caller does not choose one. */
@@ -59,6 +66,8 @@ export interface PhotoPipelineOptions {
   sfm?: Pick<SfmOptions, "lomaModelUrl" | "photoMaxDim">;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
+  /** What each step finds: features, pairs, cameras and points. */
+  onEvents?: PipelineListener;
 }
 
 export class GaussianTrainer {
@@ -114,11 +123,12 @@ export class GaussianTrainer {
     files: FileList | File[],
     options: PhotoPipelineOptions = {}
   ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
-    const { maxDim, trainConfig, signal, onProgress, sfm: sfmOptions } = options;
+    const { maxDim, trainConfig, signal, onProgress, onEvents, sfm: sfmOptions } = options;
     const sfm = await reconstructFromPhotoFiles(files, {
       photoMaxDim: Math.max(1920, maxDim ?? 0),
       ...sfmOptions,
       signal,
+      onEvents,
       onProgress: (stage, p) => onProgress?.(stage, p * 0.98),
     });
     onProgress?.("Uploading photos and points to the GPU…", 0.98);
@@ -273,6 +283,14 @@ export class GaussianTrainer {
     height: number
   ): Promise<Uint8Array> {
     return await this.inner.renderOrbitRgba(yaw, pitch, radiusScale, width, height);
+  }
+
+  /** The splats as they are now, packed for a `SceneViewer`; far cheaper than `exportPly`. */
+  async splatCloud(): Promise<SplatCloud | null> {
+    // `splatCloud` joins the WASM package with the 3D viewer.
+    const inner = this.inner as WasmWebTrainer & { splatCloud?: () => Promise<Uint8Array> };
+    const data = await inner.splatCloud?.();
+    return data ? { count: data.length / 32, step: this.stepCount, data } : null;
   }
 
   async exportPly(): Promise<Uint8Array> {

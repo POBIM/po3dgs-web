@@ -3,9 +3,11 @@ import { useEffect, type ComponentType } from "react";
 import { studio, type PageId, type StudioState } from "../lib/session";
 import { nextTheme } from "../lib/theme";
 import { useStudio, useT } from "../lib/use-studio";
-import { HistoryPage } from "./history-page";
 import { ImportPage } from "./import-page";
-import { ProcessPage } from "./process-page";
+import { ProcessPage } from "./process/process-page";
+import { ProjectsPage } from "./projects/projects-page";
+import { ReportPage } from "./report/report-page";
+import { ResourceMeters } from "./resources/resource-meters";
 import { ResultPage } from "./result-page";
 import { SettingsPage } from "./settings-page";
 import { WelcomePage } from "./welcome-page";
@@ -15,7 +17,8 @@ const PAGES: Record<PageId, ComponentType> = {
   settings: SettingsPage,
   process: ProcessPage,
   result: ResultPage,
-  history: HistoryPage,
+  report: ReportPage,
+  projects: ProjectsPage,
   welcome: WelcomePage,
 };
 
@@ -126,10 +129,12 @@ function Rail() {
           <RailItem key={page} page={page} mark={String(i + 1)} />
         ))}
         <hr className="rail-sep" />
-        <RailItem page="history" mark="⟲" dot={cached} />
+        <RailItem page="report" mark="☰" />
+        <RailItem page="projects" mark="⟲" dot={cached} />
         <RailItem page="welcome" mark="i" />
       </nav>
       <div className="rail-footer">
+        <ResourceMeters />
         <button
           className={`btn-subtle btn-full log-toggle-btn${logOpen ? " active" : ""}`}
           type="button"

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import "../resources/probe";
 import initPomap from "../../pkg-pomap/pomap_wasm.js";
 import { LomaFrontend, LomaUnsupportedError } from "../loma";
 import { reconstruct, type Report, type SfmOutput, type SfmPhoto } from "./reconstruct";

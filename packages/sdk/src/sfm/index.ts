@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import type { PipelineListener } from "../pipeline";
 import type { SfmReconstruction } from "../types";
 import type { SfmOutput, SfmPhoto } from "./reconstruct";
 import type { SfmRequest, SfmResponse } from "./sfm.worker";
@@ -17,6 +18,7 @@ export interface SfmOptions {
   photoMaxDim?: number;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
+  onEvents?: PipelineListener;
 }
 
 function runWorker(request: SfmRequest, { signal, onProgress }: SfmOptions): Promise<SfmOutput> {

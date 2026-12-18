@@ -1,9 +1,20 @@
-export type Lang = "th" | "en";
+import { processStrings } from "./strings/process";
+import { projectsStrings } from "./strings/projects";
+import { reportStrings } from "./strings/report";
+import { resourcesStrings } from "./strings/resources";
+import type { Strings } from "./strings/types";
+import { viewerStrings } from "./strings/viewer";
 
-type Entry = readonly [th: string, en: string];
+export type Lang = "th" | "en";
 
 /** UI texts in Thai and English, in the words of the PO3DGS desktop app. */
 const STRINGS = {
+  ...processStrings,
+  ...projectsStrings,
+  ...reportStrings,
+  ...resourcesStrings,
+  ...viewerStrings,
+
   // Brand & Topbar
   "app.title": ["ProBIM Splat", "ProBIM Splat"],
   "app.subtitle": ["PO3DGS Web · WebGPU", "PO3DGS Web · WebGPU"],
@@ -28,8 +39,10 @@ const STRINGS = {
   "rail.process.sub": ["สร้างโมเดล 3 มิติ", "Build the 3D model"],
   "rail.result": ["ผลลัพธ์", "Result"],
   "rail.result.sub": ["ดู / บันทึก", "View / save"],
-  "rail.history": ["ประวัติเซสชัน", "History"],
-  "rail.history.sub": ["แคช OPFS / กู้คืน", "OPFS cache / restore"],
+  "rail.report": ["รายงาน", "Report"],
+  "rail.report.sub": ["สรุปงานและภาพ", "Summary and views"],
+  "rail.projects": ["จัดการโปรเจกต์", "Projects"],
+  "rail.projects.sub": ["เปิด / เทรนต่อ / ลบ", "Open / manage / delete"],
   "rail.welcome": ["เกี่ยวกับแอป", "About"],
   "rail.welcome.sub": ["ใช้ฟรี / สัญญาอนุญาต", "Free to use / licences"],
   "rail.local_note": [
@@ -371,7 +384,7 @@ const STRINGS = {
   "toast.opfs_restored": ["กู้คืนเซสชัน {0} จากแคช OPFS แล้ว", "Restored {0} from OPFS cache"],
   "toast.opfs_cleared": ["ล้างแคช OPFS เรียบร้อยแล้ว", "Cleared OPFS session cache"],
   "toast.profile_switched": ["เปลี่ยนโปรไฟล์เป็น {0}", "Switched profile to {0}"],
-} as const satisfies Record<string, Entry>;
+} as const satisfies Strings;
 
 export type I18nKey = keyof typeof STRINGS;
 
