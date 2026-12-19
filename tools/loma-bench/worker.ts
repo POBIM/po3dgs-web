@@ -34,7 +34,7 @@ proto.createBuffer = function (descriptor) {
   };
   return buffer;
 };
-// Time inside each network, and the provider options under test.
+// Time inside the matcher, and the provider options under test.
 const spent: Record<string, number[]> = {};
 const sessions = ort.InferenceSession as unknown as { create(...a: unknown[]): Promise<ort.InferenceSession> };
 const create = sessions.create.bind(sessions);
@@ -168,7 +168,7 @@ async function run(job: Job) {
 
 /** What a second job in the same worker meets: cached models, a new GPU device, a cancelled start. */
 async function lifecycle({ photo, mask }: { photo: ImageBitmap; mask: Uint8Array }, first: LomaFeatures) {
-  const downloads = () => performance.getEntriesByType("resource").filter((e) => e.name.endsWith(".onnx")).length;
+  const downloads = () => performance.getEntriesByType("resource").filter((e) => /\.(onnx|bin)$/.test(e.name)).length;
   const before = downloads();
   let progress = [0, 0];
   const began = performance.now();

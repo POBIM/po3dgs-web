@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Adapted from POMap (POMap/src/loma.rs: detector_size, planes_into).
+// Adapted from POMap (POMap/src/loma.rs: detector_size).
 import type { RgbaImage } from "./types";
-
-/** RGB pixels, row by row. */
-export interface RgbImage {
-  width: number;
-  height: number;
-  data: Uint8Array;
-}
 
 /** Image size the detector runs at: the long side is at most `maxImageSize`, never enlarged. */
 export function detectorSize(width: number, height: number, maxImageSize: number): [number, number] {
@@ -30,20 +23,20 @@ function axis(from: number, to: number) {
   return { first, second, weight };
 }
 
-/** Bilinear resize at pixel centres, rounded to bytes. `channels` is 4 for RGBA input, 3 for RGB. */
-export function resizeRgb(image: RgbaImage, channels: 3 | 4, width: number, height: number): RgbImage {
+/** Bilinear resize at pixel centres, rounded to bytes. The result is opaque. */
+export function resizeRgba(image: RgbaImage, width: number, height: number) {
   const { data } = image;
-  const out = new Uint8Array(width * height * 3);
+  const out = new Uint8Array(width * height * 4);
   const xs = axis(image.width, width);
   const ys = axis(image.height, height);
-  const stride = image.width * channels;
+  const stride = image.width * 4;
   for (let y = 0, o = 0; y < height; y++) {
     const top = ys.first[y] * stride;
     const bottom = ys.second[y] * stride;
     const fy = ys.weight[y];
     for (let x = 0; x < width; x++) {
-      const left = xs.first[x] * channels;
-      const right = xs.second[x] * channels;
+      const left = xs.first[x] * 4;
+      const right = xs.second[x] * 4;
       const fx = xs.weight[x];
       const w00 = (1 - fx) * (1 - fy);
       const w01 = fx * (1 - fy);
@@ -54,6 +47,7 @@ export function resizeRgb(image: RgbaImage, channels: 3 | 4, width: number, heig
           w00 * data[top + left + c] + w01 * data[top + right + c] + w10 * data[bottom + left + c] + w11 * data[bottom + right + c];
         out[o++] = Math.floor(value + 0.5);
       }
+      out[o++] = 255;
     }
   }
   return { width, height, data: out };
@@ -78,16 +72,17 @@ export function halfBits(value: number): number {
   return sign | (((exponent + 14) << 10) + mantissa);
 }
 
+/** Mean and spread of the colours, 0..1, that a network was trained with. */
 export interface Normalization {
   mean: readonly number[];
   std: readonly number[];
 }
-/** The detector graph starts after its ImageNet normalization. */
+/** ImageNet's. */
 export const DETECTOR_NORMALIZATION: Normalization = { mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225] };
 export const DESCRIPTOR_NORMALIZATION: Normalization = { mean: [0, 0, 0], std: [1, 1, 1] };
 
-/** FP16 planes (3 x height x width) of (byte / 255 - mean) / std. */
-export function halfPlanes(image: RgbImage, { mean, std }: Normalization): Uint16Array {
+/** FP16 planes (3 x height x width) of (byte / 255 - mean) / std, from RGB bytes. */
+export function halfPlanes(image: { width: number; height: number; data: Uint8Array }, { mean, std }: Normalization): Uint16Array {
   const cells = image.width * image.height;
   const out = new Uint16Array(cells * 3);
   for (let c = 0; c < 3; c++) {

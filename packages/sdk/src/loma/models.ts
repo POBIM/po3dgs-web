@@ -1,19 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/** `manifest.json`, as tools/loma-bench/convert.py writes it beside the model files. */
-export type ModelName = "detector" | "descriptor" | "matcher";
 export interface ModelFile {
   file: string;
   bytes: number;
   sha256: string;
 }
-/** A network and the files with its larger weights, each small enough for GitHub. */
-export type ModelManifest = Record<ModelName, ModelFile & { weights?: ModelFile[] }>;
+/** What the shaders of net.ts need to find their weights. */
+export interface WeightIndex {
+  /** Patches of the vision transformer along each side. */
+  grid: number;
+  /** Part, offset and length in bytes of every tensor. */
+  index: Record<string, [number, number, number]>;
+}
+/** `manifest.json`, as tools/loma-bench/convert.py writes it beside the model files. */
+export interface ModelManifest {
+  /** Weights of the detector and the descriptor, in parts small enough for GitHub. */
+  network: WeightIndex & { parts: ModelFile[] };
+  /** An ONNX graph. */
+  matcher: ModelFile;
+}
 
-/** A network as ONNX Runtime takes it. */
-export interface Model {
-  graph: Uint8Array<ArrayBuffer>;
-  weights: { path: string; data: Uint8Array<ArrayBuffer> }[];
+export interface Models {
+  network: WeightIndex & { parts: Uint8Array<ArrayBuffer>[] };
+  matcher: Uint8Array<ArrayBuffer>;
 }
 
 /** Times a file is asked for again without getting any further. */
@@ -79,18 +88,19 @@ export async function download(url: URL, size: number, onBytes: (count: number) 
 }
 
 /**
- * The three models from the folder `base`, from the browser's cache where they are there already.
- * File names carry their hash, so a new model version is a new cache entry; old ones are dropped.
- * Every file is cached as soon as it is complete, so a visit that was cut off is not lost.
+ * The manifest of the folder `base` and the files it names, from the browser's cache where they
+ * are there already. File names carry their hash, so a new model version is a new cache entry; old
+ * ones are dropped. Every file is cached as soon as it is complete, so a visit that was cut off is
+ * not lost.
  */
-export async function loadModels(
+export async function loadFiles<Manifest>(
   base: URL,
+  filesOf: (manifest: Manifest) => ModelFile[],
   onProgress?: (loadedBytes: number, totalBytes: number) => void,
   signal?: AbortSignal
-): Promise<Record<ModelName, Model>> {
-  const manifest = (await (await request(new URL("manifest.json", base), { signal, cache: "no-cache" })).json()) as ModelManifest;
-  const names = Object.keys(manifest) as ModelName[];
-  const files = names.flatMap((name) => [manifest[name], ...(manifest[name].weights ?? [])]);
+): Promise<{ manifest: Manifest; data: Uint8Array<ArrayBuffer>[] }> {
+  const manifest = (await (await request(new URL("manifest.json", base), { signal, cache: "no-cache" })).json()) as Manifest;
+  const files = filesOf(manifest);
   const total = files.reduce((sum, file) => sum + file.bytes, 0);
   const cache = await openCache();
   const loaded = new Map<string, number>();
@@ -116,17 +126,23 @@ export async function loadModels(
     await cache?.put(url, new Response(data)).catch(() => undefined);
     return data;
   };
-  const models = await Promise.all(
-    names.map(async (name) => {
-      const [graph, ...weights] = await Promise.all([manifest[name], ...(manifest[name].weights ?? [])].map(load));
-      return [name, { graph, weights: weights.map((data, k) => ({ path: manifest[name].weights![k].file, data })) }] as const;
-    })
-  );
+  const data = await Promise.all(files.map(load));
 
   const wanted = new Set(files.map(({ file }) => new URL(file, base).href));
   const folder = new URL(".", base).href;
   for (const old of (await cache?.keys()) ?? []) {
     if (old.url.startsWith(folder) && !wanted.has(old.url)) await cache?.delete(old);
   }
-  return Object.fromEntries(models) as Record<ModelName, Model>;
+  return { manifest, data };
+}
+
+/** The LoMa networks from the folder `base`. */
+export async function loadModels(
+  base: URL,
+  onProgress?: (loadedBytes: number, totalBytes: number) => void,
+  signal?: AbortSignal
+): Promise<Models> {
+  const { manifest, data } = await loadFiles<ModelManifest>(base, ({ matcher, network }) => [matcher, ...network.parts], onProgress, signal);
+  const [matcher, ...parts] = data;
+  return { network: { ...manifest.network, parts }, matcher };
 }

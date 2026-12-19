@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { afterEach, test } from "node:test";
-import { download, loadModels } from "./models";
+import { download, loadFiles, loadModels, type ModelFile } from "./models";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
@@ -60,25 +60,28 @@ test("a download ends when it gets no further, is refused or is too large", asyn
   assert.equal(large.length, 1);
 });
 
-test("a network comes with its weight files and one progress for all", async () => {
+test("the weights come in parts, with one progress for all", async () => {
   const entry = (name: string, data: Uint8Array) => ({ file: name, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") });
-  const files: Record<string, Uint8Array> = { "a.onnx": file.slice(0, 200), "b.onnx": file.slice(0, 300), "b.bin": file.slice(300, 900), "c.onnx": file.slice(0, 100) };
-  const manifest = {
-    detector: entry("a.onnx", files["a.onnx"]),
-    descriptor: { ...entry("b.onnx", files["b.onnx"]), weights: [entry("b.bin", files["b.bin"])] },
-    matcher: entry("c.onnx", files["c.onnx"]),
-  };
+  const files: Record<string, Uint8Array> = { "a.bin": file.slice(0, 500), "b.bin": file.slice(300, 900), "c.onnx": file.slice(0, 100) };
+  const index = { grid: 32, index: { "vit.class": [1, 256, 64] } };
+  const manifest = { network: { ...index, parts: [entry("a.bin", files["a.bin"]), entry("b.bin", files["b.bin"])] }, matcher: entry("c.onnx", files["c.onnx"]) };
   globalThis.fetch = async (at) => {
     const name = String(at).split("/").pop()!;
     return new Response(name === "manifest.json" ? JSON.stringify(manifest) : body(files[name]));
   };
   const progress: [number, number][] = [];
   const models = await loadModels(new URL("https://example.test/models/"), (loaded, total) => progress.push([loaded, total]));
-  assert.deepEqual(models.descriptor, { graph: files["b.onnx"], weights: [{ path: "b.bin", data: files["b.bin"] }] });
-  assert.deepEqual(models.matcher.weights, []);
+  assert.deepEqual(models, { network: { ...index, parts: [files["a.bin"], files["b.bin"]] }, matcher: files["c.onnx"] });
   assert.deepEqual(progress.at(-1), [1200, 1200]);
   assert.ok(progress.every(([loaded], k) => k === 0 || loaded >= progress[k - 1][0]));
 
   files["b.bin"] = files["b.bin"].slice().reverse();
   await assert.rejects(loadModels(new URL("https://example.test/models/")), /does not match its checksum/);
+});
+
+test("the mask model is one file", async () => {
+  const entry = { file: "eomt.onnx", bytes: file.length, sha256: createHash("sha256").update(file).digest("hex") };
+  globalThis.fetch = async (at) => new Response(String(at).endsWith("manifest.json") ? JSON.stringify({ network: entry }) : body(file));
+  const { data } = await loadFiles<{ network: ModelFile }>(new URL("https://example.test/masks/"), ({ network }) => [network]);
+  assert.deepEqual(data, [file]);
 });

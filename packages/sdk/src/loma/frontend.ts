@@ -4,9 +4,10 @@ import * as ort from "onnxruntime-web/webgpu";
 import { LomaGpu } from "./gpu";
 import { decodeKeypoints, type Detections } from "./keypoints";
 import { mutualMatches, normalizedKeypoints } from "./matches";
-import { loadModels, type Model, type ModelName } from "./models";
-import { DESCRIPTOR_NORMALIZATION, DETECTOR_NORMALIZATION, detectorSize, halfPlanes, resizeRgb } from "./preprocess";
-import { DESCRIPTOR_SIDE, descriptorTaps, type Taps } from "./taps";
+import { loadModels } from "./models";
+import { DescriptorNet, DetectorNet, uploadWeights, type Weights } from "./net";
+import { detectorSize, resizeRgba } from "./preprocess";
+import { DESCRIPTOR_SIDE, descriptorTaps } from "./taps";
 import { DESCRIPTOR_LENGTH, type LomaFeatures, type LomaMatches, type RgbaImage } from "./types";
 
 export interface LomaOptions {
@@ -25,19 +26,25 @@ export interface LomaOptions {
   signal?: AbortSignal;
 }
 
+/** Photos in two sizes, such as upright and wide, take turns; each size needs 700 MB on the GPU. */
+const KEPT_SIZES = 2;
+
 /**
- * LoMa-B on WebGPU: DaD detector, DeDoDe-G descriptor (DINOv2 with 4-bit weights), LoMa matcher.
+ * LoMa-B on WebGPU: DaD detector and DeDoDe-G descriptor (DINOv2 with 4-bit weights) in our own
+ * shaders, LoMa matcher in ONNX Runtime.
  * Use it in a dedicated worker. Every method throws `LomaUnsupportedError` when the GPU cannot do it.
  */
 export class LomaFrontend {
-  private readonly detectors = new Map<string, ort.InferenceSession>();
-  private descriptor: ort.InferenceSession | null = null;
+  /** One for each size of photos: their shaders are made for it. */
+  private readonly detectors = new Map<string, Promise<DetectorNet>>();
+  private descriptor: Promise<DescriptorNet> | null = null;
   private matcher: ort.InferenceSession | null = null;
   private queue: Promise<unknown> = Promise.resolve();
 
   private constructor(
     private readonly gpu: LomaGpu,
-    private models: Partial<Record<ModelName, Model>>,
+    private weights: Weights | null,
+    private graph: Uint8Array<ArrayBuffer> | null,
     private readonly cap: number,
     private readonly maxImageSize: number,
     private readonly minScore: number
@@ -53,7 +60,8 @@ export class LomaFrontend {
       const base = new URL(options.modelUrl, globalThis.location?.href);
       if (!base.pathname.endsWith("/")) base.pathname += "/";
       const models = await loadModels(base, options.onProgress, options.signal);
-      return new LomaFrontend(gpu, models, options.cap ?? 2048, options.maxImageSize ?? 1600, options.minScore ?? 0.2);
+      const weights = await gpu.run("load the LoMa networks", async () => uploadWeights(gpu.device, models.network));
+      return new LomaFrontend(gpu, weights, models.matcher, options.cap ?? 2048, options.maxImageSize ?? 1600, options.minScore ?? 0.2);
     } catch (error) {
       gpu.device.destroy();
       throw error;
@@ -71,46 +79,27 @@ export class LomaFrontend {
     const { width, height } = photo;
     if (mask && mask.length !== width * height) throw new Error("The mask must have the size of the photo.");
     const [w, h] = detectorSize(width, height, this.maxImageSize);
-    const resized = resizeRgb(photo, 4, w, h);
-    const detectorInput = halfPlanes(resized, DETECTOR_NORMALIZATION);
+    const resized = resizeRgba(photo, w, h);
     // Desktop resizes the detector's image again, not the photo.
-    const descriptorInput = halfPlanes(resizeRgb(resized, 3, DESCRIPTOR_SIDE, DESCRIPTOR_SIDE), DESCRIPTOR_NORMALIZATION);
-
-    return this.exclusive(async () => {
-      const detector = await this.detectorFor(w, h);
-      const { logits } = await this.run("detect keypoints", detector, {
-        image: new ort.Tensor("float16", detectorInput, [1, 3, h, w]),
-      });
-      const detections = decodeKeypoints(logits.data as Float32Array, w, h, this.cap);
-      const descriptors = await this.describe(descriptorInput, detections.points);
-      return collect(photo, mask, detections, descriptors);
-    });
-  }
-
-  private async describe(image: Uint16Array, points: Float32Array): Promise<Float32Array> {
-    if (points.length === 0) return new Float32Array(0);
-    this.descriptor ??= await this.session("descriptor", {});
-    delete this.models.descriptor; // its weights are on the GPU now
-    const taps = descriptorTaps(points);
-    const { descriptors } = await this.run("describe keypoints", this.descriptor, {
-      image: new ort.Tensor("float16", image, [1, 3, DESCRIPTOR_SIDE, DESCRIPTOR_SIDE]),
-      ...mapTaps("fine", taps.fine),
-      ...mapTaps("middle", taps.middle),
-      ...mapTaps("coarse", taps.coarse),
-      inside: new ort.Tensor("float32", taps.inside, [1, taps.inside.length]),
-    });
-    return descriptors.data as Float32Array;
+    const small = resizeRgba(resized, DESCRIPTOR_SIDE, DESCRIPTOR_SIDE);
+    // The GPU takes the work in the order it comes; while it has some, this thread is free.
+    const logits = await this.gpu.run("detect keypoints", async () => (await this.detectorFor(w, h)).run(resized.data));
+    const detections = decodeKeypoints(logits, w, h, this.cap);
+    if (detections.count === 0) return collect(photo, mask, detections, new Float32Array(0));
+    const taps = descriptorTaps(detections.points);
+    const descriptors = await this.gpu.run("describe keypoints", async () => (await this.descriptorNet()).run(small.data, taps));
+    return collect(photo, mask, detections, descriptors);
   }
 
   /** Frees the memory of the detector and descriptor. No photo can be extracted afterwards. */
-  releaseExtractor(): Promise<void> {
-    return this.exclusive(async () => {
-      for (const session of [...this.detectors.values(), this.descriptor]) await session?.release();
-      this.detectors.clear();
-      this.descriptor = null;
-      delete this.models.detector;
-      delete this.models.descriptor;
-    });
+  async releaseExtractor(): Promise<void> {
+    const nets = [...this.detectors.values(), ...(this.descriptor ? [this.descriptor] : [])];
+    const parts = this.weights?.parts ?? [];
+    this.detectors.clear();
+    this.descriptor = null;
+    this.weights = null;
+    for (const net of await Promise.allSettled(nets)) if (net.status === "fulfilled") net.value.destroy();
+    for (const part of parts) part.destroy();
   }
 
   async match(a: LomaFeatures, b: LomaFeatures): Promise<LomaMatches> {
@@ -127,13 +116,11 @@ export class LomaFrontend {
       groups.set(key, [...(groups.get(key) ?? []), k]);
     });
     await this.exclusive(async () => {
-      this.matcher ??= await this.session("matcher", {});
+      this.matcher ??= await this.matcherSession();
       for (const group of groups.values()) {
         const sides = [0, 1].map((side) => group.map((k) => pairs[k][side]));
-        const { best0, best1, score0 } = await this.run("match features", this.matcher, {
-          ...matcherInputs("0", sides[0]),
-          ...matcherInputs("1", sides[1]),
-        });
+        const inputs = { ...matcherInputs("0", sides[0]), ...matcherInputs("1", sides[1]) };
+        const { best0, best1, score0 } = await this.gpu.run("match features", () => this.matcher!.run(inputs));
         const [n0, n1] = [sides[0][0].count, sides[1][0].count];
         group.forEach((k, i) => {
           results[k] = mutualMatches(
@@ -154,7 +141,7 @@ export class LomaFrontend {
     await this.exclusive(async () => {
       await this.matcher?.release();
       this.matcher = null;
-      this.models = {};
+      this.graph = null;
       this.gpu.device.destroy();
     });
   }
@@ -166,35 +153,39 @@ export class LomaFrontend {
     return result;
   }
 
-  /** The detector is built for one image size: its shaders and buffers are then made once. */
-  private async detectorFor(width: number, height: number): Promise<ort.InferenceSession> {
-    const key = `${width}x${height}`;
-    let session = this.detectors.get(key);
-    if (!session) {
-      session = await this.session("detector", { height, width });
-      this.detectors.set(key, session);
-    }
-    return session;
+  private held(): Weights {
+    if (!this.weights) throw new Error("The LoMa networks were released.");
+    return this.weights;
   }
 
-  private session(name: ModelName, freeDimensionOverrides: Record<string, number>): Promise<ort.InferenceSession> {
-    const model = this.models[name];
-    if (!model) throw new Error(`The LoMa ${name} was released.`);
-    return this.gpu.run(`load the LoMa ${name}`, () =>
-      ort.InferenceSession.create(model.graph, {
-        // ONNX Runtime puts these on the GPU without a copy in its own memory, which never shrinks.
-        externalData: model.weights,
+  private detectorFor(width: number, height: number): Promise<DetectorNet> {
+    const key = `${width}x${height}`;
+    const net = this.detectors.get(key) ?? DetectorNet.create(this.gpu.device, this.held(), width, height);
+    this.detectors.delete(key);
+    this.detectors.set(key, net); // the last one used is the last one in the map
+    if (this.detectors.size > KEPT_SIZES) {
+      const [oldest, unused] = this.detectors.entries().next().value!;
+      this.detectors.delete(oldest);
+      void unused.then((old) => old.destroy(), () => undefined);
+    }
+    return net;
+  }
+
+  private descriptorNet(): Promise<DescriptorNet> {
+    return (this.descriptor ??= DescriptorNet.create(this.gpu.device, this.held(), this.cap));
+  }
+
+  private matcherSession(): Promise<ort.InferenceSession> {
+    const { graph } = this;
+    if (!graph) throw new Error("The LoMa matcher was released.");
+    return this.gpu.run("load the LoMa matcher", () =>
+      ort.InferenceSession.create(graph, {
         // Keeping no spare buffers between runs halves the peak memory and costs about 5% time.
         executionProviders: [{ name: "webgpu", device: this.gpu.device as never, storageBufferCacheMode: "lazyRelease" }],
-        freeDimensionOverrides,
         graphOptimizationLevel: "all",
         logSeverityLevel: 3, // errors; it warns about shape arithmetic on the CPU, which is meant to be there
       })
     );
-  }
-
-  private run(what: string, session: ort.InferenceSession, feeds: Record<string, ort.Tensor>) {
-    return this.gpu.run(what, () => session.run(feeds));
   }
 }
 
@@ -237,13 +228,6 @@ function collect(photo: RgbaImage, mask: Uint8Array | undefined, found: Detectio
     features.rgb.set(data.subarray(pixels[i] * 4, pixels[i] * 4 + 3), i * 3);
   });
   return features;
-}
-
-function mapTaps(name: string, { index, weight }: Taps): Record<string, ort.Tensor> {
-  return {
-    [`${name}_index`]: new ort.Tensor("int32", index, [index.length]),
-    [`${name}_weight`]: new ort.Tensor("float32", weight, [weight.length]),
-  };
 }
 
 /** One side of a batch of pairs; every photo has the same number of features. */

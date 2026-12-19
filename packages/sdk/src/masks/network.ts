@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import * as ort from "onnxruntime-web/webgpu";
 import { LomaGpu } from "../loma/gpu";
-import { loadModels } from "../loma/models";
+import { loadFiles, type ModelFile } from "../loma/models";
 import { halfPlanes } from "../loma/preprocess";
 import { LomaUnsupportedError } from "../loma/types";
 import { eomt, type MaskModel, type Output } from "./models";
@@ -47,7 +47,7 @@ export class MaskNetwork {
         if (wasmUrl) ort.env.wasm.wasmPaths = wasmUrl;
         const base = new URL(modelUrl, globalThis.location?.href);
         if (!base.pathname.endsWith("/")) base.pathname += "/";
-        const [{ graph }] = Object.values(await loadModels(base, onProgress));
+        const [graph] = (await loadFiles<{ network: ModelFile }>(base, ({ network }) => [network], onProgress)).data;
         const session = await gpu.run("load the mask network", () =>
           ort.InferenceSession.create(graph, {
             executionProviders: [{ name: "webgpu", device: gpu.device as never, storageBufferCacheMode: "lazyRelease" }],
