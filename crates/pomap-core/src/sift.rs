@@ -2,7 +2,8 @@
 //! Multi-scale SIFT-128 (DoG, sub-pixel refinement, RootSIFT) and a mutual nearest-neighbour
 //! matcher with Lowe's ratio test: the stand-in for LoMa in browsers that cannot run it.
 
-use crate::session::DESCRIPTOR;
+/// Values of one SIFT descriptor.
+pub const DESCRIPTOR: usize = 128;
 use anyhow::{Result, ensure};
 use std::f32::consts::PI;
 

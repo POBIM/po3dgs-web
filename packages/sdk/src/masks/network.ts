@@ -47,9 +47,9 @@ export class MaskNetwork {
         if (wasmUrl) ort.env.wasm.wasmPaths = wasmUrl;
         const base = new URL(modelUrl, globalThis.location?.href);
         if (!base.pathname.endsWith("/")) base.pathname += "/";
-        const [file] = Object.values(await loadModels(base, onProgress));
+        const [{ graph }] = Object.values(await loadModels(base, onProgress));
         const session = await gpu.run("load the mask network", () =>
-          ort.InferenceSession.create(file, {
+          ort.InferenceSession.create(graph, {
             executionProviders: [{ name: "webgpu", device: gpu.device as never, storageBufferCacheMode: "lazyRelease" }],
             graphOptimizationLevel: "all",
             logSeverityLevel: 3,

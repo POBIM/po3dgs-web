@@ -55,7 +55,7 @@ fn matches_impl(
     }
     // f32 copies for the inner loop: LoMa (completion) compares unit-length descriptors,
     // SIFT its stored ones. Scaling here is the same arithmetic completion did in place.
-    let descriptors = |fs: &[Feature]| -> Result<Vec<[f32; 128]>> {
+    let descriptors = |fs: &[Feature]| -> Result<Vec<[f32; crate::features::DESCRIPTOR]>> {
         fs.iter().map(|f| if loma { f.unit_descriptor() } else { Ok(f.descriptor_f32()) }).collect()
     };
     let (ad, bd) = (descriptors(a)?, descriptors(b)?);

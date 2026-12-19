@@ -125,12 +125,13 @@ function pick(f: LomaFeatures, rows: Uint32Array): LomaFeatures {
 /** The first `count` features. They are sorted best first. */
 function best(f: LomaFeatures, count: number): LomaFeatures {
   if (f.count <= count) return f;
+  const length = f.descriptors.length / f.count;
   return {
     ...f,
     count,
     keypoints: f.keypoints.slice(0, 2 * count),
     scores: f.scores.slice(0, count),
-    descriptors: f.descriptors.slice(0, 128 * count),
+    descriptors: f.descriptors.slice(0, length * count),
     rgb: f.rgb.slice(0, 3 * count),
   };
 }
@@ -306,7 +307,7 @@ export async function reconstruct(
             events?.pair(session, a, b, "completion");
             added(++done, pairs.length / 2);
           },
-          fisheye !== undefined
+          lens
         );
         session.complete();
       } catch (err) {

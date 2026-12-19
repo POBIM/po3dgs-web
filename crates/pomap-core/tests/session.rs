@@ -489,9 +489,12 @@ fn wrong_input_is_named_instead_of_reconstructed() {
     let mut session = Session::new(Options::default()).unwrap();
     assert!(session.plan_pairs().is_err(), "no photos");
     let short = ImageInput {
-        name: "a.jpg", width: 10, height: 10, focal_px: None, keypoints: &[1., 1.], scores: &[0.5], descriptors: &[0.; 256], rgb: &[0; 3],
+        name: "a.jpg", width: 10, height: 10, focal_px: None, keypoints: &[1., 1.], scores: &[0.5], descriptors: &[0.; 64], rgb: &[0; 3],
     };
-    assert!(error(session.add_image(&short)).contains("128 descriptor values"), "a 256-value descriptor is refused");
+    assert!(error(session.add_image(&short)).contains("256 or 128 descriptor values"), "a 64-value descriptor is refused");
+    for (name, descriptor) in [("loma.jpg", &[0.1; 256][..]), ("sift.jpg", &[0.1; 128][..])] {
+        Session::new(Options::default()).unwrap().add_image(&ImageInput { name, descriptors: descriptor, ..short }).unwrap();
+    }
     add(&mut session, 0, &c.views[0], None).unwrap();
     assert!(error(add(&mut session, 0, &c.views[0], None)).contains("duplicate"));
     add(&mut session, 1, &c.views[1], None).unwrap();

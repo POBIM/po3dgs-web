@@ -257,7 +257,7 @@ pub fn initialize<F: FeatureView>(scene: &mut crate::scene::Scene, data: &BTreeM
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::Feature;
+    use crate::features::{Feature, descriptor_from_f32};
     use nalgebra::{Rotation3, Vector3 as V};
 
     /// Synthetic scene: points in front of a forward-walking, slightly turning camera.
@@ -284,7 +284,7 @@ mod tests {
                 let (u, v) = (focal * p.x / p.z + w as f64 / 2. + (uniform() - 0.5), focal * p.y / p.z + h as f64 / 2. + (uniform() - 0.5));
                 if u < 0. || v < 0. || u >= w as f64 || v >= h as f64 { continue; }
                 ids.insert(k, fs.len());
-                fs.push(Feature { loma: true, sensor: 1, id: fs.len() as u32, u, v, scale: 1., angle: 0., response: 1., rgb: [0; 3], descriptor: [half::f16::ZERO; 128] });
+                fs.push(Feature { loma: true, sensor: 1, id: fs.len() as u32, u, v, scale: 1., angle: 0., response: 1., rgb: [0; 3], descriptor: descriptor_from_f32(&[]) });
             }
             data.insert(i as u32 + 1, fs);
             visible.push(ids);

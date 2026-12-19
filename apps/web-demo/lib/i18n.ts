@@ -117,7 +117,7 @@ const STRINGS = {
   "welcome.part.loma": ["โมเดล AI ที่หาและจับคู่จุดระหว่างภาพ", "AI models that find and match points between photos"],
   "welcome.part.lightglue": ["โครงสร้างที่ตัวจับคู่ของ LoMa ต่อยอดมา", "The design that LoMa's matcher builds on"],
   "welcome.part.eomt": ["โมเดล AI ที่หาคน รถ สัตว์ และท้องฟ้าในภาพ", "The AI model that finds people, vehicles, animals and sky in photos"],
-  "welcome.part.dinov2": ["โมเดลพื้นฐานที่ EoMT ต่อยอดมา", "The base model that EoMT builds on"],
+  "welcome.part.dinov2": ["โมเดลพื้นฐานที่อยู่ใน LoMa และ EoMT", "The base model inside LoMa and EoMT"],
   "welcome.part.brush": ["ส่วนเรนเดอร์และเทรน splat ที่เรานำมาดัดแปลง", "Rendering and training code for splats, which we adapted"],
   "welcome.part.burn": ["คำนวณบนการ์ดจอผ่าน WebGPU", "Computing on the graphics card through WebGPU"],
   "welcome.part.onnx": ["รันโมเดล AI ในเบราว์เซอร์", "Runs the AI models in the browser"],
@@ -126,8 +126,8 @@ const STRINGS = {
   "welcome.part.font": ["ฟอนต์ไทยและอังกฤษ", "The Thai and Latin font"],
   "parts.loma.title": ["เรื่องที่ควรรู้เกี่ยวกับโมเดล LoMa", "Worth knowing about the LoMa models"],
   "parts.loma.text": [
-    "ผู้พัฒนาเผยแพร่ LoMa ภายใต้ MIT และมีรุ่นแยกต่างหากที่เทรนด้วยชุดข้อมูลที่อนุญาตเชิงพาณิชย์เท่านั้น รุ่นเล็ก B128 ที่ใช้ในแอปนี้ไม่ใช่รุ่นนั้น ถ้างานของคุณต้องการหลักประกันเรื่องข้อมูลที่ใช้เทรน ควรสอบถามผู้พัฒนาก่อน",
-    "Its authors publish LoMa under MIT. They also offer separate versions trained only on commercially licensed datasets, and the small B128 version used here is not one of those. If your work needs a guarantee about the training data, ask the authors first.",
+    "แอปนี้ใช้ LoMa-B ชุดที่ผู้พัฒนาระบุว่าเทรนด้วยชุดข้อมูลที่อนุญาตเชิงพาณิชย์เท่านั้น และเผยแพร่ภายใต้ MIT ส่วนตัวหาจุด (DaD) เป็นไฟล์เดียวกับใน LoMa รุ่นอื่น และผู้พัฒนาไม่ได้บอกว่าคำยืนยันนี้รวมถึงตัวหาจุดด้วยหรือไม่ ถ้างานของคุณต้องการหลักประกันเรื่องข้อมูลที่ใช้เทรน ควรสอบถามผู้พัฒนาก่อน",
+    "This app uses the LoMa-B weights that, according to their authors, were trained only on commercially licensed datasets. They are published under MIT. The part that finds the points (DaD) is the same file as in the other versions of LoMa, and the authors do not say whether their statement covers it. If your work needs a guarantee about the training data, ask the authors first.",
   ],
   "parts.eomt.title": ["เรื่องที่ควรรู้เกี่ยวกับโมเดล EoMT", "Worth knowing about the EoMT model"],
   "parts.eomt.text": [

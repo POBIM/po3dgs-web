@@ -119,7 +119,7 @@ impl PomapSession {
     /// Adds the next photo in capture order and returns its index.
     ///
     /// `keypoints` holds x, y in pixels of the photo (the centre of the first pixel is 0.5, 0.5),
-    /// `descriptors` 128 values and `rgb` 3 bytes per feature, strongest feature first. Leave
+    /// `descriptors` 256 values (128 for SIFT) and `rgb` 3 bytes per feature, strongest feature first. Leave
     /// `focalPx` out when the focal length is unknown.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(js_name = addImage)]

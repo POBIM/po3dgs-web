@@ -2,7 +2,23 @@
 
 /** `manifest.json`, as tools/loma-bench/convert.py writes it beside the model files. */
 export type ModelName = "detector" | "descriptor" | "matcher";
-export type ModelManifest = Record<ModelName, { file: string; bytes: number; sha256: string }>;
+export interface ModelFile {
+  file: string;
+  bytes: number;
+  sha256: string;
+}
+/** A network and the files with its larger weights, each small enough for GitHub. */
+export type ModelManifest = Record<ModelName, ModelFile & { weights?: ModelFile[] }>;
+
+/** A network as ONNX Runtime takes it. */
+export interface Model {
+  graph: Uint8Array<ArrayBuffer>;
+  weights: { path: string; data: Uint8Array<ArrayBuffer> }[];
+}
+
+/** Times a file is asked for again without getting any further. */
+const RETRIES = 3;
+const WAIT_MS = 1000;
 
 const CACHE_NAME = "po3dgs-loma-models";
 
@@ -15,79 +31,102 @@ async function openCache(): Promise<Cache | null> {
   }
 }
 
-async function isIntact(data: Uint8Array<ArrayBuffer>, entry: { bytes: number; sha256: string }): Promise<boolean> {
+async function isIntact(data: Uint8Array<ArrayBuffer>, entry: ModelFile): Promise<boolean> {
   if (data.length !== entry.bytes) return false;
   if (!globalThis.crypto?.subtle) return true; // insecure page: the length has to do
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
   return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("") === entry.sha256;
 }
 
-async function request(url: URL, signal?: AbortSignal, cache?: RequestCache): Promise<Response> {
-  const response = await fetch(url, { signal, cache });
-  if (!response.ok) throw new Error(`Could not download ${url.href}: HTTP ${response.status}.`);
+async function request(url: URL, init?: RequestInit): Promise<Response> {
+  const response = await fetch(url, init);
+  if (!response.ok) throw new Refused(`Could not download ${url.href}: HTTP ${response.status}.`);
   return response;
 }
 
-async function download(url: URL, size: number, onBytes: (count: number) => void, signal?: AbortSignal) {
-  const response = await request(url, signal);
-  if (!response.body) throw new Error(`Could not download ${url.href}: empty response.`);
+/** The server has answered, and will not change its mind. */
+class Refused extends Error {}
+
+/**
+ * Reads the file into one buffer of its full size. When the connection breaks, it goes on from
+ * where it was; a server that cannot do that starts again.
+ */
+export async function download(url: URL, size: number, onBytes: (count: number) => void, signal?: AbortSignal, waitMs = WAIT_MS) {
   const data = new Uint8Array(size);
   let at = 0;
-  for (const reader = response.body.getReader(); ; ) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (at + value.length > size) throw new Error(`${url.href} is larger than its manifest says.`);
-    data.set(value, at);
-    at += value.length;
-    onBytes(at);
+  for (let failures = 0; ; ) {
+    const before = at;
+    try {
+      const response = await request(url, { signal, headers: at > 0 ? { Range: `bytes=${at}-` } : undefined });
+      if (response.status !== 206) at = 0;
+      if (!response.body) throw new Refused(`Could not download ${url.href}: empty response.`);
+      for (const reader = response.body.getReader(); ; ) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (at + value.length > size) throw new Refused(`${url.href} is larger than its manifest says.`);
+        data.set(value, at);
+        at += value.length;
+        onBytes(at);
+      }
+      if (at === size) return data;
+      throw new Error(`${url.href} ended after ${at} of ${size} bytes.`);
+    } catch (error) {
+      failures = at > before ? 1 : failures + 1;
+      if (signal?.aborted || error instanceof Refused || failures > RETRIES) throw error;
+      await new Promise((resume) => setTimeout(resume, waitMs * failures));
+    }
   }
-  return data.subarray(0, at);
 }
 
 /**
  * The three models from the folder `base`, from the browser's cache where they are there already.
  * File names carry their hash, so a new model version is a new cache entry; old ones are dropped.
+ * Every file is cached as soon as it is complete, so a visit that was cut off is not lost.
  */
 export async function loadModels(
   base: URL,
   onProgress?: (loadedBytes: number, totalBytes: number) => void,
   signal?: AbortSignal
-): Promise<Record<ModelName, Uint8Array<ArrayBuffer>>> {
-  const manifest = (await (await request(new URL("manifest.json", base), signal, "no-cache")).json()) as ModelManifest;
+): Promise<Record<ModelName, Model>> {
+  const manifest = (await (await request(new URL("manifest.json", base), { signal, cache: "no-cache" })).json()) as ModelManifest;
   const names = Object.keys(manifest) as ModelName[];
-  const total = names.reduce((sum, name) => sum + manifest[name].bytes, 0);
+  const files = names.flatMap((name) => [manifest[name], ...(manifest[name].weights ?? [])]);
+  const total = files.reduce((sum, file) => sum + file.bytes, 0);
   const cache = await openCache();
-  const loaded = new Map<ModelName, number>();
-  const progress = (name: ModelName, count: number) => {
-    loaded.set(name, count);
+  const loaded = new Map<string, number>();
+  const progress = (file: string, count: number) => {
+    loaded.set(file, count);
     onProgress?.([...loaded.values()].reduce((a, b) => a + b, 0), total);
   };
 
+  const load = async (entry: ModelFile): Promise<Uint8Array<ArrayBuffer>> => {
+    const url = new URL(entry.file, base);
+    const hit = await cache?.match(url);
+    if (hit) {
+      const data = new Uint8Array(await hit.arrayBuffer());
+      if (await isIntact(data, entry)) {
+        progress(entry.file, entry.bytes);
+        return data;
+      }
+      await cache?.delete(url);
+    }
+    const data = await download(url, entry.bytes, (count) => progress(entry.file, count), signal);
+    if (!(await isIntact(data, entry))) throw new Error(`${url.href} does not match its checksum.`);
+    // A full disk only costs the next visit a download.
+    await cache?.put(url, new Response(data)).catch(() => undefined);
+    return data;
+  };
   const models = await Promise.all(
     names.map(async (name) => {
-      const entry = manifest[name];
-      const url = new URL(entry.file, base);
-      const hit = await cache?.match(url);
-      if (hit) {
-        const data = new Uint8Array(await hit.arrayBuffer());
-        if (await isIntact(data, entry)) {
-          progress(name, entry.bytes);
-          return [name, data] as const;
-        }
-        await cache?.delete(url);
-      }
-      const data = await download(url, entry.bytes, (count) => progress(name, count), signal);
-      if (!(await isIntact(data, entry))) throw new Error(`${url.href} does not match its checksum.`);
-      // A full disk only costs the next visit a download.
-      await cache?.put(url, new Response(data)).catch(() => undefined);
-      return [name, data] as const;
+      const [graph, ...weights] = await Promise.all([manifest[name], ...(manifest[name].weights ?? [])].map(load));
+      return [name, { graph, weights: weights.map((data, k) => ({ path: manifest[name].weights![k].file, data })) }] as const;
     })
   );
 
-  const wanted = new Set(names.map((name) => new URL(manifest[name].file, base).href));
+  const wanted = new Set(files.map(({ file }) => new URL(file, base).href));
   const folder = new URL(".", base).href;
   for (const old of (await cache?.keys()) ?? []) {
     if (old.url.startsWith(folder) && !wanted.has(old.url)) await cache?.delete(old);
   }
-  return Object.fromEntries(models) as Record<ModelName, Uint8Array<ArrayBuffer>>;
+  return Object.fromEntries(models) as Record<ModelName, Model>;
 }

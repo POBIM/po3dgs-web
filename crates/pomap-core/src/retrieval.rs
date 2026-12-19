@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const VERSION: &str = "centered-vlad64-mnn512-v1";
 const K: usize = 64;
-const D: usize = 128;
+const D: usize = crate::features::DESCRIPTOR;
 const LLOYD_ITERATIONS: usize = 10;
 /// Total k-means training descriptors (spread over the bodies, 16..128 each).
 const TRAINING_TOTAL: usize = 40_000;

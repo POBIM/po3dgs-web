@@ -27,7 +27,7 @@ use crate::{
     coarse_to_fine::Planner,
     completion::{self, Edges, Keypoint},
     dual_fisheye::{self, DualFisheyeRig},
-    features::{Feature, MapFeature, STOP, descriptor_from_f32},
+    features::{DESCRIPTOR, Feature, MapFeature, STOP, descriptor_from_f32},
     focal,
     geometry::{self, Pose, Verification},
     mapper,
@@ -49,8 +49,8 @@ use std::{
 };
 use web_time::Instant;
 
-/// Length of one feature descriptor (LoMa B128).
-pub const DESCRIPTOR: usize = 128;
+/// Lengths of one feature descriptor that [`Session::add_image`] takes: LoMa-B and SIFT.
+pub const DESCRIPTORS: [usize; 2] = [DESCRIPTOR, crate::sift::DESCRIPTOR];
 /// Longest power-of-two frame gap that is proposed without looking at the photos.
 const MAX_TEMPORAL_GAP: u32 = 64;
 /// Fewest verified matches of a pair that predict where its other features went (desktop: twice
@@ -150,7 +150,7 @@ pub struct ImageInput<'a> {
     pub keypoints: &'a [f32],
     /// Detector confidence, 0..1.
     pub scores: &'a [f32],
-    /// [`DESCRIPTOR`] values per feature.
+    /// 256 (LoMa-B) or 128 (SIFT) values per feature.
     pub descriptors: &'a [f32],
     /// Three bytes per feature.
     pub rgb: &'a [u8],
@@ -368,15 +368,17 @@ impl Session {
         ensure!(!image.name.is_empty() && !image.name.contains('\0'), "invalid photo name");
         ensure!(self.scene.frames.iter().all(|f| f.views[0].name != image.name), "duplicate photo name {}", image.name);
         let n = image.scores.len();
+        let length = DESCRIPTORS.into_iter().find(|d| image.descriptors.len() == d * n);
         ensure!(
-            image.keypoints.len() == 2 * n && image.descriptors.len() == DESCRIPTOR * n && image.rgb.len() == 3 * n,
-            "{}: {n} scores need {} keypoint values, {} descriptor values and {} colour bytes; got {}, {} and {}",
-            image.name, 2 * n, DESCRIPTOR * n, 3 * n, image.keypoints.len(), image.descriptors.len(), image.rgb.len(),
+            image.keypoints.len() == 2 * n && length.is_some() && image.rgb.len() == 3 * n,
+            "{}: {n} scores need {} keypoint values, {} or {} descriptor values and {} colour bytes; got {}, {} and {}",
+            image.name, 2 * n, DESCRIPTORS[0] * n, DESCRIPTORS[1] * n, 3 * n, image.keypoints.len(), image.descriptors.len(), image.rgb.len(),
         );
         ensure!(
             image.keypoints.iter().chain(image.scores).chain(image.descriptors).all(|v| v.is_finite()),
             "{}: features hold a value that is not finite", image.name,
         );
+        let length = length.unwrap_or(DESCRIPTOR);
         let sensor = self.sensor_for(image)?;
 
         let lens = (self.options.capture == Capture::DualFisheye).then(|| self.scene.sensor(sensor)).transpose()?;
@@ -398,7 +400,6 @@ impl Session {
         let features: Vec<Feature> = (0..n)
             .filter_map(|i| {
                 let id = kept[i]?;
-                let descriptor: &[f32; DESCRIPTOR] = image.descriptors[i * DESCRIPTOR..][..DESCRIPTOR].try_into().ok()?;
                 Some(Feature {
                     loma: true,
                     sensor,
@@ -409,7 +410,7 @@ impl Session {
                     angle: 0.,
                     response: image.scores[i],
                     rgb: [image.rgb[3 * i], image.rgb[3 * i + 1], image.rgb[3 * i + 2]],
-                    descriptor: descriptor_from_f32(descriptor),
+                    descriptor: descriptor_from_f32(&image.descriptors[i * length..][..length]),
                 })
             })
             .collect();
