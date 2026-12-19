@@ -207,7 +207,9 @@ class SharedViewer {
   }
 
   look(at: ViewerPreset | { camera: number }): void {
-    this.viewer?.look(at);
+    if (this.viewer) return this.viewer.look(at);
+    // The view is still starting, so the choice waits for it. The page shows a failed start.
+    this.start().then((viewer) => viewer.look(at), () => undefined);
   }
 
   reset(): void {
