@@ -6,6 +6,8 @@
 export const PIPELINE_STEPS = [
   /** Choosing photos from a video. */
   "frames",
+  /** Finding people, vehicles, animals and the sky, when they are to be left out. */
+  "masks",
   "features",
   "matching",
   "cameras",
@@ -54,6 +56,8 @@ export type PipelineEvent =
   | { type: "photos"; photos: File[] }
   /** Sent at the start of a step, while it goes on, and once with `finished` at its end. */
   | { type: "step"; step: PipelineStep; done: number; total: number; finished: boolean }
+  /** What is left out of a photo: `removed` and `sky` are shares of it, `mask` is null when nothing is. */
+  | { type: "mask"; photo: number; mask: Blob | null; removed: number; sky: number }
   /** `kept` features place the cameras; all `count` of them may become points at the end. */
   | { type: "features"; photo: number; count: number; kept: number }
   | { type: "pair"; pair: PairRecord }

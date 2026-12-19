@@ -16,6 +16,7 @@ import {
   viewSplats,
   type AdapterSummary,
   type DeviceProfileId,
+  type MaskTargets,
   type PipelineEvent,
   type ProjectMeta,
   type SfmReconstruction,
@@ -86,6 +87,8 @@ export interface StudioState {
   recommended: DeviceProfileId;
   profile: DeviceProfileId;
   settings: SettingsForm;
+  /** What to leave out of the photos. With nothing chosen the model for it is not even loaded. */
+  leaveOut: MaskTargets;
   staged: StagedInput | null;
   importError: string | null;
   /** The project that was saved last. */
@@ -168,6 +171,7 @@ class StudioSession {
     recommended: "balanced",
     profile: "balanced",
     settings: settingsOf("balanced"),
+    leaveOut: {},
     staged: null,
     importError: null,
     latest: null,
@@ -324,6 +328,11 @@ class StudioSession {
     this.set({ settings: { ...this.state.settings, [key]: value } });
   };
 
+  toggleLeaveOut = (target: keyof MaskTargets): void => {
+    const { leaveOut } = this.state;
+    this.set({ leaveOut: { ...leaveOut, [target]: !leaveOut[target] } });
+  };
+
   private get options() {
     const { settings, profile } = this.state;
     const p = DEVICE_PROFILES[profile];
@@ -413,6 +422,7 @@ class StudioSession {
         sfm: {
           lomaModelUrl: new URL("models/loma/", document.baseURI).href,
           denseFeatures: DEVICE_PROFILES[this.state.profile].denseFeatures,
+          masks: { modelUrl: new URL("models/eomt/", document.baseURI).href, targets: this.state.leaveOut },
         },
         signal,
         onEvents: (events: PipelineEvent[]) => {

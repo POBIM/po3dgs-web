@@ -56,7 +56,7 @@ export interface PhotoPipelineOptions {
   maxDim?: number;
   trainConfig?: TrainConfig;
   /** How the cameras are placed, e.g. where the LoMa models are. */
-  sfm?: Pick<SfmOptions, "lomaModelUrl" | "photoMaxDim" | "denseFeatures">;
+  sfm?: Pick<SfmOptions, "lomaModelUrl" | "photoMaxDim" | "denseFeatures" | "masks">;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
   /** What each step finds: features, pairs, cameras and points. */

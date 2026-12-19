@@ -23,6 +23,12 @@ taken out so that they run in a browser.
 A built app also includes the LoMa feature models (MIT; the matcher builds on LightGlue,
 Apache-2.0), converted for WebGPU; see docs/LICENSE-loma.txt.
 
+A built app also includes the EoMT segmentation model (MIT, Copyright (c) 2025 Mobile Perception
+Systems Lab at TU/e), which builds on DINOv2 (Apache-2.0, Copyright (c) Meta Platforms, Inc. and
+affiliates), converted for WebGPU; see docs/LICENSE-eomt.txt. The mask code (packages/sdk/src/masks)
+is adapted from the PO3DGS desktop app and POMap and retains the Apache License, Version 2.0
+(LICENSE-APACHE).
+
 This product includes rendering, loss, prefix-sum, radix-sort, Adam, scale initialization,
 and refinement components adapted from POSplats (MIT AND Apache-2.0) and upstream Brush
 (https://github.com/ArthurBrussee/brush), licensed under Apache-2.0:

@@ -1002,6 +1002,38 @@ a.btn-subtle {
   background: var(--surface);
 }
 
+.leave-out-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.leave-out-choices label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.leave-out-choices label:has(:checked) {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.leave-out-choices input {
+  accent-color: var(--accent);
+}
+
+.leave-out-choices + p {
+  margin-top: 8px;
+}
+
 .two-col-cards {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

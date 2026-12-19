@@ -1,4 +1,4 @@
-import { DEVICE_PROFILES, type DeviceProfileId } from "@po3dgs/web-sdk";
+import { DEVICE_PROFILES, type DeviceProfileId, type MaskTargets } from "@po3dgs/web-sdk";
 import type { I18nKey, Lang } from "../lib/i18n";
 import { studio, type SettingsForm } from "../lib/session";
 import type { ThemeChoice } from "../lib/theme";
@@ -13,6 +13,10 @@ const FIELDS: Array<{ key: keyof SettingsForm; label: I18nKey; min: number; max:
   { key: "videoFps", label: "settings.video_fps", min: 0.1, max: 30, step: 0.1 },
   { key: "videoFrames", label: "settings.video_frames", min: 6, max: 4000, step: 1 },
 ];
+
+const LEAVE_OUT: Array<keyof MaskTargets> = ["people", "animals", "sky", "vehicles"];
+/** Size of the model that finds them, from `npm run build:models`. */
+const LEAVE_OUT_MB = 48;
 
 const THEMES: ThemeChoice[] = ["system", "light", "dark"];
 const LANGS: Array<[Lang, string]> = [
@@ -84,6 +88,8 @@ export function SettingsPage() {
         </div>
       </div>
 
+      <LeaveOut />
+
       <div className="two-col-cards">
         <Appearance />
         <GpuCard />
@@ -104,6 +110,29 @@ export function SettingsPage() {
         </div>
       </div>
     </section>
+  );
+}
+
+function LeaveOut() {
+  const t = useT();
+  const leaveOut = useStudio((s) => s.leaveOut);
+  // A COLMAP project comes with its cameras, and with the masks it had.
+  const colmap = useStudio((s) => s.staged?.kind === "colmap");
+  if (colmap) return null;
+  return (
+    <div className="card leave-out">
+      <h2 className="section-title">{t("leave_out.title")}</h2>
+      <p className="small muted">{t("leave_out.hint", LEAVE_OUT_MB)}</p>
+      <div className="leave-out-choices">
+        {LEAVE_OUT.map((target) => (
+          <label key={target}>
+            <input type="checkbox" checked={leaveOut[target] === true} onChange={() => studio.toggleLeaveOut(target)} />
+            {t(`leave_out.${target}`)}
+          </label>
+        ))}
+      </div>
+      {leaveOut.vehicles && <p className="small muted">{t("leave_out.parked")}</p>}
+    </div>
   );
 }
 

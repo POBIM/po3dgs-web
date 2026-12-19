@@ -29,6 +29,11 @@ function stepLabelKey(step: PipelineStep) {
   return `proc.step.${step}` as const;
 }
 
+/** The steps of this job. Most jobs leave nothing out of their photos. */
+function stepsOf(steps: readonly StepTiming[]): readonly PipelineStep[] {
+  return steps.some((s) => s.step === "masks") ? PIPELINE_STEPS : PIPELINE_STEPS.filter((step) => step !== "masks");
+}
+
 /** Decide which view matches what the job is currently doing when Follow is on. */
 function followTargetTab(
   lifecycle: JobLifecycle,
@@ -59,7 +64,7 @@ function followTargetTab(
   current ??= steps[steps.length - 1];
 
   if (current) {
-    if (current.step === "frames" || current.step === "features") return "frames";
+    if (current.step === "frames" || current.step === "masks" || current.step === "features") return "frames";
     if (current.step === "matching" || current.step === "radius" || current.step === "completion") {
       return hasPairs ? "pairs" : hasPhotos ? "frames" : "pairs";
     }
@@ -362,7 +367,7 @@ function JobHeader({
         if (s.ended !== null) progressSum += 1;
         else if (s.total > 0) progressSum += Math.min(1, s.done / s.total);
       }
-      pct = Math.min(99, Math.round((progressSum / PIPELINE_STEPS.length) * 100));
+      pct = Math.min(99, Math.round((progressSum / stepsOf(log.steps).length) * 100));
     }
   }
 
@@ -612,7 +617,7 @@ function StepStrip() {
 
   return (
     <div className="process-steps" role="list" aria-label={t("proc.log.steps")}>
-      {PIPELINE_STEPS.map((step, idx) => {
+      {stepsOf(log.steps).map((step, idx) => {
         const timing = byStep.get(step);
         let status: "waiting" | "running" | "done" | "failed" = "waiting";
         let detail = "";
@@ -752,7 +757,7 @@ function LogSidePanel({ onClose }: { onClose: () => void }) {
 
       {log.steps.length > 0 && (
         <div className="process-log-steps">
-          {PIPELINE_STEPS.map((step) => {
+          {stepsOf(log.steps).map((step) => {
             const timing = byStep.get(step);
             let mark: "pending" | "active" | "done" | "failed" = "pending";
             let meta = t("proc.log.waiting");

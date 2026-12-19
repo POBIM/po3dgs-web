@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { makeMasks, type MaskTargets } from "../masks";
 import type { PipelineListener } from "../pipeline";
 import type { SfmReconstruction } from "../types";
 import type { SfmOutput, SfmPhoto } from "./reconstruct";
@@ -17,10 +18,42 @@ export interface SfmOptions {
   denseFeatures?: number;
   /** Long edge of the straightened photos the result holds (default 1920). */
   photoMaxDim?: number;
+  /** What to leave out of the cameras and the model; without it the photos are used as they are. */
+  masks?: { modelUrl: string; targets: MaskTargets };
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
   /** What each step does. Nothing is prepared for it when it is left out. */
   onEvents?: PipelineListener;
+}
+
+/** Adds its mask to each photo. Returns why it could not, and then the photos are used as they are. */
+async function addMasks(photos: SfmPhoto[], { masks, signal, onProgress, onEvents }: SfmOptions): Promise<string | null> {
+  if (!masks || !Object.values(masks.targets).some(Boolean)) return null;
+  let done = 0;
+  const step = (finished: boolean) => onEvents?.([{ type: "step", step: "masks", done, total: photos.length, finished }]);
+  step(false);
+  try {
+    const found = await makeMasks(photos.map((p) => p.file), {
+      ...masks,
+      signal,
+      onProgress: (loaded, total) => {
+        if (loaded < total) onProgress?.(`Downloading the model that finds people and sky (${Math.round(loaded / 1e6)}/${Math.round(total / 1e6)} MB)…`, 0);
+      },
+      onPhoto: (photo, { mask, stats }) => {
+        done++;
+        onEvents?.([{ type: "mask", photo, mask, removed: stats.removed, sky: stats.sky }]);
+        step(false);
+        onProgress?.(`Looking for people and sky in photo ${done}/${photos.length}…`, 0);
+      },
+    });
+    found.forEach(({ mask }, i) => (photos[i].mask = mask));
+    return null;
+  } catch (err) {
+    signal?.throwIfAborted();
+    return err instanceof Error ? err.message : String(err);
+  } finally {
+    step(true);
+  }
 }
 
 function runWorker(request: SfmRequest, { signal, onProgress, onEvents }: SfmOptions): Promise<SfmOutput> {
@@ -62,6 +95,7 @@ export async function reconstructFromPhotoFiles(
   }
   options.signal?.throwIfAborted();
   options.onEvents?.([{ type: "photos", photos: chosen }]);
+  const problem = await addMasks(photos, options);
   const { photos: straight, ...model } = await runWorker(
     {
       photos,
@@ -72,6 +106,7 @@ export async function reconstructFromPhotoFiles(
     },
     options
   );
+  if (problem) model.stats.warnings.unshift(`People and sky were not taken out (${problem}).`);
   const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
   const masked = straight.filter((p) => p.mask);
   return {

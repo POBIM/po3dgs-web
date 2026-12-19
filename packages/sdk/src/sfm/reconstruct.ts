@@ -6,6 +6,7 @@
  */
 import { PomapSession, undistort } from "../../pkg-pomap/pomap_wasm.js";
 import type { LomaFeatures, LomaMatches } from "../loma";
+import { decodeMask, encodeMask, featuresOutsideMask, maskToPixels, pixelsToMask, resizeMask } from "../masks/apply";
 import type { MapSnapshot, PairPass } from "../pipeline";
 import type { CameraPoseExport, SfmStats } from "../types";
 import type { PipelineReporter } from "./events";
@@ -28,6 +29,8 @@ export interface FeatureFrontend {
 export interface SfmPhoto {
   name: string;
   file: Blob;
+  /** What of the photo not to use (see ../masks); null or missing when all of it counts. */
+  mask?: Blob | null;
 }
 
 export interface StraightPhoto extends SfmPhoto {
@@ -77,6 +80,17 @@ async function matchPairs(
   }
 }
 
+/** The features at `rows`, in that order. */
+function pick(f: LomaFeatures, rows: Uint32Array): LomaFeatures {
+  const take = <T extends Float32Array | Uint8Array>(from: T, size: number): T => {
+    const out = new (from.constructor as new (length: number) => T)(rows.length * size);
+    rows.forEach((row, i) => out.set(from.subarray(row * size, (row + 1) * size), i * size));
+    return out;
+  };
+  const [keypoints, scores] = [take(f.keypoints, 2), take(f.scores, 1)];
+  return { ...f, count: rows.length, keypoints, scores, descriptors: take(f.descriptors, f.descriptors.length / f.count), rgb: take(f.rgb, 3) };
+}
+
 /** The first `count` features. They are sorted best first. */
 function best(f: LomaFeatures, count: number): LomaFeatures {
   if (f.count <= count) return f;
@@ -102,25 +116,19 @@ async function straighten(photo: SfmPhoto, camera: CameraPoseExport, maxDim: num
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(bitmap, 0, 0, width, height);
   bitmap.close();
-  const pixels = camera.k ? ctx.getImageData(0, 0, width, height) : null;
-  if (pixels) {
-    const s = width / camera.width;
-    pixels.data.set(undistort(new Uint8Array(pixels.data.buffer), width, height, camera.fx * s, camera.cx * s, camera.cy * s, camera.k!));
+  const s = width / camera.width;
+  const bend = (rgba: Uint8Array) => (camera.k ? undistort(rgba, width, height, camera.fx * s, camera.cx * s, camera.cy * s, camera.k) : rgba);
+  if (camera.k) {
+    const pixels = ctx.getImageData(0, 0, width, height);
+    pixels.data.set(bend(new Uint8Array(pixels.data.buffer)));
     ctx.putImageData(pixels, 0, 0);
   }
   const file = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.95 });
 
-  // JPEG has no transparency, so the rim without a picture goes into a mask.
-  let rim = false;
-  for (let i = 0; pixels && i < pixels.data.length; i += 4) {
-    const seen = pixels.data[i + 3];
-    rim ||= seen === 0;
-    pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = seen;
-    pixels.data[i + 3] = 255;
-  }
-  if (!pixels || !rim) return { name: photo.name, file, mask: null };
-  ctx.putImageData(pixels, 0, 0);
-  return { name: photo.name, file, mask: await canvas.convertToBlob({ type: "image/png" }) };
+  // JPEG has no transparency, so the rim without a picture joins what else is not to be used.
+  if (!camera.k && !photo.mask) return { name: photo.name, file, mask: null };
+  const own = photo.mask ? resizeMask(await decodeMask(photo.mask), width, height) : { width, height, data: new Uint8Array(width * height).fill(255) };
+  return { name: photo.name, file, mask: await encodeMask(pixelsToMask(bend(maskToPixels(own)), width, height)) };
 }
 
 export async function reconstruct(
@@ -159,7 +167,8 @@ export async function reconstruct(
       // The values in the file, as the desktop app reads them, whatever the colour profile.
       const bitmap = await createImageBitmap(photo.file, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
       try {
-        return await frontend.extract(bitmap);
+        const f = await frontend.extract(bitmap);
+        return photo.mask ? pick(f, featuresOutsideMask(await decodeMask(photo.mask), f.width, f.height, f.keypoints)) : f;
       } finally {
         bitmap.close();
       }

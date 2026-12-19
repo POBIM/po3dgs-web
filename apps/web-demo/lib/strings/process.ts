@@ -33,6 +33,7 @@ export const processStrings = {
 
   // 8-step PIPELINE_STEPS strip
   "proc.step.frames": ["ดึงเฟรม", "Frames"],
+  "proc.step.masks": ["ตัดคนและฟ้า", "People and sky"],
   "proc.step.features": ["ถอด feature", "Features"],
   "proc.step.matching": ["จับคู่ภาพ", "Match pairs"],
   "proc.step.cameras": ["วางกล้อง", "Place cameras"],
@@ -55,6 +56,10 @@ export const processStrings = {
   "proc.frames.not_yet": ["ยังไม่ถอด", "not yet"],
   "proc.frames.size": ["ขนาดภาพ", "Image"],
   "proc.frames.features": ["Feature", "Features"],
+  "proc.frames.left_out": ["ไม่นำมาใช้", "Left out"],
+  "proc.frames.left_out_objects": ["คน รถ หรือสัตว์ {0}%", "{0}% people, vehicles or animals"],
+  "proc.frames.left_out_sky": ["ท้องฟ้า {0}%", "{0}% sky"],
+  "proc.frames.left_out_none": ["ไม่พบ ใช้ทั้งภาพ", "nothing found, whole photo used"],
   "proc.frames.pairs": ["คู่ที่จับแล้ว", "Pairs"],
   "proc.frames.pairs_n": ["{0} คู่ (ผ่านเรขาคณิต {1})", "{0} ({1} pass geometry)"],
   "proc.frames.camera": ["กล้อง", "Camera"],

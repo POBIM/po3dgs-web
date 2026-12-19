@@ -74,6 +74,7 @@ export interface PreparedReport {
 
 const STEP_LABELS: Record<PipelineStep, string> = {
   frames: "report.step_frames",
+  masks: "report.step_masks",
   features: "report.step_features",
   matching: "report.step_matching",
   cameras: "report.step_cameras",
