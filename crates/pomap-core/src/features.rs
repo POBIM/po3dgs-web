@@ -15,17 +15,20 @@ pub struct Feature {
     pub response: f32,
     pub rgb: [u8; 3],
     /// Stored as f16, exactly as in `POMFEA02` files: widening to f32 in RAM doubled a feature
-    /// (560 -> 304 bytes) without adding a bit, and held large dense/mapping sets out of budget.
+    /// (1072 -> 560 bytes) without adding a bit, and held large dense/mapping sets out of budget.
     pub descriptor: Descriptor,
 }
-pub type Descriptor = [half::f16; 128];
+/// Values of one descriptor (LoMa-B). SIFT has 128; the rest of its descriptor stays zero, which
+/// changes no distance and no angle.
+pub const DESCRIPTOR: usize = 256;
+pub type Descriptor = [half::f16; DESCRIPTOR];
 impl Feature {
     /// The descriptor in f32 (exact: every value is an f16).
-    pub fn descriptor_f32(&self) -> [f32; 128] {
+    pub fn descriptor_f32(&self) -> [f32; DESCRIPTOR] {
         std::array::from_fn(|i| self.descriptor[i].to_f32())
     }
     /// The descriptor scaled to unit length in f32, as completion and guided matching compare it.
-    pub fn unit_descriptor(&self) -> Result<[f32; 128]> {
+    pub fn unit_descriptor(&self) -> Result<[f32; DESCRIPTOR]> {
         let mut d = self.descriptor_f32();
         let norm = d.iter().map(|v| v * v).sum::<f32>().sqrt();
         ensure!(norm.is_finite() && norm > 1e-8, "invalid LoMa descriptor norm");
@@ -33,7 +36,7 @@ impl Feature {
         Ok(d)
     }
 }
-/// Geometry and colour of a feature for LoMa mapping (32 bytes, omitting the 256-byte descriptor
+/// Geometry and colour of a feature for LoMa mapping (32 bytes, omitting the 512-byte descriptor
 /// and unused detector metadata).
 #[derive(Clone, Copy, Debug)]
 pub struct MapFeature {
@@ -113,9 +116,9 @@ impl FeatureView for MapFeature {
     #[inline]
     fn as_full_map(_map: &BTreeMap<u32, Vec<Self>>) -> Option<&BTreeMap<u32, Vec<Feature>>> { None }
 }
-/// An f32 descriptor rounded to the stored f16.
-pub fn descriptor_from_f32(d: &[f32; 128]) -> Descriptor {
-    std::array::from_fn(|i| half::f16::from_f32(d[i]))
+/// An f32 descriptor rounded to the stored f16; a shorter one is filled up with zeros.
+pub fn descriptor_from_f32(d: &[f32]) -> Descriptor {
+    std::array::from_fn(|i| half::f16::from_f32(d.get(i).copied().unwrap_or(0.)))
 }
 /// Set to stop a running reconstruction at its next check.
 pub static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

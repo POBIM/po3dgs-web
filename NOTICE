@@ -20,8 +20,8 @@ docs/LICENSE-lambda-twist.txt). The POMap files come from its revision f4d9086 (
 POBIM contributors); each names its source. File access and GPU code were taken out so
 that they run in a browser.
 
-A built app also includes the LoMa feature models (MIT; the matcher builds on LightGlue,
-Apache-2.0), converted for WebGPU; see docs/LICENSE-loma.txt.
+A built app also includes the LoMa feature models (MIT; the matcher builds on LightGlue and the
+descriptor contains DINOv2, both Apache-2.0), converted for WebGPU; see docs/LICENSE-loma.txt.
 
 A built app also includes the EoMT segmentation model (MIT, Copyright (c) 2025 Mobile Perception
 Systems Lab at TU/e), which builds on DINOv2 (Apache-2.0, Copyright (c) Meta Platforms, Inc. and

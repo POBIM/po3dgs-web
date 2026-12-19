@@ -23,7 +23,7 @@ upstream code under MIT alone.
 | `lambda-twist`, `colored` and `buildid`, Rust dependencies used unchanged | MPL-2.0 | Source code on [crates.io](https://crates.io); license in [docs/LICENSE-lambda-twist.txt](LICENSE-lambda-twist.txt) |
 | Other Rust & npm dependencies (`nalgebra`, `burn`, `wgpu`, `next`, etc.) | Their own licenses: MIT, Apache-2.0, BSD, ISC, Zlib and similar | Recorded in `Cargo.lock` and `package-lock.json` |
 | ONNX Runtime Web and the libraries inside it, Sarabun font; not in this repository, but in the built app | MIT and others; OFL-1.1 | [docs/licenses/](licenses/) |
-| LoMa model weights, not in this repository; the build puts converted copies into the web app | MIT; the matcher builds on LightGlue (Apache-2.0) | [docs/LICENSE-loma.txt](LICENSE-loma.txt) |
+| LoMa model weights, not in this repository; the build puts converted copies into the web app | MIT; the matcher builds on LightGlue and the descriptor contains DINOv2 (both Apache-2.0) | [docs/LICENSE-loma.txt](LICENSE-loma.txt) |
 | EoMT model weights, not in this repository; the build puts a converted copy into the web app | MIT; builds on DINOv2 (Apache-2.0) | [docs/LICENSE-eomt.txt](LICENSE-eomt.txt) |
 
 ## Redistribution requirements

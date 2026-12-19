@@ -1,77 +1,85 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from POMap (POMap/scripts/build_loma_coreml_program.py: axis_taps, build_descriptor).
 
-/** Input side of the descriptor network, and the side of its coarse descriptor map. */
+/** Input side of the descriptor network; it also has maps of half and of a quarter of that side. */
 export const DESCRIPTOR_SIDE = 784;
-const COARSE_SIDE = DESCRIPTOR_SIDE / 2;
 
-/** Which cells of the two maps every keypoint samples, and their weights. */
+/** Which cells of one map every keypoint samples, and their weights. */
+export interface Taps {
+  index: Int32Array;
+  weight: Float32Array;
+}
+
 export interface DescriptorTaps {
   /** 4 cells of the 784 x 784 map per keypoint. */
-  fineIndex: Int32Array;
-  fineWeight: Float32Array;
-  /** 16 cells of the 392 x 392 map per keypoint. */
-  coarseIndex: Int32Array;
-  coarseWeight: Float32Array;
-  /** Summed fine weights per keypoint: 1, less where cells lie outside the map. */
+  fine: Taps;
+  /** 9 cells of the 392 x 392 map per keypoint. */
+  middle: Taps;
+  /** 9 cells of the 196 x 196 map per keypoint. */
+  coarse: Taps;
+  /** Summed weights per keypoint: 1, less where cells lie outside the map. */
   inside: Float32Array;
 }
 
 /**
- * `GridSample` (bilinear, zeros outside, align_corners = 0) of the fine map, and of the coarse map
- * enlarged twice by a half-pixel bilinear `Resize`, for points in [-1, 1].
+ * `GridSample` (bilinear, zeros outside, align_corners = 0) of the fine map, and of the others
+ * enlarged to its size in steps of two by half-pixel bilinear `Resize`, for points in [-1, 1].
  */
 export function descriptorTaps(points: Float32Array): DescriptorTaps {
   const count = points.length / 2;
-  const taps: DescriptorTaps = {
-    fineIndex: new Int32Array(count * 4),
-    fineWeight: new Float32Array(count * 4),
-    coarseIndex: new Int32Array(count * 16),
-    coarseWeight: new Float32Array(count * 16),
-    inside: new Float32Array(count),
-  };
-  let [fine, coarse] = [0, 0];
+  const taps = (perPoint: number): Taps => ({ index: new Int32Array(count * perPoint), weight: new Float32Array(count * perPoint) });
+  const result: DescriptorTaps = { fine: taps(4), middle: taps(9), coarse: taps(9), inside: new Float32Array(count) };
+  const levels = [result.fine, result.middle, result.coarse];
   for (let k = 0; k < count; k++) {
-    const xs = corners(points[2 * k]);
-    const ys = corners(points[2 * k + 1]);
-    let inside = 0;
-    for (const y of ys) {
-      for (const x of xs) {
-        const weight = y.weight * x.weight;
-        inside += weight;
-        taps.fineIndex[fine] = y.cell * DESCRIPTOR_SIDE + x.cell;
-        taps.fineWeight[fine++] = weight;
-        for (const v of y.coarse) {
-          for (const u of x.coarse) {
-            taps.coarseIndex[coarse] = v.cell * COARSE_SIDE + u.cell;
-            taps.coarseWeight[coarse++] = weight * v.weight * u.weight;
-          }
-        }
-      }
-    }
-    taps.inside[k] = inside;
+    const xs = axisTaps(points[2 * k]);
+    const ys = axisTaps(points[2 * k + 1]);
+    levels.forEach(({ index, weight }, level) => {
+      const [x, y] = [xs[level], ys[level]];
+      const side = DESCRIPTOR_SIDE >> level;
+      let at = k * x.weights.length ** 2;
+      y.weights.forEach((wy, v) =>
+        x.weights.forEach((wx, u) => {
+          index[at] = (y.first + v) * side + x.first + u;
+          weight[at++] = wy * wx;
+        })
+      );
+    });
+    const sum = (weights: number[]) => weights.reduce((a, b) => a + b, 0);
+    result.inside[k] = sum(xs[0].weights) * sum(ys[0].weights);
   }
-  return taps;
+  return result;
 }
 
-/** The two fine cells around a coordinate in [-1, 1], each with the two coarse cells it blends. */
-function corners(coordinate: number) {
+/** Neighbouring cells of one axis of a map, from `first` on. */
+interface AxisTaps {
+  first: number;
+  weights: number[];
+}
+
+/** The cells along one axis for a coordinate in [-1, 1]: two of the fine map, three of each other. */
+function axisTaps(coordinate: number): [AxisTaps, AxisTaps, AxisTaps] {
   const at = ((coordinate + 1) * DESCRIPTOR_SIDE - 1) / 2;
   const low = Math.floor(at);
-  return [
-    { corner: low, weight: 1 - (at - low) },
-    { corner: low + 1, weight: at - low },
-  ].map(({ corner, weight }) => {
-    const cell = Math.min(Math.max(corner, 0), DESCRIPTOR_SIDE - 1);
-    const source = Math.min(Math.max((cell + 0.5) / 2 - 0.5, 0), COARSE_SIDE - 1);
-    const first = Math.floor(source);
-    return {
-      cell,
-      weight: corner === cell ? weight : 0,
-      coarse: [
-        { cell: first, weight: 1 - (source - first) },
-        { cell: Math.min(first + 1, COARSE_SIDE - 1), weight: source - first },
-      ],
-    };
+  const first = Math.min(Math.max(low, 0), DESCRIPTOR_SIDE - 2);
+  const weights = [0, 0];
+  for (const [cell, weight] of [[low, 1 - (at - low)], [low + 1, at - low]]) {
+    if (cell >= 0 && cell < DESCRIPTOR_SIDE) weights[cell - first] += weight;
+  }
+  const fine = { first, weights };
+  const middle = halved(fine, DESCRIPTOR_SIDE / 2);
+  return [fine, middle, halved(middle, DESCRIPTOR_SIDE / 4)];
+}
+
+/** The same sample from the map of half the size, `side`: every cell blends two of its cells. */
+function halved(taps: AxisTaps, side: number): AxisTaps {
+  const source = (cell: number) => Math.min(Math.max((cell + 0.5) / 2 - 0.5, 0), side - 1);
+  const first = Math.min(Math.floor(source(taps.first)), side - 3);
+  const weights = [0, 0, 0];
+  taps.weights.forEach((weight, k) => {
+    const at = source(taps.first + k);
+    const cell = Math.floor(at);
+    weights[cell - first] += weight * (1 - (at - cell));
+    if (at > cell) weights[cell + 1 - first] += weight * (at - cell);
   });
+  return { first, weights };
 }

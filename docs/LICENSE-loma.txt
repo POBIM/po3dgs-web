@@ -1,13 +1,17 @@
 LoMa models (detector, descriptor, matcher), in a smaller form for WebGPU.
 
-Converted by tools/loma-bench/convert.py of https://github.com/POBIM/po3dgs-web from the files at
-https://github.com/davnords/storage/releases/tag/loma. The weights are the authors', stored with
-half precision; the graphs around them were changed, as that script describes.
+Converted by tools/loma-bench/convert.py of https://github.com/POBIM/po3dgs-web from the files
+loma_detector.onnx and commercial_loma_B.pt at https://github.com/davnords/storage/releases/tag/loma.
+The weights are the authors', stored with 4 bits (the linear layers of DINOv2) or half precision
+(the rest). The graphs around them were changed, as that script describes; among other things
+DINOv2 sees the photo at 616 x 616 pixels instead of 784 x 784.
 
 - LoMa, https://github.com/davnords/LoMa: MIT License, Copyright (c) 2026 Johan Edstedt
 - Weights, https://github.com/davnords/storage: MIT License, Copyright (c) 2026 David Nordström
 - DaD detector, https://github.com/Parskatt/dad: MIT License, Copyright (c) 2025 Johan Edstedt
 - DeDoDe descriptor, https://github.com/Parskatt/DeDoDe: MIT License, Copyright (c) 2023 Johan Edstedt
+- DINOv2, part of the descriptor, https://github.com/facebookresearch/dinov2: Apache License,
+  Version 2.0, Copyright (c) Meta Platforms, Inc. and affiliates
 - The matcher builds on LightGlue, https://github.com/cvg/LightGlue: Apache License, Version 2.0,
   https://www.apache.org/licenses/LICENSE-2.0
 

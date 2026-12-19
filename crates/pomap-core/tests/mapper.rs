@@ -209,7 +209,7 @@ fn tracks_conflicts_and_partial_components() {
     for (&id, features) in &mut disconnected {
         if id > 3 {
             for f in features {
-                f.descriptor = [half::f16::from_f32(1. / 128f32.sqrt()); 128];
+                f.descriptor = [half::f16::from_f32(1. / 256f32.sqrt()); 256];
             }
         }
     }

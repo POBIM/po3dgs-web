@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from POMap (POMap/src/loma.rs).
 
-/** Length of one LoMa B128 descriptor. */
-export const DESCRIPTOR_LENGTH = 128;
+/** Length of one LoMa-B descriptor. */
+export const DESCRIPTOR_LENGTH = 256;
 
 /** Features of one photo, best score first: a prefix is a valid smaller set. */
 export interface LomaFeatures {
@@ -14,7 +14,7 @@ export interface LomaFeatures {
   /** `count` x 2: x0, y0, x1, y1, … in pixels of the original photo; pixel (i, j) has its centre at (i + 0.5, j + 0.5). */
   keypoints: Float32Array;
   scores: Float32Array;
-  /** `count` x 128, as the network returns them and the matcher needs them: not unit length. */
+  /** `count` x 256 (SIFT: 128), as the network returns them and the matcher needs them: not unit length. */
   descriptors: Float32Array;
   /** `count` x 3. */
   rgb: Uint8Array;

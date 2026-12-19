@@ -66,12 +66,12 @@ test("descriptor taps equal GridSample and Resize of dense maps", () => {
   // Any map will do: both operations are linear in it.
   const cell = (x: number, y: number) => Math.sin(x * 0.7 + 1) * Math.cos(y * 0.3) + x * 0.01;
   const clamp = (v: number, high: number) => Math.min(Math.max(v, 0), high);
-  const enlarged = (x: number, y: number) => {
-    const [sx, sy] = [clamp((x + 0.5) / 2 - 0.5, 391), clamp((y + 0.5) / 2 - 0.5, 391)];
+  const twice = (map: typeof cell, side: number) => (x: number, y: number) => {
+    const [sx, sy] = [clamp((x + 0.5) / 2 - 0.5, side - 1), clamp((y + 0.5) / 2 - 0.5, side - 1)];
     const [x0, y0] = [Math.floor(sx), Math.floor(sy)];
-    const [x1, y1] = [Math.min(x0 + 1, 391), Math.min(y0 + 1, 391)];
+    const [x1, y1] = [Math.min(x0 + 1, side - 1), Math.min(y0 + 1, side - 1)];
     const [fx, fy] = [sx - x0, sy - y0];
-    return (cell(x0, y0) * (1 - fx) + cell(x1, y0) * fx) * (1 - fy) + (cell(x0, y1) * (1 - fx) + cell(x1, y1) * fx) * fy;
+    return (map(x0, y0) * (1 - fx) + map(x1, y0) * fx) * (1 - fy) + (map(x0, y1) * (1 - fx) + map(x1, y1) * fx) * fy;
   };
   const gridSample = (map: typeof cell, px: number, py: number) => {
     const [gx, gy] = [((px + 1) * 784 - 1) / 2, ((py + 1) * 784 - 1) / 2];
@@ -83,7 +83,7 @@ test("descriptor taps equal GridSample and Resize of dense maps", () => {
     }
     return sum;
   };
-  const points = Float32Array.from([0.1234, -0.777, -1, -1, 1, 1, 0.99999, -0.99999, 0, 0.5]);
+  const points = Float32Array.from([0.1234, -0.777, -1, -1, 1, 1, 0.99999, -0.99999, 0, 0.5, 0.9962, -0.9962, 0.9936, -0.9936]);
   const taps = descriptorTaps(points);
   for (let k = 0; k < points.length / 2; k++) {
     const sampled = (index: Int32Array, weight: Float32Array, n: number, side: number) => {
@@ -92,8 +92,9 @@ test("descriptor taps equal GridSample and Resize of dense maps", () => {
       return sum;
     };
     const [x, y] = [points[2 * k], points[2 * k + 1]];
-    near(sampled(taps.fineIndex, taps.fineWeight, 4, 784), gridSample(cell, x, y), 1e-5);
-    near(sampled(taps.coarseIndex, taps.coarseWeight, 16, 392), gridSample(enlarged, x, y), 1e-5);
+    near(sampled(taps.fine.index, taps.fine.weight, 4, 784), gridSample(cell, x, y), 1e-5);
+    near(sampled(taps.middle.index, taps.middle.weight, 9, 392), gridSample(twice(cell, 392), x, y), 1e-5);
+    near(sampled(taps.coarse.index, taps.coarse.weight, 9, 196), gridSample(twice(twice(cell, 196), 392), x, y), 1e-5);
     near(taps.inside[k], gridSample(() => 1, x, y), 1e-6);
   }
 });

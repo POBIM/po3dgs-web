@@ -9,8 +9,9 @@
 // photos. So a failure only stops the build on CI. `--key` prints the key of a result for CI caches.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -19,7 +20,7 @@ const MODELS = {
     name: "LoMa models",
     without: "The app will use SIFT instead.",
     source: "https://github.com/davnords/storage/releases/download/loma",
-    files: ["loma_detector.onnx", "loma_descriptor_dedode_b.onnx", "loma_matcher_B128.onnx"],
+    files: ["loma_detector.onnx", "commercial_loma_B.pt"],
     requirements: ["numpy>=2,<3", "onnx>=1.19,<2"],
     converter: join(root, "tools/loma-bench/convert.py"),
     license: join(root, "docs/LICENSE-loma.txt"),
@@ -81,7 +82,7 @@ async function build(id, model, out) {
     console.log(`Downloading ${file}`);
     const response = await fetch(`${model.source}/${file}`);
     if (!response.ok) throw new Error(`${response.url}: HTTP ${response.status}`);
-    writeFileSync(`${path}.part`, new Uint8Array(await response.arrayBuffer()));
+    await pipeline(response.body, createWriteStream(`${path}.part`));
     renameSync(`${path}.part`, path);
   }
   const python = pythonFor(model, cache);

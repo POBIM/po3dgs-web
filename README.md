@@ -62,7 +62,7 @@ Training needs 10 storage buffers per shader, which Chrome and Edge offer on des
   ```
 - [`wasm-pack`](https://rustwasm.github.io/wasm-pack/)
 - Node.js 20.9+ and npm
-- Python 3.9+, to convert the LoMa models; without it the app falls back to SIFT
+- Python 3.9+, to convert the LoMa models (a 784 MB download, once); without it the app falls back to SIFT
 - Python 3.12+ or [uv](https://docs.astral.sh/uv/), to convert the EoMT model (about 1 GB of packages); without it the app cannot leave out people and sky
 - A WebGPU-enabled browser (Chrome 113+, Edge 113+, Safari 18+, Firefox Nightly)
 
@@ -131,7 +131,7 @@ This repository is licensed under **`MIT AND Apache-2.0`** to faithfully preserv
 - Original `po3dgs-web` code (`crates/splat-wasm`, most of `packages/sdk`, `apps/web-demo`, and original POSplats modules): **MIT** ([LICENSE](LICENSE))
 - Camera placement (`crates/pomap-core`, `crates/pomap-wasm`) and the LoMa frontend (`packages/sdk/src/loma`) adapted from `POMap`: **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - GPU kernels, rendering, loss, optimizer, and model modules adapted from POSplats / [Brush](https://github.com/ArthurBrussee/brush): **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
-- LoMa models, which the build downloads and converts: **MIT**, with a matcher that builds on LightGlue (**Apache-2.0**) ([docs/LICENSE-loma.txt](docs/LICENSE-loma.txt))
+- LoMa models, which the build downloads and converts: **MIT**, with a matcher that builds on LightGlue and a descriptor that contains DINOv2 (both **Apache-2.0**) ([docs/LICENSE-loma.txt](docs/LICENSE-loma.txt))
 - EoMT model, which the build downloads and converts: **MIT**, building on DINOv2 (**Apache-2.0**) ([docs/LICENSE-eomt.txt](docs/LICENSE-eomt.txt)); the mask code (`packages/sdk/src/masks`) is adapted from the PO3DGS desktop app and `POMap`: **Apache-2.0**
 - P3P solver via `lambda-twist`, used unchanged: **MPL-2.0** ([docs/LICENSE-lambda-twist.txt](docs/LICENSE-lambda-twist.txt))
 - Everything else that ships in the app: `npm run build:licenses` collects the licence texts into `licenses/third-party.txt` beside the app, and stops the build when a dependency has a licence that is not on its list of free ones

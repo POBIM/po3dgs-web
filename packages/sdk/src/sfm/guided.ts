@@ -3,7 +3,7 @@
 // dense_tiled_pairs for where a feature is expected).
 /// <reference types="@webgpu/types" />
 
-const DESCRIPTOR = 128;
+const DESCRIPTOR = 256;
 /** Pairs in one submission at most; slow GPUs get fewer, so that no submission blocks the screen. */
 const BATCH = 8;
 /** Matches of a pair that predict where its features went, at most. */
@@ -22,7 +22,7 @@ export interface GuidedPhoto {
 
 /**
  * Descriptors scaled to unit length, one byte a value in steps of 1/254. No value of a unit
- * vector with 128 entries comes near the limit of 0.5 in practice.
+ * vector with 256 entries comes near the limit of 0.5 in practice.
  */
 export function packDescriptors(descriptors: Float32Array): Int8Array<ArrayBuffer> {
   const packed = new Int8Array(descriptors.length);
@@ -42,11 +42,15 @@ export function packDescriptors(descriptors: Float32Array): Int8Array<ArrayBuffe
 //
 // With NEAR only the features around the expected place count, and then less is asked of the match:
 // there is little left to mix it up with.
+//
+// The limits are tuned for the descriptors of LoMa-B, on a hotel lobby (199 photos) and a yard (30).
+// With them the share of wrong matches, counted by turning one photo off its epipolar lines, is about
+// what the desktop's limits let through with LoMa B128, and so is the number of points.
 const SHADER = /* wgsl */ `
 override NEAR = false;
 override WIDE = false; // a fisheye lens: places are angles from its axis, as they lie in the photo
-override FARTHEST = 0.4; // squared distance of two descriptors; cosine 0.8
-override RATIO = 0.64; // 0.8, squared
+override FARTHEST = 0.25; // squared distance of two descriptors; cosine 0.875
+override RATIO = 0.9; // of the squared distances of the best and the second
 
 struct Pair { e: array<vec4f, 3>, r: array<vec4f, 3>, t: vec4f, center: vec4f, count: vec4u }
 @group(0) @binding(0) var<uniform> pair: Pair;
@@ -102,9 +106,9 @@ fn meets(a: vec3f, b: vec3f) -> bool {
 
 fn distance_of(i: u32, j: u32) -> f32 {
   var sum = 0.0;
-  for (var k = 0u; k < 8u; k++) {
-    let a = words_a[i * 8u + k];
-    let b = words_b[j * 8u + k];
+  for (var k = 0u; k < 16u; k++) {
+    let a = words_a[i * 16u + k];
+    let b = words_b[j * 16u + k];
     for (var w = 0u; w < 4u; w++) {
       let d = unpack4x8snorm(a[w]) - unpack4x8snorm(b[w]);
       sum += dot(d, d);
@@ -250,7 +254,7 @@ export async function matchWithCameras(
       device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint, constants } });
     const [line, near, predict] = await Promise.all([
       pipeline("main"),
-      pipeline("main", { NEAR: 1, WIDE: Number(fisheye), FARTHEST: 0.6, RATIO: 0.81 }), // cosine 0.7, and 0.9 squared
+      pipeline("main", { NEAR: 1, WIDE: Number(fisheye), FARTHEST: 0.7, RATIO: 0.86 }), // cosine 0.65
       pipeline("predict", { WIDE: Number(fisheye) }),
     ]);
 

@@ -8,7 +8,7 @@ const REPOSITORY = "https://github.com/POBIM/po3dgs-web";
 const ALL_LICENSES = "licenses/third-party.txt";
 
 /** Size of the files that `npm run build:models` writes. */
-const MODELS_MB = 63;
+const MODELS_MB = 253;
 
 const STEPS = ["add", "place", "train"] as const;
 const RIGHTS = ["use", "sell", "change", "share"] as const;
