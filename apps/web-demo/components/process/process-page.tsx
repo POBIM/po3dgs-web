@@ -145,7 +145,6 @@ function ActiveProcess() {
   const [logPanelOpen, setLogPanelOpen] = useState(false);
   const [framePick, setFramePick] = useState<number | null>(null);
   const [pairPick, setPairPick] = useState<number | null>(null);
-  const [pickedCamera, setPickedCamera] = useState<number | null>(null);
 
   const hasTraining =
     log.training.length > 0 ||
@@ -295,14 +294,7 @@ function ActiveProcess() {
         <div className="process-body">
           <div className="process-main">
             {activeTab === "3d" && (
-              <Live3DStage
-                pickedCamera={pickedCamera}
-                onPickCamera={setPickedCamera}
-                onOpenFrame={(camIdx) => {
-                  setPickedCamera(null);
-                  handlePickFrame(camIdx);
-                }}
-              />
+              <Live3DStage onOpenFrame={handlePickFrame} />
             )}
             {activeTab === "frames" && (
               <FramesView
@@ -654,15 +646,7 @@ function StepStrip() {
   );
 }
 
-function Live3DStage({
-  pickedCamera,
-  onPickCamera,
-  onOpenFrame,
-}: {
-  pickedCamera: number | null;
-  onPickCamera: (cam: number | null) => void;
-  onOpenFrame: (cam: number) => void;
-}) {
+function Live3DStage({ onOpenFrame }: { onOpenFrame: (photo: number) => void }) {
   const t = useT();
   const log = useJobLog();
   const model = useStudio((s) => s.model);
@@ -683,43 +667,15 @@ function Live3DStage({
     badge = t("proc.live.cameras", camCount.toLocaleString(), ptCount.toLocaleString());
   }
 
-  const pickedPhotoIndex =
-    pickedCamera !== null && log.map && pickedCamera < log.map.photos.length
-      ? log.map.photos[pickedCamera]
-      : pickedCamera;
-  const pickedFile = pickedPhotoIndex !== null ? log.photos[pickedPhotoIndex] : undefined;
-
   return (
     <div className="process-stage-3d">
-      <SceneView toolbar onPick={onPickCamera} />
+      <SceneView toolbar onOpenPhoto={onOpenFrame} />
 
       {badge && <div className="process-live-badge">{badge}</div>}
 
       {!badge && (
         <div className="process-stage-empty">
           <div className="process-stage-empty-box">{t("proc.live.waiting")}</div>
-        </div>
-      )}
-
-      {pickedCamera !== null && (
-        <div className="process-cam-card" role="region" aria-label={t("proc.camera.selected")}>
-          <div className="process-cam-card-title">
-            {pickedFile?.name ?? `#${(pickedPhotoIndex ?? pickedCamera) + 1}`}
-          </div>
-          <div className="process-cam-card-actions">
-            {pickedPhotoIndex !== null && pickedPhotoIndex < log.photos.length && (
-              <button
-                type="button"
-                className="btn-subtle btn-xs"
-                onClick={() => onOpenFrame(pickedPhotoIndex)}
-              >
-                {t("proc.camera.open_frame")}
-              </button>
-            )}
-            <button type="button" className="btn-subtle btn-xs" onClick={() => onPickCamera(null)}>
-              {t("proc.camera.free_view")}
-            </button>
-          </div>
         </div>
       )}
     </div>

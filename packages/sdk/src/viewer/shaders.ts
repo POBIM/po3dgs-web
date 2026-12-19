@@ -1,6 +1,7 @@
-// SPDX-License-Identifier: MIT
-// The look of the desktop viewer (`PO3DGS/src/viewer/splat.wgsl`): splats are blended far to near in
-// gamma space in a float texture, and only the finished picture is cut to 8 bits.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from the PO3DGS desktop app, src/viewer/splat.wgsl (f4d9086); see NOTICE.
+// Splats are blended far to near in gamma space in a float texture, and only the finished picture is
+// cut to 8 bits.
 
 const VIEW = /* wgsl */ `
 struct View {
@@ -24,6 +25,8 @@ struct View {
   // Seconds, on the clock of the cameras' arrival.
   now: f32,
   selected: f32,
+  // 1: splats as they were trained, to compare them with a photo.
+  trained: f32,
 }
 @group(0) @binding(0) var<uniform> view: View;
 
@@ -74,6 +77,9 @@ struct Splat {
 // The Gaussian is cut where it has fallen to e^-4 and shifted to reach zero there: no hard edges.
 const SUPPORT = 2.0;
 const EDGE = 0.01831563888873418;
+// In training it is cut further out, and no splat hides all that is behind it.
+const TRAINED_SUPPORT = 2.12132034356;
+const TRAINED_ALPHA = 0.99;
 
 @vertex fn vertex(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Splat {
   var out: Splat;
@@ -116,14 +122,15 @@ const EDGE = 0.01831563888873418;
   let minor = min(sqrt(2.0 * max(mid - radius, 0.1)), 2048.0) * view.splat_scale * vec2f(along.y, -along.x);
 
   let center = zoom * p.xy + 0.5 * view.size;
-  let reach = SUPPORT * length(major);
+  let support = select(SUPPORT, TRAINED_SUPPORT, view.trained > 0.0);
+  let reach = support * length(major);
   if (any(center < vec2f(-reach)) || any(center > view.size + reach)) { return out; }
   // Centred off screen and wider than half the view: the projection above is only extrapolated
   // there, and such splats would swell into a haze over the whole picture.
   let off_screen = any(center < vec2f(0.0)) || any(center > view.size);
   if (off_screen && any(sqrt(8.0 * cov.xz) > 0.5 * view.size)) { return out; }
 
-  let corner = corner_of(vertex) * SUPPORT;
+  let corner = corner_of(vertex) * support;
   out.position = to_clip(center + corner.x * major + corner.y * minor, 0.5);
   out.color = color;
   out.at = corner;
@@ -131,9 +138,51 @@ const EDGE = 0.01831563888873418;
 }
 
 @fragment fn fragment(in: Splat) -> @location(0) vec4f {
-  let alpha = in.color.a * (exp(-dot(in.at, in.at)) - EDGE) / (1.0 - EDGE);
+  let bell = exp(-dot(in.at, in.at));
+  let alpha = select(in.color.a * (bell - EDGE) / (1.0 - EDGE), min(in.color.a, TRAINED_ALPHA) * bell, view.trained > 0.0);
   if (alpha <= 0.0) { discard; }
   return vec4f(in.color.rgb * alpha, alpha);
+}`;
+
+/**
+ * The picture of the camera looked through: its photo over the left part, straightened as for
+ * training (crates/pomap-core/src/undistort.rs), and a dark frame around it.
+ */
+export const PHOTO = /* wgsl */ `${FULL_SCREEN}
+struct Frame {
+  // In pixels of the canvas.
+  corner: vec2f,
+  size: vec2f,
+  // Half the picture's width and height at a distance of 1.
+  slope: vec2f,
+  // Share of the picture that shows the photo, the photo's distortion, and how dark the frame is.
+  split: f32,
+  k: f32,
+  shade: f32,
+}
+@group(0) @binding(0) var photo: texture_2d<f32>;
+@group(0) @binding(1) var linear: sampler;
+@group(0) @binding(2) var<uniform> frame: Frame;
+
+@fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let here = (at.xy - frame.corner) / frame.size;
+  if (any(here < vec2f(0.0)) || any(here > vec2f(1.0))) { return vec4f(vec3f(12.0 / 255.0), 1.0) * frame.shade; }
+  if (here.x >= frame.split) { discard; }
+  // A large photo has many pixels for one of the canvas: take the mean of some.
+  let taps = clamp(ceil(f32(textureDimensions(photo).x) / frame.size.x), 1.0, 4.0);
+  var sum = vec3f(0.0);
+  for (var y = 0.5; y < taps; y += 1.0) {
+    for (var x = 0.5; x < taps; x += 1.0) {
+      let off = here + (vec2f(x, y) / taps - 0.5) / frame.size - 0.5;
+      let ray = 2.0 * off * frame.slope;
+      let bend = frame.k * dot(ray, ray);
+      let source = 0.5 + off * (1.0 + bend);
+      // Nothing was photographed there: it stays black.
+      let seen = 1.0 + 3.0 * bend > 0.0 && all(source >= vec2f(0.0)) && all(source <= vec2f(1.0));
+      sum += select(vec3f(0.0), textureSampleLevel(photo, linear, source, 0.0).rgb, seen);
+    }
+  }
+  return vec4f(sum / (taps * taps), 1.0);
 }`;
 
 /** Round points that cover each other, a little larger where they are near. */

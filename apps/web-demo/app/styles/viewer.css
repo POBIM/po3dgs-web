@@ -33,6 +33,7 @@
 
 .viewer-picture {
   position: relative;
+  container-type: inline-size;
   flex: 1;
   min-height: 0;
   background: #1d1a16;
@@ -65,10 +66,160 @@
   inset: 0;
   margin: 0;
   padding: 24px;
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
   text-align: center;
   color: rgba(255, 255, 255, 0.85);
+}
+
+.viewer-message p {
+  margin: 0;
+  max-width: 46ch;
+}
+
+/* Over the empty canvas and over everything the page shows on it. */
+.viewer-message-cover {
+  z-index: 8;
+  background: #1d1a16;
+}
+
+/* The picture of the camera looked through. The canvas below gets the pointer: a drag anywhere
+   moves the divider. */
+
+.viewer-compare {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.viewer-compare-label {
+  position: absolute;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.67);
+  color: #fff;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.viewer-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--split, 0.5) * 100%);
+  width: 2px;
+  margin-left: -1px;
+  background: #fff;
+  outline: none;
+}
+
+.viewer-divider-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 28px;
+  height: 28px;
+  transform: translate(-50%, -50%);
+  overflow: visible;
+}
+
+.viewer-divider-knob circle {
+  fill: rgba(0, 0, 0, 0.67);
+  stroke: #fff;
+  stroke-width: 2;
+}
+
+.viewer-divider-knob path {
+  fill: #fff;
+}
+
+.viewer-divider:focus-visible .viewer-divider-knob circle {
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+
+.viewer-compare-photo,
+.viewer-compare-model {
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.viewer-compare-photo {
+  right: 22px;
+}
+
+.viewer-compare-model {
+  left: 22px;
+}
+
+.viewer-compare[data-room="right"] .viewer-compare-photo,
+.viewer-compare[data-room="left"] .viewer-compare-model {
+  display: none;
+}
+
+.viewer-compare-loading {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+
+.viewer-compare-missing {
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.viewer-compare-hint {
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+/* Above the label the page puts into the corner. */
+@container (max-width: 800px) {
+  .viewer-compare-hint {
+    bottom: 48px;
+  }
+}
+
+/* A phone has no keys to explain, and no room. */
+@container (max-width: 480px) {
+  .viewer-compare-hint {
+    display: none;
+  }
+}
+
+.viewer-camera-card {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 6;
+  max-width: calc(100% - 20px);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+}
+
+.viewer-camera-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer-camera-actions {
+  display: flex;
+  gap: 6px;
 }
 
 /* The panels of the toolbar. */

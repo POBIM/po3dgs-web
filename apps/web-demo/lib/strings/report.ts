@@ -36,8 +36,6 @@ export const reportStrings = {
   ],
   "result.action_to_report": ["ดูรายงาน →", "Open report →"],
   "result.busy_working": ["กำลังดำเนินการ…", "Working…"],
-  "result.picked_camera": ["กล้องที่เลือก: #{0}", "Selected camera: #{0}"],
-  "result.picked_camera_name": ["ภาพ: {0}", "Photo: {0}"],
   "result.no_model_hint": [
     "ยังไม่มีโมเดล — นำเข้ารูปภาพหรือวิดีโอ หรือเปิดไฟล์โมเดลจากเครื่อง",
     "No model yet — import photos or a video, or open a model file from disk",
@@ -49,8 +47,8 @@ export const reportStrings = {
   "result.help_fly": ["W A S D Q E: บิน", "W A S D Q E: fly"],
   "result.help_frame": ["F / ดับเบิลคลิก: จัดกลางจอ", "F / double-click: frame scene"],
   "result.help_camera": [
-    "คลิกกล้อง: มองจากมุมกล้องนั้น",
-    "Click a camera: look from that camera",
+    "คลิกกล้อง: มองจากกล้องนั้น แล้วลากเทียบกับภาพจริง",
+    "Click a camera: look through it and drag to compare with its photo",
   ],
 
   // Report page

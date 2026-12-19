@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from the PO3DGS desktop app, src/viewer/sort.rs (f4d9086); see NOTICE.
 /**
  * Puts points in order from far to near, for blending one over the other.
  *
