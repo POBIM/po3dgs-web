@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 export * from "./types";
 export * from "./video";
+export * from "./cameras";
 export * from "./profile";
 export * from "./pipeline";
 export * from "./formats";
@@ -10,7 +11,7 @@ export { resourceMonitor } from "./resources/monitor";
 export * from "./trainer";
 export * from "./viewer";
 export { MaskUnsupportedError, type MaskTargets } from "./masks";
-export { reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
+export { reconstructFromLenses, reconstructFromPanoramas, reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
 export { mapOfSaved } from "./sfm/saved";
 
 export function downloadBytes(bytes: Uint8Array, filename: string): void {

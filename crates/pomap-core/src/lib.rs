@@ -3,8 +3,8 @@
 //! POMap's SfM back end as a library that also compiles for `wasm32-unknown-unknown`.
 //!
 //! Features and matches come in as arrays ([`session::Session`]); COLMAP binaries go out
-//! ([`colmap`]). The other modules are POMap's own sources with the file, GPU and 360 degree parts
-//! taken out, kept close to the originals so that desktop fixes can be carried over with a diff.
+//! ([`colmap`]). The other modules are POMap's own sources with the file and GPU parts taken out,
+//! kept close to the originals so that desktop fixes can be carried over with a diff.
 //! Every number that decides a result (gates, trial counts, seeds) is the desktop's.
 
 /// The modules below print progress as JSON lines, as the desktop app reads from stderr. Here the
@@ -35,6 +35,7 @@ pub mod matching;
 pub mod model;
 pub mod orientation;
 pub mod pair_graph;
+pub mod projection;
 pub mod retrieval;
 pub mod scene;
 
@@ -44,7 +45,7 @@ pub mod sift;
 pub mod snapshot;
 pub mod undistort;
 
-pub use session::{ImageInput, Options, Session};
+pub use session::{Capture, ImageInput, Options, Session};
 
 /// The desktop logs its memory footprint at these points; there is nothing to ask in a browser.
 mod memory {

@@ -27,7 +27,19 @@ test("a saved model gives the cameras and points back", () => {
     at += 51 + 8 * length;
   });
 
-  const map = mapOfSaved([camera], bytes, [0, -1, 0]);
+  /** A `cameras.bin` up to the kind of its first camera. */
+  const camerasBin = (kind: number) => {
+    const head = new DataView(new ArrayBuffer(16));
+    head.setBigUint64(0, 1n, true);
+    head.setInt32(12, kind, true);
+    return new Uint8Array(head.buffer);
+  };
+  const PINHOLE = 1;
+  const OPENCV_FISHEYE = 5;
+
+  const map = mapOfSaved({ cameras: [camera], camerasBin: camerasBin(PINHOLE), points3dBin: bytes }, [0, -1, 0]);
+  assert.equal(map.lens, undefined);
+  assert.equal(mapOfSaved({ cameras: [camera], camerasBin: camerasBin(OPENCV_FISHEYE), points3dBin: bytes }).lens, "fisheye");
   assert.deepEqual([...map.photos], [0]);
   assert.deepEqual([...map.fov], [1, 0.5]);
   assert.deepEqual([...map.poses].map((v) => Math.round(v * 1e4) / 1e4), [1, 2, 3, -0, -0.7071, -0, 0.7071]);

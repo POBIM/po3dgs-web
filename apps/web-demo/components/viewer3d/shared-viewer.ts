@@ -20,7 +20,8 @@ export interface ShownCamera {
   photo: number;
   /** File name of its photo; null when the job does not have it. */
   name: string | null;
-  status: "loading" | "shown" | "missing";
+  /** `round`: the photo is not a flat picture, and the view cannot lay it over the model. */
+  status: "loading" | "shown" | "missing" | "round";
   /** False while the view is still moving there. */
   arrived: boolean;
 }
@@ -117,11 +118,13 @@ class SharedViewer {
       if (old) this.set({ camera: null });
     } else if (photo !== old?.photo) {
       this.give(null);
-      const file = photos[photo] as File | undefined;
-      this.set({ camera: { photo, name: file?.name ?? null, status: file ? "loading" : "missing", arrived: view.arrived } });
+      const named = photos[photo] as File | undefined;
+      const file = map.lens ? undefined : named;
+      const status = map.lens ? "round" : file ? "loading" : "missing";
+      this.set({ camera: { photo, name: named?.name ?? null, status, arrived: view.arrived } });
       const order = [...map.photos].sort((a, b) => a - b);
       const at = order.indexOf(photo);
-      const beside = [at + 1, at - 1].map((i) => photos[order[(i + order.length) % order.length]]).filter(Boolean);
+      const beside = map.lens ? [] : [at + 1, at - 1].map((i) => photos[order[(i + order.length) % order.length]]).filter(Boolean);
       this.photos.keep(file ? [file, ...beside] : beside);
       if (file) {
         void this.photos.get(file).then((image) => {
@@ -254,7 +257,7 @@ class SharedViewer {
  * projects hold straightened photos, and their map has no distortion.
  */
 function distortionOf(photo: number): number {
-  const map = jobLog.map as (MapSnapshot & { k?: Float32Array }) | null;
+  const { map } = jobLog;
   return map?.k?.[map.photos.indexOf(photo)] ?? 0;
 }
 

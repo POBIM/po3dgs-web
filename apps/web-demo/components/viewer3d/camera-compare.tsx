@@ -50,6 +50,13 @@ export function CameraCompare({ camera }: { camera: ShownCamera }) {
     e.preventDefault();
   };
 
+  if (camera.status === "round") {
+    return (
+      <span className="viewer-compare-label viewer-compare-missing" role="status">
+        {t("viewer.compare.round")}
+      </span>
+    );
+  }
   return (
     <div ref={frame} className="viewer-compare" hidden={!camera.arrived}>
       <div

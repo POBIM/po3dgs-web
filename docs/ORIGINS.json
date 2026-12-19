@@ -753,8 +753,40 @@
       {
         "file": "tools/loma-bench/convert.py",
         "source": "POMap/scripts/prepare_loma_coreml.py, POMap/scripts/build_loma_coreml_program.py"
+      },
+      {
+        "file": "crates/pomap-core/src/dual_fisheye.rs",
+        "source": "POMap/src/dual_fisheye.rs"
+      },
+      {
+        "file": "crates/pomap-core/src/projection.rs",
+        "source": "POMap/src/projection.rs, POMap/src/export.rs"
+      },
+      {
+        "file": "crates/pomap-core/tests/cameras.rs",
+        "source": "POMap/tests/projection.rs"
+      },
+      {
+        "file": "packages/sdk/src/cameras/projector.ts",
+        "source": "POMap/shaders/project_cube.wgsl, POMap/src/projection.rs"
+      },
+      {
+        "file": "packages/sdk/src/cameras/layout.ts",
+        "source": "PO3DGS/src/engine/pomap.rs, POMap/src/projection.rs, POMap/src/scene.rs"
+      },
+      {
+        "file": "packages/sdk/src/cameras/lenses.ts",
+        "source": "PO3DGS/src/engine/media/osv.rs, PO3DGS/src/engine/media/osv/selection.rs, PO3DGS/src/engine/masks/combined.rs"
+      },
+      {
+        "file": "packages/sdk/src/cameras/detect.ts",
+        "source": "PO3DGS/src/app.rs, PO3DGS/src/engine/scene.rs, PO3DGS/src/engine/media/mod.rs"
+      },
+      {
+        "file": "packages/sdk/src/cameras/container.ts",
+        "source": "PO3DGS/src/engine/media/mod.rs"
       }
     ],
-    "modifications": "File access, GPU code and 360 degree cameras removed; inputs and outputs are arrays. Numeric settings are unchanged."
+    "modifications": "File access and GPU code removed; inputs and outputs are arrays. Numeric settings are unchanged."
   }
 }

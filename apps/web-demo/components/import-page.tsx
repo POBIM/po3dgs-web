@@ -39,7 +39,7 @@ export function ImportPage() {
       <input
         ref={video}
         type="file"
-        accept="video/*"
+        accept="video/*,.osv"
         hidden
         onChange={(e) => take(e.currentTarget, ([file]) => studio.stageVideo(file))}
       />
@@ -155,6 +155,44 @@ function LatestProject() {
   );
 }
 
+/** What the pictures were taken with: recognised from the file, and open to correction. */
+function CameraChoice({ staged: { camera, seen } }: { staged: StagedInput }) {
+  const t = useT();
+  if (camera === "osv") {
+    return (
+      <div className="staged-camera">
+        <span className="pill pill-teal">{t("capture.osv")}</span>
+        <p className="small muted">
+          {seen && `${t("input.lenses", seen.width.toLocaleString())} · `}
+          {t("capture.osv.hint")}
+        </p>
+      </div>
+    );
+  }
+  return (
+    <div className="staged-camera">
+      <div className="segmented" role="group" aria-label={t("capture.title")}>
+        {(["normal", "equirect"] as const).map((kind) => (
+          <button
+            key={kind}
+            className={`seg-btn${camera === kind ? " active" : ""}`}
+            type="button"
+            aria-pressed={camera === kind}
+            onClick={() => studio.setCamera(kind)}
+          >
+            {t(`capture.${kind}`)}
+          </button>
+        ))}
+      </div>
+      {camera === "equirect" && seen && !seen.exact360 ? (
+        <p className="small error-text" role="status">{t("import.not_erp")}</p>
+      ) : (
+        <p className="small muted">{t(`capture.${camera}.hint`)}</p>
+      )}
+    </div>
+  );
+}
+
 function StagedCard({ staged }: { staged: StagedInput }) {
   const t = useT();
   const size = formatBytes(staged.totalBytes);
@@ -178,6 +216,7 @@ function StagedCard({ staged }: { staged: StagedInput }) {
               : t("import.staged.count", staged.files.length, size)}
           </div>
           <p className="small muted">{t(`import.staged.hint_${staged.kind}`)}</p>
+          {staged.kind !== "colmap" && <CameraChoice staged={staged} />}
         </div>
       </div>
       <div className="staged-footer">

@@ -26,13 +26,16 @@ use crate::{
     ba, coarse_to_fine, colmap, events,
     coarse_to_fine::Planner,
     completion::{self, Edges, Keypoint},
+    dual_fisheye::{self, DualFisheyeRig},
     features::{Feature, MapFeature, STOP, descriptor_from_f32},
     focal,
     geometry::{self, Pose, Verification},
     mapper,
     matching::{Match, Pair},
     model::Model,
-    orientation, pair_graph, retrieval,
+    orientation, pair_graph,
+    projection::{self, Views},
+    retrieval,
     scene::{Frame, MAX_BODIES, Scene, Sensor, View},
     snapshot::{Live, Snapshot},
 };
@@ -58,6 +61,28 @@ const NEAR_RADIUS: f64 = 80. / 1920.;
 /// Most matches of a pair that are shown.
 const SAMPLE: usize = 48;
 
+/// First guess for a lens of the DJI Osmo 360 (COLMAP OPENCV_FISHEYE), from the desktop's
+/// src/engine/media/osv.rs: focal length as a share of the frame, then k1 to k4.
+const LENS_FOCAL: f64 = 523.16 / 1920.;
+const LENS_K: [f64; 4] = [0.0604, 0.0019, -0.0038, -0.0006];
+/// The frames of the back lens follow those of the front lens without sharing their gaps.
+const BACK_ORDER: u32 = 10000;
+
+/// What the photos are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Capture {
+    /// Photos of an ordinary lens.
+    #[default]
+    Photos,
+    /// Whole 360 degree panoramas (2:1, equirectangular), see [`Options::panoramas`].
+    Panoramas,
+    /// The round frames of both lenses of a DJI Osmo 360: `front_000001.jpg`, `front_000002.jpg`,
+    /// and so on, then the same numbers as `back_000001.jpg`, .... Frames of one number were taken
+    /// together, and the lenses are fixed to each other.
+    DualFisheye,
+}
+
 /// Settings with the values the desktop app writes for an ordinary camera.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -77,6 +102,7 @@ pub struct Options {
     pub fallback_fov_deg: f64,
     /// Long side of the images the features were found on; scales the quality limits.
     pub feature_long_side: u32,
+    pub capture: Capture,
 }
 
 impl Default for Options {
@@ -90,11 +116,17 @@ impl Default for Options {
             planner: Planner::Radius4,
             fallback_fov_deg: 60.,
             feature_long_side: 1600,
+            capture: Capture::Photos,
         }
     }
 }
 
 impl Options {
+    /// The values the desktop app writes for 360 degree panoramas.
+    pub fn panoramas() -> Self {
+        Self { capture: Capture::Panoramas, min_score: 0.1, neighbors: 8, min_shared: 0, ..Self::default() }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!((1..=24576).contains(&self.max_features), "max_features must be 1..24576");
         ensure!((0.0..=1.).contains(&self.min_score), "min_score must be 0..1");
@@ -171,7 +203,7 @@ pub struct Stats {
     pub num_points: usize,
     /// Pairs with a verified translation, of `pairs`.
     pub verified_pairs: usize,
-    /// Over all observations, in pixels of the original photos.
+    /// Over all observations, in pixels of the photos the features belong to.
     pub mean_reproj_error_px: f64,
     pub elapsed_ms: f64,
     pub pairs: usize,
@@ -194,6 +226,18 @@ pub struct Stats {
 struct Solved {
     model: Model,
     scene: Scene,
+}
+
+impl Solved {
+    /// The model with one body per photo of `photos`. The mapper makes one of both lenses of a
+    /// [`Capture::DualFisheye`].
+    fn per_photo(self, photos: &Scene) -> Result<Self> {
+        if !self.scene.is_rig() {
+            return Ok(self);
+        }
+        let (model, scene) = dual_fisheye::expand_rig_to_views(photos, &self.model, &self.scene)?;
+        Ok(Self { model, scene })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +263,8 @@ pub struct Session {
     plan: BTreeSet<[u32; 2]>,
     pairs: BTreeMap<[u32; 2], Pair>,
     coarse: Option<Solved>,
+    /// The first pass as the mapper made it, where that is not `coarse`: with both lenses in one.
+    rig: Option<Solved>,
     fine_plan: BTreeSet<[u32; 2]>,
     priors: BTreeMap<[u32; 2], Pose>,
     fine_pairs: BTreeMap<[u32; 2], Pair>,
@@ -247,10 +293,9 @@ impl Session {
     pub fn new(options: Options) -> Result<Self> {
         options.validate()?;
         Ok(Self {
-            options,
             scene: Scene {
                 schema_version: 1,
-                kind: "pinhole".into(),
+                kind: if options.capture == Capture::Panoramas { "equirectangular" } else { "pinhole" }.into(),
                 image_root: ".".into(),
                 mask_root: None,
                 sensors: vec![],
@@ -258,6 +303,7 @@ impl Session {
                 ring_layout: None,
                 ring_pitch_deg: None,
             },
+            options,
             descriptors: BTreeMap::new(),
             features: BTreeMap::new(),
             kept: vec![],
@@ -266,6 +312,7 @@ impl Session {
             plan: BTreeSet::new(),
             pairs: BTreeMap::new(),
             coarse: None,
+            rig: None,
             fine_plan: BTreeSet::new(),
             priors: BTreeMap::new(),
             fine_pairs: BTreeMap::new(),
@@ -290,7 +337,17 @@ impl Session {
 
     fn watch(&self) -> Option<events::Watching> {
         let live = self.live.clone()?;
-        Some(events::watch(move |model, scene| live.borrow_mut().offer(model, scene)))
+        if self.options.capture != Capture::DualFisheye {
+            return Some(events::watch(move |model, scene| live.borrow_mut().offer(model, scene)));
+        }
+        let photos = self.scene.clone();
+        Some(events::watch(move |model, scene| {
+            if live.borrow().due()
+                && let Ok((model, scene)) = dual_fisheye::expand_rig_to_views(&photos, model, scene)
+            {
+                live.borrow_mut().offer(&model, &scene);
+            }
+        }))
     }
 
     /// Shows the model that a pass ended with.
@@ -322,9 +379,12 @@ impl Session {
         );
         let sensor = self.sensor_for(image)?;
 
+        let lens = (self.options.capture == Capture::DualFisheye).then(|| self.scene.sensor(sensor)).transpose()?;
         let inside = |i: usize| {
             let (u, v) = (image.keypoints[2 * i], image.keypoints[2 * i + 1]);
             u >= 0. && v >= 0. && f64::from(u) < f64::from(image.width) && f64::from(v) < f64::from(image.height)
+                // The corners of a round picture can lie past what the lens formula describes.
+                && lens.is_none_or(|s| s.bearing(f64::from(u), f64::from(v)).is_ok())
         };
         let mut next = 0;
         let kept: Vec<Option<u32>> = (0..n)
@@ -354,11 +414,15 @@ impl Session {
             })
             .collect();
         let frame = body(index);
+        let order = match self.scene.frames.iter().position(|f| f.views[0].sensor_id == 2) {
+            _ if self.options.capture != Capture::DualFisheye || sensor == 1 => index as u32,
+            first_back => BACK_ORDER + (index - first_back.unwrap_or(index)) as u32,
+        };
         self.kept.push((features.len() < n).then_some(kept));
         self.descriptors.insert(frame, features);
         self.scene.frames.push(Frame {
             id: frame,
-            order: index as u32,
+            order,
             views: vec![View { sensor_id: sensor, name: image.name.into(), mask: None }],
         });
         Ok(index)
@@ -366,6 +430,11 @@ impl Session {
 
     /// The camera of photos with this size and focal length, added on first use.
     fn sensor_for(&mut self, image: &ImageInput) -> Result<u32> {
+        match self.options.capture {
+            Capture::Photos => {}
+            Capture::Panoramas => return self.panorama_sensor(image),
+            Capture::DualFisheye => return self.lens_sensor(image),
+        }
         let (w, h) = (f64::from(image.width), f64::from(image.height));
         let focal = match image.focal_px {
             Some(f) => {
@@ -394,10 +463,63 @@ impl Session {
         Ok(self.scene.sensors.len() as u32)
     }
 
+    /// The one camera that all panoramas share.
+    fn panorama_sensor(&mut self, image: &ImageInput) -> Result<u32> {
+        let (w, h) = (image.width, image.height);
+        ensure!(w == 2 * h, "{}: 360 images must be 2:1 equirectangular ({w}x{h} is not)", image.name);
+        if let Some(s) = self.scene.sensors.first() {
+            ensure!((s.width, s.height) == (w, h), "{}: all 360 images must have one size", image.name);
+        } else {
+            self.scene.sensors.push(Sensor {
+                id: 1,
+                model: "EQUIRECTANGULAR".into(),
+                width: w,
+                height: h,
+                params: vec![],
+                body_from_sensor_qwxyz: [1., 0., 0., 0.],
+                body_from_sensor_xyz: [0.; 3],
+            });
+        }
+        Ok(1)
+    }
+
+    /// Camera 1 is the front lens, camera 2 the back lens.
+    fn lens_sensor(&mut self, image: &ImageInput) -> Result<u32> {
+        let id = match image.name.split_once('_') {
+            Some(("front", _)) => 1,
+            Some(("back", _)) => 2,
+            _ => bail!("{}: frames of two lenses are named front_000001.jpg and back_000001.jpg", image.name),
+        };
+        ensure!(image.width == image.height, "{}: a fisheye frame must be square", image.name);
+        ensure!(id == 2 || self.scene.sensors.len() < 2, "{}: the front lens comes before the back lens", image.name);
+        if let Some(s) = self.scene.sensors.first() {
+            ensure!(s.width == image.width, "{}: all fisheye frames must have one size", image.name);
+        }
+        if self.scene.sensors.iter().all(|s| s.id != id) {
+            let size = f64::from(image.width);
+            let focal = LENS_FOCAL * size;
+            let [k1, k2, k3, k4] = LENS_K;
+            self.scene.sensors.push(Sensor {
+                id,
+                model: "OPENCV_FISHEYE".into(),
+                width: image.width,
+                height: image.height,
+                params: vec![focal, focal, size / 2., size / 2., k1, k2, k3, k4],
+                body_from_sensor_qwxyz: [1., 0., 0., 0.],
+                body_from_sensor_xyz: [0.; 3],
+            });
+        }
+        Ok(id)
+    }
+
     /// Photo pairs to match first, `[a, b]` with `a < b`. Frees the descriptors.
     pub fn plan_pairs(&mut self) -> Result<Vec<[usize; 2]>> {
         ensure!(self.step == Step::Images, "the pairs are already planned");
         ensure!(self.scene.frames.len() >= 2, "at least two photos are needed");
+        if self.options.capture == Capture::DualFisheye {
+            let paired = DualFisheyeRig::from_scene(&self.scene).map_or(0, |rig| 2 * rig.pairs.len());
+            ensure!(paired == self.scene.frames.len(), "every front frame needs a back frame of the same number, at least three of each");
+        }
         self.scene.validate()?;
         let started = Instant::now();
         // Power-of-two gaps within photos of one camera, as the desktop proposes for any capture.
@@ -560,23 +682,36 @@ impl Session {
         let started = Instant::now();
         let _listening = track_progress(self.scene.frames.len(), COARSE_STAGES, progress);
         let _watching = self.watch();
-        let mut scene = self.scene.clone();
         let mut pairs: Vec<Pair> = self.pairs.values().cloned().collect();
         ensure!(
             pairs.iter().any(|p| p.verification.label == "valid_translation"),
             "no photo pair shows enough overlap and movement",
         );
-        // Without EXIF the focal length can be 2-3x off; correct it before any pose is chosen.
-        if let Some(event) = focal::initialize(&mut scene, &self.features, &mut pairs)? {
-            eprintln!("{}", serde_json::json!({"stage":"focal_initialization","detail":event}));
+        if self.options.capture == Capture::DualFisheye {
+            let (mut scene, features, pairs, stats) =
+                dual_fisheye::collapse_to_fisheye_rig_into(&self.scene, self.features.clone(), pairs)?;
+            eprintln!("{}", serde_json::json!({"stage":"fisheye_rig_collapse","stats":stats}));
+            let (mut model, _) = mapper::reconstruct_calibrated(&mut scene, &features, &pairs, None, checkpoint)?;
+            if model.poses.len() >= 3 {
+                ba::pinhole::refine(&mut model, &mut scene)?;
+            }
+            let rig = Solved { model, scene };
+            self.coarse = Some(Solved { model: rig.model.clone(), scene: rig.scene.clone() }.per_photo(&self.scene)?);
+            self.rig = Some(rig);
+        } else {
+            let mut scene = self.scene.clone();
+            // Without EXIF the focal length can be 2-3x off; correct it before any pose is chosen.
+            if let Some(event) = focal::initialize(&mut scene, &self.features, &mut pairs)? {
+                eprintln!("{}", serde_json::json!({"stage":"focal_initialization","detail":event}));
+            }
+            let report = pair_graph::filter(&mut pairs, None);
+            eprintln!("{}", serde_json::json!({"stage":"pair_graph_filter","detail":report}));
+            let (mut model, _) = mapper::reconstruct_calibrated(&mut scene, &self.features, &pairs, None, checkpoint)?;
+            if model.poses.len() >= 3 {
+                ba::pinhole::refine(&mut model, &mut scene)?;
+            }
+            self.coarse = Some(Solved { model, scene });
         }
-        let report = pair_graph::filter(&mut pairs, None);
-        eprintln!("{}", serde_json::json!({"stage":"pair_graph_filter","detail":report}));
-        let (mut model, _) = mapper::reconstruct_calibrated(&mut scene, &self.features, &pairs, None, checkpoint)?;
-        if model.poses.len() >= 3 {
-            ba::pinhole::refine(&mut model, &mut scene)?;
-        }
-        self.coarse = Some(Solved { model, scene });
         self.step = Step::Coarse;
         self.show();
         self.times.reconstruct = elapsed_ms(started);
@@ -632,16 +767,17 @@ impl Session {
         if !self.fine_plan.is_empty() {
             let _listening = track_progress(self.scene.frames.len(), FINE_STAGES, progress);
             let _watching = self.watch();
-            let coarse = self.coarse.as_ref().context("no first pass")?;
+            let coarse = self.rig.as_ref().or(self.coarse.as_ref()).context("no first pass")?;
             let fine = self.fine_pairs.values().cloned().collect();
             let retained = self.pairs.values().cloned().collect();
             let refined = coarse_to_fine::refine(
                 &self.scene, &coarse.scene, &self.features, fine, retained, &coarse.model, self.options.planner, checkpoint,
             );
+            let refined = refined.and_then(|(model, scene, report)| Ok((Solved { model, scene }.per_photo(&self.scene)?, report)));
             match refined {
-                Ok((model, scene, report)) => {
+                Ok((solved, report)) => {
                     log::debug!("fine pass: {} pairs, {} from the first pass", report.pairs, report.retained_coarse_pairs);
-                    self.fine = Some(Solved { model, scene });
+                    self.fine = Some(solved);
                 }
                 Err(error) if STOP.load(Ordering::Relaxed) => return Err(error),
                 Err(error) => self.warnings.push(format!("the second pass failed: {error:#}")),
@@ -706,7 +842,8 @@ impl Session {
     /// Where photo `b` stands relative to photo `a`, as eight rows of four numbers: the essential
     /// matrix, the rotation from `a` to `b`, the translation that goes with it, and the centre of
     /// `b` as `a` sees it. The fourth number of the first row is how far a near match may lie from
-    /// its predicted place, in the units of [`Session::completion_anchors`]; that of the others is 0.
+    /// its predicted place, in the units of [`Session::completion_anchors`]; that of the others is
+    /// 0, and so is this one for panoramas, which have no near matches.
     pub fn completion_geometry(&self, a: usize, b: usize) -> Result<[f32; 32]> {
         ensure!(self.completion_plan.contains(&[body(a), body(b)]), "pair {a}, {b} was not planned");
         let poses = &self.result()?.model.poses;
@@ -723,16 +860,24 @@ impl Session {
             rows[28 + r] = pose.center()[r] as f32;
         }
         let sensor = self.result()?.scene.sensor(self.scene.frames[b].views[0].sensor_id)?;
-        rows[3] = (NEAR_RADIUS * f64::from(sensor.width.max(sensor.height)) / sensor.params[0]) as f32;
+        if self.options.capture != Capture::Panoramas {
+            rows[3] = (NEAR_RADIUS * f64::from(sensor.width.max(sensor.height)) / sensor.params[0]) as f32;
+        }
         Ok(rows)
     }
 
     /// Where the verified matches of a planned pair lie, `xa, ya, xb, yb` each: the points where
-    /// the viewing directions meet the plane at distance 1 in front of their photo. The nearest of
-    /// them tell where another feature of `a` went in `b`. Empty when there are too few.
+    /// the viewing directions meet the plane at distance 1 in front of their photo. A fisheye lens
+    /// sees more than such a plane holds; its points lie as far from the centre as their angle from
+    /// the axis says. The nearest of them tell where another feature of `a` went in `b`. Empty when
+    /// there are too few, and for panoramas: the desktop makes no dense pairs of them either.
     pub fn completion_anchors(&self, a: usize, b: usize) -> Result<Vec<f32>> {
         let key = [body(a), body(b)];
         ensure!(self.completion_plan.contains(&key), "pair {a}, {b} was not planned");
+        if self.options.capture == Capture::Panoramas {
+            return Ok(vec![]);
+        }
+        let fisheye = self.options.capture == Capture::DualFisheye;
         let pairs = if self.fine.is_some() { &self.fine_pairs } else { &self.pairs };
         let verified = |p: &&Pair| p.verification.label == "valid_translation" && p.verification.inliers.len() >= MIN_ANCHORS;
         let Some(pair) = pairs.get(&key).filter(verified) else {
@@ -745,7 +890,14 @@ impl Session {
             for (id, feature) in [(key[0], m.a), (key[1], m.b)] {
                 let f = &self.features[&id][feature];
                 let ray = scene.sensor(f.sensor)?.bearing(f.u, f.v)?;
-                anchors.extend([(ray.x / ray.z) as f32, (ray.y / ray.z) as f32]);
+                let place = if fisheye {
+                    let side = ray.x.hypot(ray.y);
+                    let scale = if side > 1e-12 { side.atan2(ray.z) / side } else { 1. };
+                    [ray.x * scale, ray.y * scale]
+                } else {
+                    [ray.x / ray.z, ray.y / ray.z]
+                };
+                anchors.extend(place.map(|v| v as f32));
             }
         }
         Ok(anchors)
@@ -802,6 +954,14 @@ impl Session {
         colmap::cameras(&result.model, &result.scene, lens)
     }
 
+    /// The model with every panorama as the views it is cut into: what [`colmap::export`] and
+    /// [`colmap::cameras`] take.
+    pub fn in_views(&self, views: &Views) -> Result<(Model, Scene)> {
+        let Solved { model, scene } = self.result()?;
+        let scene = views.scene(scene)?;
+        Ok((projection::view_observations(model, &scene)?, scene))
+    }
+
     /// How the first pairs were chosen (the desktop's planner report).
     pub fn plan_report(&self) -> &serde_json::Value {
         &self.plan_report
@@ -819,8 +979,14 @@ impl Session {
 
     pub fn stats(&self) -> Result<Stats> {
         let Solved { model, scene } = self.result()?;
-        let quality = ba::pinhole::quality_at(model, scene, Some(self.options.feature_long_side));
-        let quality_passed = quality["passed"] == true;
+        // The desktop sets no limits for panoramas.
+        let panoramas = self.options.capture == Capture::Panoramas;
+        let quality = if panoramas {
+            serde_json::Value::Null
+        } else {
+            ba::pinhole::quality_at(model, scene, Some(self.options.feature_long_side))
+        };
+        let quality_passed = panoramas || quality["passed"] == true;
         let mut warnings = self.warnings.clone();
         if !quality_passed {
             warnings.push("the geometry is too inaccurate; the desktop app would not train on it".into());

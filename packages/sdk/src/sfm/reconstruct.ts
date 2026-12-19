@@ -5,8 +5,11 @@
  * add many more points with the help of the finished cameras.
  */
 import { PomapSession, undistort } from "../../pkg-pomap/pomap_wasm.js";
+import { viewCount, viewName, type ViewPlan } from "../cameras/layout";
+import { joinMasks, lensDisc } from "../cameras/lenses";
 import type { LomaFeatures, LomaMatches } from "../loma";
 import { decodeMask, encodeMask, featuresOutsideMask, maskToPixels, pixelsToMask, resizeMask } from "../masks/apply";
+import type { PhotoMask } from "../masks/types";
 import type { MapSnapshot, PairPass } from "../pipeline";
 import type { CameraPoseExport, SfmStats } from "../types";
 import type { PipelineReporter } from "./events";
@@ -33,6 +36,31 @@ export interface SfmPhoto {
   mask?: Blob | null;
 }
 
+/** Whole 360 degree panoramas as photos, and what to train on instead of them. */
+export interface PanoramaViews {
+  plan: ViewPlan;
+  /** The views of every photo, in the order of the plan. */
+  files: Blob[][];
+}
+
+export interface MappingOptions {
+  /** Longest edge of the straightened photos. */
+  photoMaxDim: number;
+  /** For photos whose file does not tell it: focal length as on a 35 mm camera. */
+  focal35mm?: number;
+  /** For photos of which nothing is known: field of view along the long edge, in degrees (60). */
+  fieldOfView?: number;
+  /** The photos are panoramas. */
+  panoramas?: PanoramaViews;
+  /** The photos are the frames of two fisheye lenses, all of one size: `front_…`, then `back_…`. */
+  lenses?: { mask: Blob };
+}
+
+/** What the desktop app sets for panoramas (`Options::panoramas` in pomap-core). */
+const PANORAMA_MAPPER = { capture: "panoramas", min_score: 0.1, neighbors: 8, min_shared: 0 };
+/** Matches of panoramas below this score are dropped. */
+export const PANORAMA_MIN_SCORE = PANORAMA_MAPPER.min_score;
+
 export interface StraightPhoto extends SfmPhoto {
   /** White where the photo has a picture; null when that is everywhere. */
   mask: Blob | null;
@@ -44,7 +72,10 @@ export interface SfmOutput {
   points3dBin: Uint8Array<ArrayBuffer>;
   stats: SfmStats;
   cameras: CameraPoseExport[];
-  /** The placed photos, upright and without lens distortion: what the cameras describe. */
+  /**
+   * The placed photos, upright and without lens distortion, or the views of the placed panoramas:
+   * what the cameras describe.
+   */
   photos: StraightPhoto[];
 }
 
@@ -131,10 +162,21 @@ async function straighten(photo: SfmPhoto, camera: CameraPoseExport, maxDim: num
   return { name: photo.name, file, mask: await encodeMask(pixelsToMask(bend(maskToPixels(own)), width, height)) };
 }
 
+/** The files that the cameras of a panorama model describe, in their order. */
+function placedViews({ plan, files }: PanoramaViews, cameras: CameraPoseExport[]): StraightPhoto[] {
+  const named = new Map(
+    files.flatMap((views, i) => {
+      if (views.length !== viewCount(plan)) throw new Error("A panorama has not all of its views.");
+      return views.map((file, view) => [viewName(i, view), file] as const);
+    })
+  );
+  return cameras.map(({ name }) => ({ name, file: named.get(name)!, mask: null }));
+}
+
 export async function reconstruct(
   photos: SfmPhoto[],
   frontend: FeatureFrontend,
-  options: { photoMaxDim: number },
+  options: MappingOptions,
   report: Report,
   /** Gets every step, pair and camera; without it none of that is prepared. */
   events?: PipelineReporter
@@ -156,9 +198,14 @@ export async function reconstruct(
     };
 
   const started = performance.now();
-  const session = new PomapSession(JSON.stringify(frontend.mapperOptions ?? {}));
+  const { panoramas, lenses: fisheye } = options;
+  const mapper: Record<string, unknown> = { ...frontend.mapperOptions, ...(panoramas && PANORAMA_MAPPER), ...(fisheye && { capture: "dual_fisheye" }) };
+  let disc: PhotoMask | null = null;
+  if (options.fieldOfView) mapper.fallback_fov_deg = options.fieldOfView;
+  const session = new PomapSession(JSON.stringify(mapper));
   try {
-    if (events) session.onMap((map: MapSnapshot) => events.map(map));
+    const lens = panoramas ? "panorama" : fisheye ? "fisheye" : undefined;
+    if (events) session.onMap((map: MapSnapshot) => events.map({ ...map, lens }));
     events?.begin("features", photos.length);
     const features: LomaFeatures[] = [];
     const dense: Int8Array<ArrayBuffer>[] = [];
@@ -168,7 +215,7 @@ export async function reconstruct(
       const bitmap = await createImageBitmap(photo.file, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
       try {
         const f = await frontend.extract(bitmap);
-        return photo.mask ? pick(f, featuresOutsideMask(await decodeMask(photo.mask), f.width, f.height, f.keypoints)) : f;
+        return photo.mask && !fisheye ? pick(f, featuresOutsideMask(await decodeMask(photo.mask), f.width, f.height, f.keypoints)) : f;
       } finally {
         bitmap.close();
       }
@@ -181,9 +228,20 @@ export async function reconstruct(
         task.catch(() => undefined);
         ahead.push(task);
       }
-      const all = await ahead.shift()!;
-      const f = best(all, frontend.mapperFeatures ?? Infinity);
-      const mm = focal35mm(await photos[i].file.slice(0, EXIF_BYTES).arrayBuffer());
+      let all = await ahead.shift()!;
+      let f = best(all, frontend.mapperFeatures ?? Infinity);
+      if (fisheye) {
+        // As on the desktop the best are chosen first, and those in the dark rim or on what is to be
+        // left out are lost.
+        disc ??= { width: all.width, height: all.height, data: lensDisc(all.width) };
+        const { mask } = photos[i];
+        const seen = mask ? joinMasks(disc, await decodeMask(mask)) : disc;
+        const keep = (from: LomaFeatures) => pick(from, featuresOutsideMask(seen, from.width, from.height, from.keypoints));
+        const whole = f === all;
+        all = keep(all);
+        f = whole ? all : keep(f);
+      }
+      const mm = panoramas || fisheye ? null : focal35mm(await photos[i].file.slice(0, EXIF_BYTES).arrayBuffer()) ?? options.focal35mm;
       const focal = mm ? focalPixels(mm, f.width, f.height) : undefined;
       session.addImage(photos[i].name, f.width, f.height, f.keypoints, f.scores, f.descriptors, f.rgb, focal);
       features.push(f);
@@ -213,9 +271,12 @@ export async function reconstruct(
     events?.end();
 
     // The cameras are final, so the photos are straightened while the GPU looks for more points.
-    const original = session.output(false);
-    const lenses = original.cameras() as CameraPoseExport[];
-    original.free();
+    let lenses: CameraPoseExport[] = [];
+    if (!panoramas && !fisheye) {
+      const original = session.output(false);
+      lenses = original.cameras() as CameraPoseExport[];
+      original.free();
+    }
     const files = new Map(photos.map((p) => [p.name, p]));
     const written = during(STEPS.photos, 1, "Straightening photo");
     const straight: StraightPhoto[] = [];
@@ -244,7 +305,8 @@ export async function reconstruct(
             if (near) return;
             events?.pair(session, a, b, "completion");
             added(++done, pairs.length / 2);
-          }
+          },
+          fisheye !== undefined
         );
         session.complete();
       } catch (err) {
@@ -258,16 +320,26 @@ export async function reconstruct(
     events?.progress(straight.length, lenses.length);
     await straightened;
 
-    const model = session.output(true);
+    // Two lenses are trained on as they are: the trainer knows how a fisheye lens sees.
+    const model = panoramas ? session.outputViews(JSON.stringify(panoramas.plan)) : session.output(!fisheye);
     try {
       const stats = model.stats() as SfmStats;
+      // The model is given for straightened photos, in the order of `lenses`.
+      const cameras = model.cameras() as CameraPoseExport[];
+      if (panoramas) straight.push(...placedViews(panoramas, cameras));
+      if (fisheye) {
+        const rim = await decodeMask(fisheye.mask);
+        for (const { name } of cameras) {
+          const { file, mask } = files.get(name)!;
+          straight.push({ name, file, mask: mask ? await encodeMask(joinMasks(rim, await decodeMask(mask))) : fisheye.mask });
+        }
+      }
       const output: SfmOutput = {
         camerasBin: model.camerasBin() as Uint8Array<ArrayBuffer>,
         imagesBin: model.imagesBin() as Uint8Array<ArrayBuffer>,
         points3dBin: model.points3dBin() as Uint8Array<ArrayBuffer>,
         stats: { ...stats, warnings: [...stats.warnings, ...warnings], elapsed_ms: performance.now() - started },
-        // The model is given for straightened photos, in the order of `lenses`.
-        cameras: model.cameras() as CameraPoseExport[],
+        cameras,
         photos: straight,
       };
       events?.end();

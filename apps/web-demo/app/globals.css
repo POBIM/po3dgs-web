@@ -902,6 +902,13 @@ a.btn-subtle {
   flex-wrap: wrap;
 }
 
+.staged-camera {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
 .staged-footer {
   display: flex;
   align-items: center;
@@ -986,7 +993,8 @@ a.btn-subtle {
   font-weight: 600;
 }
 
-.form-field input {
+.form-field input,
+.form-field select {
   width: 100%;
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -997,7 +1005,8 @@ a.btn-subtle {
   outline: none;
 }
 
-.form-field input:focus {
+.form-field input:focus,
+.form-field select:focus {
   border-color: var(--accent);
   background: var(--surface);
 }

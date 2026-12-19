@@ -8,6 +8,7 @@ use js_sys::{Array, Float32Array, Function, Object, Reflect, Uint8Array, Uint32A
 use pomap_core::{
     ImageInput, Options, Session,
     colmap::{self, Lens},
+    projection::Views,
     scene::Sensor,
     session::Progress,
     sift,
@@ -70,6 +71,7 @@ fn map_object(map: &Snapshot) -> Object {
         ("photos", Uint32Array::from(map.photos.as_slice()).into()),
         ("poses", Float32Array::from(map.poses.as_slice()).into()),
         ("fov", Float32Array::from(map.fov.as_slice()).into()),
+        ("k", Float32Array::from(map.k.as_slice()).into()),
         ("points", Float32Array::from(map.points.as_slice()).into()),
         ("colors", Uint8Array::from(map.colors.as_slice()).into()),
         ("up", up),
@@ -103,7 +105,7 @@ impl PomapSession {
         Ok(Self { inner: Session::new(options).map_err(to_js_err)? })
     }
 
-    /// Calls `listener` with `{photos, poses, fov, points, colors, up}` while `reconstruct` and
+    /// Calls `listener` with `{photos, poses, fov, k, points, colors, up}` while `reconstruct` and
     /// `refine` run, about once a second, and at the end of those two and of `complete`. The arrays
     /// are described at `pomap_core::snapshot::Snapshot` and belong to the listener, which must not
     /// call this session. An exception in it is ignored.
@@ -236,6 +238,20 @@ impl PomapSession {
             binaries,
             stats: to_js(&self.inner.stats().map_err(to_js_err)?)?,
             cameras: to_js(&self.inner.cameras(lens).map_err(to_js_err)?)?,
+        })
+    }
+
+    /// The same for a session with the option `panoramas`. Its cameras are PINHOLE and describe the
+    /// flat views of every panorama; `views` is JSON as `pomap_core::projection::Views` has it, the
+    /// same that the pictures were made with.
+    #[wasm_bindgen(js_name = outputViews)]
+    pub fn output_views(&self, views: &str) -> Result<PomapOutput, JsValue> {
+        let views: Views = serde_json::from_str(views).map_err(to_js_err)?;
+        let (model, scene) = self.inner.in_views(&views).map_err(to_js_err)?;
+        Ok(PomapOutput {
+            binaries: colmap::export(&model, &scene, Lens::Original).map_err(to_js_err)?,
+            stats: to_js(&self.inner.stats().map_err(to_js_err)?)?,
+            cameras: to_js(&colmap::cameras(&model, &scene, Lens::Original).map_err(to_js_err)?)?,
         })
     }
 }

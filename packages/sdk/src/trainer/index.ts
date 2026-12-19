@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
+import { prepareLenses, preparePanoramas, type LensOptions, type PanoramaOptions } from "../cameras";
 import type { PipelineListener } from "../pipeline";
 import { DEVICE_PROFILES, unsupportedReason } from "../profile";
-import { reconstructFromPhotoFiles, type SfmOptions } from "../sfm";
+import { reconstructFromLenses, reconstructFromPanoramas, reconstructFromPhotoFiles, type SfmOptions } from "../sfm";
 import type { AdapterSummary, Evaluation, SfmReconstruction, StepStats, TrainConfig, TrainPlan } from "../types";
 import { extractSharpFramesFromVideo, type VideoExtractOptions } from "../video";
 import type { SplatCloud } from "../viewer/types";
@@ -56,11 +57,25 @@ export interface PhotoPipelineOptions {
   maxDim?: number;
   trainConfig?: TrainConfig;
   /** How the cameras are placed, e.g. where the LoMa models are. */
-  sfm?: Pick<SfmOptions, "lomaModelUrl" | "photoMaxDim" | "denseFeatures" | "masks">;
+  sfm?: Pick<SfmOptions, "lomaModelUrl" | "photoMaxDim" | "denseFeatures" | "masks" | "focal35mm" | "fieldOfView">;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
   /** What each step finds: features, pairs, cameras and points. */
   onEvents?: PipelineListener;
+}
+
+type CaptureSettings<T> = Omit<T, "maxDim" | "signal" | "onProgress">;
+
+/** The least long edge of the pictures of a 360 degree capture: the cameras are placed with them too. */
+const CAPTURE_MIN_DIM = 1280;
+
+/** The options for taking the pictures, which is `share` of the whole, and those for all that follows. */
+function inTwoParts(options: PhotoPipelineOptions, share: number) {
+  const { maxDim = DEFAULT_MAX_DIM, signal, onProgress } = options;
+  return [
+    { maxDim: Math.max(CAPTURE_MIN_DIM, maxDim), signal, onProgress: (stage: string, p: number) => onProgress?.(stage, p * share) },
+    { ...options, onProgress: (stage: string, p: number) => onProgress?.(stage, share + p * (1 - share)) },
+  ] as const;
 }
 
 export interface TrainRunOptions {
@@ -144,8 +159,15 @@ export class GaussianTrainer {
     files: FileList | File[],
     options: PhotoPipelineOptions = {}
   ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
-    const { maxDim, trainConfig, signal, onProgress, onEvents, sfm: sfmOptions } = options;
-    const sfm = await reconstructFromPhotoFiles(files, {
+    return GaussianTrainer.createFromCameras((sfm) => reconstructFromPhotoFiles(files, sfm), options);
+  }
+
+  /** Places the cameras with `place`, then uploads everything. */
+  private static async createFromCameras(
+    place: (options: SfmOptions) => Promise<SfmReconstruction>,
+    { maxDim, trainConfig, signal, onProgress, onEvents, sfm: sfmOptions }: PhotoPipelineOptions
+  ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
+    const sfm = await place({
       photoMaxDim: Math.max(1920, maxDim ?? 0),
       ...sfmOptions,
       signal,
@@ -174,6 +196,26 @@ export class GaussianTrainer {
       ...options,
       onProgress: (stage, p) => onProgress?.(stage, share + p * (1 - share)),
     });
+  }
+
+  /** A stitched 360 degree video, or panoramas (2:1), to a trainer. */
+  static async createFromPanoramas(
+    source: File | File[],
+    options: PhotoPipelineOptions & { capture?: CaptureSettings<PanoramaOptions> } = {}
+  ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
+    const [taking, placing] = inTwoParts(options, 0.15);
+    const capture = await preparePanoramas(source, { ...options.capture, ...taking });
+    return GaussianTrainer.createFromCameras((sfm) => reconstructFromPanoramas(capture, sfm), placing);
+  }
+
+  /** The .osv file of a DJI Osmo 360, with both of its fisheye lenses, to a trainer. */
+  static async createFromLenses(
+    file: File,
+    options: PhotoPipelineOptions & { capture?: CaptureSettings<LensOptions> } = {}
+  ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
+    const [taking, placing] = inTwoParts(options, 0.3);
+    const capture = await prepareLenses(file, { ...options.capture, ...taking });
+    return GaussianTrainer.createFromCameras((sfm) => reconstructFromLenses(capture, sfm), placing);
   }
 
   static async createFromColmapFiles(files: FileList | File[], options: TrainerOptions = {}): Promise<GaussianTrainer> {

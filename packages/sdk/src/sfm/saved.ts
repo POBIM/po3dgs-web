@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: MIT
 /** The cameras and points of a saved model, in the form the 3D view takes while they are placed. */
 import type { MapSnapshot } from "../pipeline";
-import type { CameraPoseExport } from "../types";
+import type { CameraPoseExport, SfmReconstruction } from "../types";
 
 /** Most points to show, as in a live snapshot (crates/pomap-core/src/snapshot.rs). */
 const MAX_POINTS = 100_000;
 
-export function mapOfSaved(cameras: CameraPoseExport[], points3dBin: Uint8Array, up: MapSnapshot["up"] = null): MapSnapshot {
+/** COLMAP's number for OPENCV_FISHEYE, the one camera kind with round photos that a project can hold. */
+const FISHEYE = 5;
+
+/** Whether the first camera of a `cameras.bin` has a fisheye lens; a capture has one kind of camera. */
+function isFisheye(camerasBin: Uint8Array): boolean {
+  const view = new DataView(camerasBin.buffer, camerasBin.byteOffset, camerasBin.byteLength);
+  // Number of cameras (u64), then of each: id (u32), kind (i32), …
+  return camerasBin.byteLength >= 16 && view.getInt32(12, true) === FISHEYE;
+}
+
+type SavedCameras = { cameras: CameraPoseExport[] } & Pick<SfmReconstruction, "camerasBin" | "points3dBin">;
+
+export function mapOfSaved({ cameras, camerasBin, points3dBin }: SavedCameras, up: MapSnapshot["up"] = null): MapSnapshot {
   const poses = new Float32Array(cameras.length * 7);
   const fov = new Float32Array(cameras.length * 2);
   cameras.forEach(({ center, qwxyz: [w, x, y, z], width, height, fx, fy }, i) => {
@@ -32,5 +44,6 @@ export function mapOfSaved(cameras: CameraPoseExport[], points3dBin: Uint8Array,
     }
     at += 51 + 8 * Number(view.getBigUint64(at + 43, true));
   }
-  return { photos: Uint32Array.from(cameras, (_, i) => i), poses, fov, points, colors, up };
+  const lens = isFisheye(camerasBin) ? "fisheye" : undefined;
+  return { photos: Uint32Array.from(cameras, (_, i) => i), poses, fov, lens, points, colors, up };
 }

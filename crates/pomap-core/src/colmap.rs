@@ -3,7 +3,7 @@
 //! COLMAP `cameras.bin`, `images.bin` and `points3D.bin` of a model, in memory.
 use crate::{
     model::{Model, Observation},
-    scene::{Scene, Sensor},
+    scene::{Frame, Scene, Sensor, View},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -25,7 +25,7 @@ pub struct Binaries {
     pub points3d: Vec<u8>,
 }
 
-/// One registered photo with its exported camera (world-to-camera rotation and translation).
+/// One view of a registered photo (an ordinary photo is its own only view) with its exported camera (world-to-camera rotation and translation).
 #[derive(Clone, Debug, Serialize)]
 pub struct CameraPose {
     pub name: String,
@@ -57,14 +57,18 @@ impl Lens {
     }
 }
 
-/// Registered photos in capture order, as `images.bin` lists them.
-pub fn cameras(model: &Model, scene: &Scene, lens: Lens) -> Result<Vec<CameraPose>> {
+/// The views of the registered photos in capture order.
+fn views<'a>(model: &Model, scene: &'a Scene) -> Vec<(&'a Frame, &'a View)> {
     let mut frames: Vec<_> = scene.frames.iter().filter(|f| model.poses.contains_key(&f.id)).collect();
     frames.sort_by_key(|f| f.order);
-    frames
+    frames.into_iter().flat_map(|f| f.views.iter().map(move |v| (f, v))).collect()
+}
+
+/// Registered photos in capture order, as `images.bin` lists them.
+pub fn cameras(model: &Model, scene: &Scene, lens: Lens) -> Result<Vec<CameraPose>> {
+    views(model, scene)
         .into_iter()
-        .map(|frame| {
-            let [view] = frame.views.as_slice() else { anyhow::bail!("one view per frame expected") };
+        .map(|(frame, view)| {
             let sensor = lens.sensor(scene.sensor(view.sensor_id)?);
             let pose = sensor.sensor_pose(&model.poses[&frame.id])?;
             let [fx, fy, cx, cy] = sensor.intrinsics();
@@ -96,8 +100,14 @@ fn point_errors(model: &Model, scene: &Scene, lens: Lens) -> Result<Vec<Vec<f64>
                 .iter()
                 .map(|o| {
                     let source = scene.sensor(o.sensor)?;
+                    let seen = model.poses[&o.body].transform(p.xyz) - source.translation()?;
+                    if source.model == "EQUIRECTANGULAR" {
+                        // Left and right edge are one place, and near the poles a step sideways is
+                        // a small one: the angle, in pixels along the horizon.
+                        return Ok(seen.angle(&o.ray) / std::f64::consts::TAU * f64::from(source.width));
+                    }
                     let target = lens.sensor(source);
-                    let projected = target.project(model.poses[&o.body].transform(p.xyz) - source.translation()?)?;
+                    let projected = target.project(seen)?;
                     let pixel = lens.pixel(source, &target, o)?;
                     Ok((projected[0] - pixel[0]).hypot(projected[1] - pixel[1]))
                 })
@@ -114,7 +124,7 @@ pub fn mean_error_px(model: &Model, scene: &Scene) -> Result<f64> {
 }
 
 pub fn export(model: &Model, scene: &Scene, lens: Lens) -> Result<Binaries> {
-    ensure!(scene.kind == "pinhole", "only ordinary cameras are exported");
+    ensure!(scene.kind == "pinhole" || scene.kind == "central_cube6", "a panorama is exported as its views");
     ensure!(model.points.len() >= 3, "consumer requires at least three triangulated points");
 
     let mut cameras = Vec::new();
@@ -125,6 +135,7 @@ pub fn export(model: &Model, scene: &Scene, lens: Lens) -> Result<Binaries> {
             "SIMPLE_PINHOLE" => 0i32,
             "PINHOLE" => 1,
             "SIMPLE_RADIAL" => 2,
+            "OPENCV_FISHEYE" => 5,
             other => anyhow::bail!("unsupported output camera {other}"),
         };
         cameras.extend((sensor.id as i32).to_le_bytes());
@@ -136,20 +147,18 @@ pub fn export(model: &Model, scene: &Scene, lens: Lens) -> Result<Binaries> {
         }
     }
 
-    let mut observed: HashMap<u32, Vec<(u64, &Observation)>> = HashMap::new();
+    let mut observed: HashMap<(u32, u32), Vec<(u64, &Observation)>> = HashMap::new();
     for p in &model.points {
         for o in &p.observations {
-            observed.entry(o.body).or_default().push((p.id, o));
+            observed.entry((o.body, o.sensor)).or_default().push((p.id, o));
         }
     }
-    let mut frames: Vec<_> = scene.frames.iter().filter(|f| model.poses.contains_key(&f.id)).collect();
-    frames.sort_by_key(|f| f.order);
+    let views = views(model, scene);
     let mut images = Vec::new();
-    images.extend((frames.len() as u64).to_le_bytes());
+    images.extend((views.len() as u64).to_le_bytes());
     let mut tracks: BTreeMap<u64, Vec<(i32, u32)>> = BTreeMap::new();
-    for (index, frame) in frames.into_iter().enumerate() {
+    for (index, (frame, view)) in views.into_iter().enumerate() {
         let image_id = i32::try_from(index + 1)?;
-        let [view] = frame.views.as_slice() else { anyhow::bail!("one view per frame expected") };
         let source = scene.sensor(view.sensor_id)?;
         let target = lens.sensor(source);
         let pose = source.sensor_pose(&model.poses[&frame.id])?;
@@ -161,7 +170,7 @@ pub fn export(model: &Model, scene: &Scene, lens: Lens) -> Result<Binaries> {
         images.extend((source.id as i32).to_le_bytes());
         images.extend(view.name.as_bytes());
         images.push(0);
-        let mut observations = observed.remove(&frame.id).unwrap_or_default();
+        let mut observations = observed.remove(&(frame.id, view.sensor_id)).unwrap_or_default();
         observations.sort_by_key(|(id, _)| *id);
         images.extend((observations.len() as u64).to_le_bytes());
         for (slot, (point, o)) in observations.into_iter().enumerate() {

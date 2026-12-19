@@ -21,7 +21,12 @@ pub struct Snapshot {
     /// Seven numbers per photo: the camera's centre, then its camera-to-world rotation x, y, z, w.
     pub poses: Vec<f32>,
     /// Two numbers per photo: tangent of half the horizontal and of half the vertical field of view.
+    /// A panorama, which sees everything, is shown as 90 by 90 degrees.
     pub fov: Vec<f32>,
+    /// One number per photo: the radial distortion of its lens as it was taken, COLMAP's `k` of
+    /// SIMPLE_RADIAL. 0 for a lens without it, and for panoramas and fisheye lenses, which a single
+    /// number cannot describe.
+    pub k: Vec<f32>,
     /// Three numbers per point.
     pub points: Vec<f32>,
     /// Three bytes per point.
@@ -33,14 +38,22 @@ pub struct Snapshot {
 impl Snapshot {
     fn new(model: &Model, scene: &Scene, up: Option<[f64; 3]>, max_points: usize) -> Self {
         let mut snapshot = Self { up, ..Self::default() };
-        for frame in &scene.frames {
+        for (index, frame) in scene.frames.iter().enumerate() {
             let (Some(body), [view]) = (model.poses.get(&frame.id), frame.views.as_slice()) else { continue };
             let Ok(sensor) = scene.sensor(view.sensor_id) else { continue };
             let Ok(pose) = sensor.sensor_pose(body) else { continue };
-            let (center, turn, [fx, fy, ..]) = (pose.center(), pose.rotation.inverse(), sensor.intrinsics());
-            snapshot.photos.push(frame.order);
+            let (center, turn) = (pose.center(), pose.rotation.inverse());
+            let fov = if sensor.model == "EQUIRECTANGULAR" {
+                [1.; 2]
+            } else {
+                let [fx, fy, ..] = sensor.intrinsics();
+                [f64::from(sensor.width) / (2. * fx), f64::from(sensor.height) / (2. * fy)]
+            };
+            let k = if sensor.model == "SIMPLE_RADIAL" { sensor.params[3] } else { 0. };
+            snapshot.photos.push(index as u32);
+            snapshot.k.push(k as f32);
             snapshot.poses.extend([center.x, center.y, center.z, turn.i, turn.j, turn.k, turn.w].map(|v| v as f32));
-            snapshot.fov.extend([f64::from(sensor.width) / (2. * fx), f64::from(sensor.height) / (2. * fy)].map(|v| v as f32));
+            snapshot.fov.extend(fov.map(|v| v as f32));
         }
         let step = model.points.len().div_ceil(max_points).max(1);
         snapshot.points.reserve_exact(3 * model.points.len().div_ceil(step));
@@ -67,9 +80,14 @@ impl Live {
         Self { listener: Box::new(listener), every: EVERY, shown: None, up: None, leveled: None }
     }
 
+    /// Whether the last snapshot is old enough for another one.
+    pub fn due(&self) -> bool {
+        self.shown.is_none_or(|at| at.elapsed() >= self.every)
+    }
+
     /// A model between two steps of a pass. Nothing is copied when the last one is still fresh.
     pub fn offer(&mut self, model: &Model, scene: &Scene) {
-        if self.shown.is_none_or(|at| at.elapsed() >= self.every) {
+        if self.due() {
             if self.leveled.is_none_or(|at| at.elapsed() >= LEVEL_EVERY) {
                 self.level(model, scene);
             }
@@ -162,9 +180,22 @@ mod tests {
             assert!((seen - Vector3::z()).norm() < 1e-6, "{seen}");
         }
         assert_eq!(s.fov, [0.6, 1920. / 1800., 0.6, 1920. / 1800.].map(|v: f64| v as f32));
+        assert_eq!(s.k, [0., 0.]);
         assert_eq!(s.points, [0., 2., 3., 1., 2., 3., 2., 2., 3.]);
         assert_eq!(s.colors, [0, 7, 9, 1, 7, 9, 2, 7, 9]);
         assert_eq!(s.up, Some([0., -1., 0.]));
+    }
+
+    #[test]
+    fn a_snapshot_tells_the_distortion_of_ordinary_lenses_only() {
+        let mut scene = scene(3);
+        scene.sensors[0].params[3] = -0.0625;
+        let fisheye = Sensor { id: 2, model: "OPENCV_FISHEYE".into(), params: vec![300., 300., 540., 960., 0.06, 0., 0., 0.], ..scene.sensors[0].clone() };
+        scene.sensors.push(fisheye);
+        scene.frames[1].views[0].sensor_id = 2;
+        let s = Snapshot::new(&model(&[1, 2, 3], 1), &scene, None, MAX_POINTS);
+        assert_eq!(s.photos, [0, 1, 2]);
+        assert_eq!(s.k, [-0.0625, 0., -0.0625], "one value per photo, in their order");
     }
 
     #[test]

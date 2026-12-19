@@ -376,7 +376,7 @@ fn a_live_view_ends_with_the_result_and_changes_nothing() {
     assert!((2..CAMERAS).contains(&maps[0].photos.len()), "the first comes early: {:?}", maps[0].photos);
     for map in maps.iter() {
         let (cameras, points) = (map.photos.len(), map.points.len() / 3);
-        assert_eq!((map.poses.len(), map.fov.len(), map.colors.len()), (7 * cameras, 2 * cameras, 3 * points));
+        assert_eq!((map.poses.len(), map.fov.len(), map.k.len(), map.colors.len()), (7 * cameras, 2 * cameras, cameras, 3 * points));
         assert!(points >= 30 && map.points.iter().chain(&map.poses).all(|v| v.is_finite()));
     }
     let last = maps.last().unwrap();

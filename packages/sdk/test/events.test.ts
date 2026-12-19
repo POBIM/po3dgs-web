@@ -121,6 +121,7 @@ test("a map goes out at once, moved and not copied, after what came before it", 
     photos: Uint32Array.of(0, 1),
     poses: new Float32Array(14),
     fov: new Float32Array(4),
+    k: new Float32Array(2),
     points: new Float32Array(30),
     colors: new Uint8Array(30),
     up: null,
@@ -132,6 +133,6 @@ test("a map goes out at once, moved and not copied, after what came before it", 
   assert.deepEqual(types(sent[1]), ["step", "map"]);
   const event = sent[1][1];
   assert.ok(event.type === "map" && event.map === map);
-  assert.deepEqual(moved[1], [map.photos, map.poses, map.fov, map.points, map.colors].map((a) => a.buffer));
-  assert.equal(new Set(moved[1]).size, 5, "a buffer can move only once");
+  assert.deepEqual(moved[1], [map.photos, map.poses, map.fov, map.points, map.colors, map.k].map((a) => a.buffer));
+  assert.equal(new Set(moved[1]).size, 6, "a buffer can move only once");
 });

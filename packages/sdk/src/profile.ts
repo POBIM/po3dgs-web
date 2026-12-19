@@ -25,6 +25,8 @@ export interface DeviceProfile {
   trainMaxDim: number;
   /** Most photos taken from a video; short clips give `VIDEO_FPS` a second. */
   videoFrames: number;
+  /** Memory for the decoded pictures of a 360 degree capture; decides their size and number. */
+  pictureBytes: number;
   /** Features per photo for the points added after the cameras are placed; they take memory. */
   denseFeatures: number;
   trainConfig: Required<Pick<TrainConfig, "iterations" | "max_splats">>;
@@ -37,6 +39,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     description: "Integrated and mobile GPUs",
     trainMaxDim: 960,
     videoFrames: 80,
+    pictureBytes: 800_000_000,
     denseFeatures: 8192,
     trainConfig: { iterations: QUALITY_STEPS.fast, max_splats: 400_000 },
   },
@@ -46,6 +49,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     description: "Laptops and Apple Silicon",
     trainMaxDim: 1280,
     videoFrames: 200,
+    pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 1_500_000 },
   },
@@ -56,6 +60,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     trainMaxDim: 1920,
     // Decoded photos stay in WebAssembly memory (4 GB at most): 240 at 1920 px take 2 GB.
     videoFrames: 240,
+    pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 6_000_000 },
   },

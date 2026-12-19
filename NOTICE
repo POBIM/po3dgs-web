@@ -17,8 +17,8 @@ This product includes Structure-from-Motion components adapted from POMap (Apach
 and P3P absolute pose estimation via the `lambda-twist` crate (Mozilla Public
 License 2.0, used unchanged; source code at https://crates.io/crates/lambda-twist/0.7.0, licence in
 docs/LICENSE-lambda-twist.txt). The POMap files come from its revision f4d9086 (Copyright 2026
-POBIM contributors); each names its source. File access, GPU code and 360 degree cameras were
-taken out so that they run in a browser.
+POBIM contributors); each names its source. File access and GPU code were taken out so
+that they run in a browser.
 
 A built app also includes the LoMa feature models (MIT; the matcher builds on LightGlue,
 Apache-2.0), converted for WebGPU; see docs/LICENSE-loma.txt.

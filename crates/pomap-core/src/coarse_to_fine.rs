@@ -470,7 +470,7 @@ pub struct FineReport {
 /// the coarse poses. `scene` is the input camera, `coarse_scene` the one the coarse pass
 /// calibrated. This is the desktop's `run_fine_pairs` without its files.
 #[allow(clippy::too_many_arguments)]
-pub fn refine<F: crate::features::FeatureView>(scene:&Scene,coarse_scene:&Scene,data:&BTreeMap<u32,Vec<F>>,mut pairs:Vec<matching::Pair>,coarse_pairs:Vec<matching::Pair>,coarse:&Model,planner:Planner,checkpoint:impl FnMut(&Model,&Scene)->Result<()>)->Result<(Model,Scene,FineReport)> {
+pub fn refine<F: crate::features::FeatureView + Clone>(scene:&Scene,coarse_scene:&Scene,data:&BTreeMap<u32,Vec<F>>,mut pairs:Vec<matching::Pair>,coarse_pairs:Vec<matching::Pair>,coarse:&Model,planner:Planner,checkpoint:impl FnMut(&Model,&Scene)->Result<()>)->Result<(Model,Scene,FineReport)> {
     // Both passes share feature IDs. Keep verified coarse links outside the radius so
     // pose transfer cannot disconnect a camera; dense/fine pairs retain precedence.
     // The coverage plan already chose among the coarse-verified pairs, so it only tops up
@@ -503,6 +503,15 @@ pub fn refine<F: crate::features::FeatureView>(scene:&Scene,coarse_scene:&Scene,
     }
     // The desktop orders pairs by file name. Track merging depends on the order, so keep it.
     pairs.sort_by_cached_key(|p|format!("pair-{}-{}.json",p.a,p.b));
+    if coarse_scene.is_rig() {
+        let (mut calibrated,data,pairs,stats)=
+            crate::dual_fisheye::collapse_to_fisheye_rig_into_with_sensors(scene,data.clone(),pairs,Some(&coarse_scene.sensors))?;
+        eprintln!("{}",serde_json::json!({"stage":"fisheye_rig_fine_collapse","stats":stats}));
+        let (m,mapping)=mapper::refine_from_poses_calibrated(&mut calibrated,&data,&pairs,coarse,checkpoint)?;
+        ensure_coverage(&calibrated,&m)?;
+        // Rig pairs carry body-level constraints of their own, so no pair-graph filter.
+        return Ok((m,calibrated,FineReport{retained_coarse_pairs:retained,pairs:pairs.len(),pair_graph:serde_json::Value::Null,mapping}));
+    }
     // Retained coarse links skip fine verification; drop any that contradict the coarse rotations.
     let pair_graph=match calibrated_graph {
         Some(value)=>value,
@@ -515,7 +524,12 @@ pub fn refine<F: crate::features::FeatureView>(scene:&Scene,coarse_scene:&Scene,
     };
     let mut calibrated=coarse_scene.clone();
     let (m,report)=mapper::refine_from_poses_calibrated(&mut calibrated,data,&pairs,coarse,checkpoint)?;
-    let support = mapper::camera_support(&m);
-    ensure!(coverage_accepted(&calibrated,&m) && m.poses.keys().all(|id|support.get(id).copied().unwrap_or(0)>=mapper::MIN_FINE_SUPPORT),"fine coverage below 95% or support insufficient after bundle adjustment");
+    ensure_coverage(&calibrated,&m)?;
     Ok((m,calibrated,FineReport{retained_coarse_pairs:retained,pairs:pairs.len(),pair_graph,mapping:report}))
+}
+
+fn ensure_coverage(scene:&Scene,m:&Model)->Result<()> {
+    let support = mapper::camera_support(m);
+    ensure!(coverage_accepted(scene,m) && m.poses.keys().all(|id|support.get(id).copied().unwrap_or(0)>=mapper::MIN_FINE_SUPPORT),"fine coverage below 95% or support insufficient after bundle adjustment");
+    Ok(())
 }

@@ -70,4 +70,8 @@ export const viewerStrings = {
     "Drag to compare photo and model · ←/→ camera · Esc free view",
   ],
   "viewer.compare.missing": ["ไม่พบภาพจริงของกล้องนี้", "Photo not found"],
+  "viewer.compare.round": [
+    "ยังเทียบภาพ 360° หรือ fisheye กับโมเดลไม่ได้ · ←/→ เปลี่ยนกล้อง · Esc มุมมองอิสระ",
+    "360° and fisheye photos cannot be compared with the model yet · ←/→ camera · Esc free view",
+  ],
 } as const satisfies Strings;

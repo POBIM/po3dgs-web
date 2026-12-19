@@ -83,7 +83,7 @@ export class PipelineReporter {
 
   /** Goes out at once: the thread that places the cameras lets no timer run. */
   map(map: MapSnapshot): void {
-    this.push({ type: "map", map }, [map.photos, map.poses, map.fov, map.points, map.colors]);
+    this.push({ type: "map", map }, [map.photos, map.poses, map.fov, map.points, map.colors, ...(map.k ? [map.k] : [])]);
     this.flush();
   }
 
