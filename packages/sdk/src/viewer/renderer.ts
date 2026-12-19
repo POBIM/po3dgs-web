@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-import { dot, type Pose, type Vec3 } from "./camera";
+import { dot, type Picture, type Pose, type Vec3 } from "./camera";
 import { BYTES_PER_SPLAT } from "./cloud";
-import { BACKDROP, CAMERAS, LINES, LINES_PER_CAMERA, POINTS, RESOLVE, SPLATS } from "./shaders";
+import { BACKDROP, CAMERAS, LINES, LINES_PER_CAMERA, PHOTO, POINTS, RESOLVE, SPLATS } from "./shaders";
 
 /** Overlapping splats add up in float; only the finished picture is cut to 8 bits. */
 const BLEND_FORMAT: GPUTextureFormat = "rgba16float";
@@ -11,6 +11,7 @@ const OVER: GPUBlendState = {
   alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
 };
 const VIEW_FLOATS = 32;
+const FRAME_FLOATS = 12;
 export const FLOATS_PER_CAMERA = 10;
 export const FLOATS_PER_LINE = 11;
 
@@ -25,6 +26,21 @@ export interface Scene {
   cameraAlpha: number;
   now: number;
   selected: number;
+  /** Draw the splats exactly as they are trained. */
+  trained: boolean;
+}
+
+/** The picture of the camera looked through, in pixels of the canvas. */
+export interface Frame {
+  picture: Picture;
+  /** Half its width and height at a distance of 1. */
+  slope: ArrayLike<number>;
+  /** Share of it that shows the photo, from the left. */
+  split: number;
+  /** Distortion of the photo. */
+  k: number;
+  /** How solid the dark around it is, 0 to 1. */
+  shade: number;
 }
 
 /** A cloud on the GPU with the order to draw it in. */
@@ -98,12 +114,15 @@ export class Renderer {
   private readonly resolvePipeline: GPURenderPipeline;
   private readonly cameraPipeline: GPURenderPipeline;
   private readonly linePipeline: GPURenderPipeline;
+  private readonly photoPipeline: GPURenderPipeline;
 
   /** The view of the picture, and of the lines drawn over it at the canvas's own size. */
   private readonly views: Array<{ buffer: GPUBuffer; group: GPUBindGroup }>;
   private points: { buffer: GPUBuffer; group: GPUBindGroup; count: number } | null = null;
   private cameras: { buffer: GPUBuffer; count: number } | null = null;
   private lines: { buffer: GPUBuffer; count: number } | null = null;
+  private readonly frame: GPUBuffer;
+  private photo: { texture: GPUTexture; group: GPUBindGroup } | null = null;
 
   private constructor(
     readonly device: GPUDevice,
@@ -175,6 +194,8 @@ export class Renderer {
     this.resolvePipeline = pipeline("resolve", RESOLVE, [this.resolveLayout], { format }, { primitive: triangles });
     this.cameraPipeline = pipeline("cameras", CAMERAS, [this.viewLayout], over, { primitive: triangles, buffers: [attributes(3, 4, 2, 1)] });
     this.linePipeline = pipeline("lines", LINES, [this.viewLayout], over, { buffers: [attributes(4, 3, 4)] });
+    this.photoPipeline = pipeline("photo", PHOTO, [this.resolveLayout], over, { primitive: triangles });
+    this.frame = device.createBuffer({ size: FRAME_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     this.views = [0, 1].map(() => {
       const buffer = device.createBuffer({ size: VIEW_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -246,6 +267,28 @@ export class Renderer {
     this.lines = this.vertices(this.lines, data, FLOATS_PER_LINE);
   }
 
+  /** The photo to compare with, or null for none. */
+  setPhoto(image: ImageBitmap | null): void {
+    this.photo?.texture.destroy();
+    const { device } = this;
+    const size = image ? [image.width, image.height] : [1, 1];
+    const texture = device.createTexture({
+      size,
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    if (image) device.queue.copyExternalImageToTexture({ source: image }, { texture }, size);
+    const group = device.createBindGroup({
+      layout: this.resolveLayout,
+      entries: [
+        { binding: 0, resource: texture.createView() },
+        { binding: 1, resource: this.sampler },
+        { binding: 2, resource: { buffer: this.frame } },
+      ],
+    });
+    this.photo = { texture, group };
+  }
+
   private vertices(old: { buffer: GPUBuffer; count: number } | null, data: Float32Array<ArrayBuffer>, floats: number) {
     let buffer = old?.buffer;
     if (data.byteLength > (buffer?.size ?? 0)) {
@@ -285,7 +328,7 @@ export class Renderer {
         s.cameraAlpha,
         s.now,
         s.selected,
-        0,
+        Number(s.trained),
       ])
     );
   }
@@ -315,14 +358,14 @@ export class Renderer {
     pass.end();
   }
 
-  /** The finished picture onto `view`, with the cameras and lines over it. */
+  /** The finished picture onto `view`, with the cameras, the lines and the photo over it. */
   drawOver(
     encoder: GPUCommandEncoder,
     view: GPUTextureView,
     target: Target,
     scene: Scene,
     size: { width: number; height: number; cssHeight: number },
-    show: { cameras: boolean; lines: boolean }
+    show: { cameras: boolean; lines: boolean; frame: Frame | null }
   ): void {
     this.writeView(1, scene, size.width, size.height, size.cssHeight);
     const pass = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp: "clear", storeOp: "store" }] });
@@ -339,6 +382,15 @@ export class Renderer {
       pass.setPipeline(this.linePipeline);
       pass.setVertexBuffer(0, this.lines.buffer);
       pass.draw(4, this.lines.count);
+    }
+    if (show.frame) {
+      const { picture, slope, split, k, shade } = show.frame;
+      if (!this.photo) this.setPhoto(null);
+      const numbers = [picture.left, picture.top, picture.width, picture.height, slope[0], slope[1], split, k, shade];
+      this.device.queue.writeBuffer(this.frame, 0, new Float32Array(numbers));
+      pass.setPipeline(this.photoPipeline);
+      pass.setBindGroup(0, this.photo!.group);
+      pass.draw(3);
     }
     pass.end();
   }

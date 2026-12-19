@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from the PO3DGS desktop app, src/viewer/mod.rs (f4d9086); see NOTICE.
 import type { MapSnapshot } from "../pipeline";
 import {
   FIELD_OF_VIEW,
@@ -8,16 +9,29 @@ import {
   distance,
   dot,
   horizonLine,
+  photoPose,
+  pictureIn,
   project,
   rayThrough,
+  rollOf,
+  rolled,
   type Pose,
   type Vec3,
 } from "./camera";
 import { pickPoint, positionsOf, robustBounds, wordsOf, type Bounds } from "./cloud";
 import { attachControls, type Controls } from "./controls";
-import { FLOATS_PER_CAMERA, FLOATS_PER_LINE, Renderer, Target, type GpuCloud, type Scene } from "./renderer";
+import { FLOATS_PER_CAMERA, FLOATS_PER_LINE, Renderer, Target, type Frame, type GpuCloud, type Scene } from "./renderer";
 import type { SortRequest, SortResponse } from "./sort.worker";
-import { VIEWER_DEFAULTS, type CaptureOptions, type SceneViewer, type SplatCloud, type ViewerOptions, type ViewerPreset } from "./types";
+import {
+  VIEWER_DEFAULTS,
+  type CameraPhoto,
+  type CameraView,
+  type CaptureOptions,
+  type SceneViewer,
+  type SplatCloud,
+  type ViewerOptions,
+  type ViewerPreset,
+} from "./types";
 import { workerName } from "../resources/names";
 
 const BACKDROPS: Record<ViewerOptions["backdrop"], readonly [top: Vec3, bottom: Vec3]> = {
@@ -41,6 +55,10 @@ const MAX_PIXELS = 4.5e6;
 const SLOW_FRAME_MS = 20;
 const MIN_SCALE = 0.5;
 const MAX_FRAMES_WAITING = 2;
+/** How long to wait before each try to get the graphics card back. */
+const RESTART_MS = [300, 1000, 3000];
+/** A card lost more often than this in a minute is not tried again without being asked. */
+const MAX_LOSSES = 3;
 
 interface LoadedCloud {
   id: number;
@@ -56,6 +74,8 @@ interface Motion {
   keep: "target" | "eye";
   started: number;
   duration: number;
+  /** Tilt of the view at the start and at the end. */
+  roll: [from: number, to: number];
 }
 
 /** Lets input and painting run; timers would be slowed down in a hidden tab. */
@@ -71,15 +91,24 @@ function nextTask(): Promise<void> {
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-const sameDirection = (a: Vec3, b: Vec3) => distance(a, b) < 2e-4;
+/** The short way round. */
+const turn = (angle: number) => angle - 2 * Math.PI * Math.round(angle / (2 * Math.PI));
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const sameDirection = (a: Vec3, b: Vec3) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 
 class Viewer implements SceneViewer {
   onPick: SceneViewer["onPick"] = null;
   onOptions: SceneViewer["onOptions"] = null;
+  onCameraView: SceneViewer["onCameraView"] = null;
+  onDevice: SceneViewer["onDevice"] = null;
 
   private options: ViewerOptions = { ...VIEWER_DEFAULTS };
   private camera = new OrbitCamera();
   private motion: Motion | null = null;
+  /** Tilt that `camera` does not have: the view is on its way to or from the camera of a photo. */
+  private roll = 0;
+  /** The view turned at once, so the splats must be sorted for it before it is drawn. */
+  private jumped = false;
   /** The view goes with the growing scene until the user moves it. */
   private follow = true;
   /** Something has been drawn, so that a change of view is a movement and not a first look. */
@@ -92,6 +121,12 @@ class Viewer implements SceneViewer {
   private arrived = new Map<number, number>();
   private glowUntil = 0;
   private selected = -1;
+  /** The camera looked through, and its photo: the map may get cameras before it. */
+  private through: { camera: number; photo: number } | null = null;
+  private split = 0.5;
+  private photo: CameraPhoto | null = null;
+  private photoChanged = false;
+  private told: CameraView | null = null;
   private pivot: { at: Vec3; since: number } | null = null;
 
   private source: SplatCloud | null = null;
@@ -114,7 +149,11 @@ class Viewer implements SceneViewer {
   private size = { css: [0, 0], pixels: [0, 0] };
   private onScreen = true;
   private disposed = false;
-  private restarts = 0;
+  /** Set while there is no graphics card to draw with. */
+  private lost = false;
+  private restarting: Promise<void> | null = null;
+  private attempt = 0;
+  private losses: number[] = [];
 
   private frame = 0;
   private timer = 0;
@@ -144,15 +183,18 @@ class Viewer implements SceneViewer {
     this.controls = attachControls(canvas, {
       drag: this.drag,
       pinch: (dx, dy, factor) => {
+        this.leave(0);
         if (this.options.tool === "fly") this.setCamera(this.camera.pan(dx, dy, this.height, this.flyStep).fly(Math.log(factor) * this.flyStep, 0, 0));
         else this.setCamera(this.camera.pan(dx, dy, this.height).zoom(Math.log(factor)));
       },
       scroll: (amount, fast) => {
+        this.leave(0);
         if (this.options.tool === "fly") this.setCamera(this.camera.fly(-amount * 0.0025 * (fast ? 2.5 : 1) * this.flyStep, 0, 0));
         else this.setCamera(this.camera.zoom(-amount * 0.0015));
       },
       click: this.click,
       doubleClick: (x, y) => {
+        if (this.through) return this.leaveCamera();
         const point = this.options.tool === "pick" ? this.pointAt(x, y) : null;
         if (point) this.turnAround(point, 0.55);
         else this.showAll();
@@ -179,8 +221,13 @@ class Viewer implements SceneViewer {
       this.schedule();
     });
     intersection.observe(canvas);
-    document.addEventListener("visibilitychange", this.schedule);
-    this.observers.push(resize, intersection, { disconnect: () => document.removeEventListener("visibilitychange", this.schedule) });
+    const shown = () => {
+      // A computer that was asleep may have its graphics card back by now.
+      if (this.lost && !this.restarting && !document.hidden) this.restart();
+      this.schedule();
+    };
+    document.addEventListener("visibilitychange", shown);
+    this.observers.push(resize, intersection, { disconnect: () => document.removeEventListener("visibilitychange", shown) });
     this.setCursor(false);
   }
 
@@ -190,29 +237,68 @@ class Viewer implements SceneViewer {
     this.renderer = renderer;
     this.context.configure({ device: renderer.device, format: renderer.format, alphaMode: "opaque" });
     void renderer.device.lost.then(() => {
-      if (!this.disposed && this.renderer === renderer) void this.restart();
+      if (this.disposed || this.renderer !== renderer) return;
+      const now = performance.now();
+      this.losses = [...this.losses.filter((at) => now - at < 60_000), now];
+      this.begin(this.losses.length <= MAX_LOSSES ? RESTART_MS : []);
     });
   }
 
+  restart(): void {
+    if (!this.lost || this.restarting || this.disposed) return;
+    this.losses = [];
+    this.begin([0, ...RESTART_MS]);
+  }
+
+  private begin(waits: number[]): void {
+    const attempt = ++this.attempt;
+    const done = this.recover(waits, () => !this.disposed && attempt === this.attempt)
+      .catch((err) => {
+        console.error("The 3D view could not start again", err);
+        return false;
+      })
+      .then((back) => {
+        // The card may have been lost once more by now, and then that attempt reports.
+        if (this.disposed || attempt !== this.attempt) return;
+        this.restarting = null;
+        this.onDevice?.(back ? "ready" : "stopped");
+      });
+    this.restarting = done;
+  }
+
   /** The graphics card dropped everything, e.g. after sleep or a driver update: start over. */
-  private async restart(): Promise<void> {
+  private async recover(waits: number[], current: () => boolean): Promise<boolean> {
+    this.lost = true;
     this.targets = { full: null, fast: null, drawn: null };
     if (this.cloud) this.post({ type: "drop", cloud: this.cloud.id });
     this.cloud = null;
     this.loading = null;
     this.framesWaiting = 0;
-    if (++this.restarts > 3) return;
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 500 * this.restarts));
-      const renderer = await Renderer.create();
-      if (this.disposed) return renderer.device.destroy();
-      this.useRenderer(renderer);
-      this.mapChanged = this.map !== null;
-      this.sourceChanged = this.source !== null;
-      this.redraw();
-    } catch (err) {
-      console.error("The 3D view could not start again", err);
+    this.onDevice?.("lost");
+    for (const wait of waits) {
+      await sleep(wait);
+      const renderer = current() ? await Renderer.create().catch(() => null) : null;
+      if (renderer && current()) {
+        this.useRenderer(renderer);
+        this.lost = false;
+        await this.reload();
+        return true;
+      }
+      renderer?.device.destroy();
+      if (!current()) break;
     }
+    return false;
+  }
+
+  /** Bring everything to a new graphics card; done when it is there, also while no page shows it. */
+  private async reload(): Promise<void> {
+    this.mapChanged = this.map !== null;
+    this.sourceChanged = this.source !== null;
+    this.photoChanged = this.photo !== null;
+    this.applyMap(performance.now());
+    this.applySplats();
+    await this.loading?.done;
+    this.redraw();
   }
 
   // ---- What is shown -------------------------------------------------------------------
@@ -254,6 +340,10 @@ class Viewer implements SceneViewer {
     if (this.map || this.source) return;
     this.camera = new OrbitCamera();
     this.motion = null;
+    this.roll = 0;
+    this.through = null;
+    this.setCursor(false);
+    this.report();
     this.follow = true;
     this.opened = false;
     this.selected = -1;
@@ -270,6 +360,14 @@ class Viewer implements SceneViewer {
     const cameras = map?.photos.length ?? 0;
     renderer.setPoints(map?.points ?? new Float32Array(0), map?.colors ?? new Uint8Array(0));
     if (this.selected >= cameras) this.selected = -1;
+    if (this.through) {
+      const camera = map?.photos.indexOf(this.through.photo) ?? -1;
+      if (camera >= 0) this.through.camera = this.selected = camera;
+      else {
+        this.release(false);
+        this.go(this.camera.with({ fov: FIELD_OF_VIEW }), "eye", 250);
+      }
+    }
 
     const data = new Float32Array(cameras * FLOATS_PER_CAMERA);
     const first = this.arrived.size === 0;
@@ -359,7 +457,7 @@ class Viewer implements SceneViewer {
     const bounds = robustBounds(positions, 3)!;
     await nextTask();
     this.post({ type: "cloud", cloud: id, positions }, [positions.buffer]);
-    const sortedFor = this.camera.forward;
+    const sortedFor = this.pose.forward;
     const order = await this.sorted(id, sortedFor);
     if (!current() || !order) return this.dropCloud({ id, gpu });
     device.queue.writeBuffer(gpu.order, 0, order);
@@ -392,7 +490,7 @@ class Viewer implements SceneViewer {
   private async sortForView(): Promise<void> {
     const { cloud } = this;
     if (this.sorting || !cloud || this.options.layer !== "splats") return;
-    const { forward } = this.camera;
+    const { forward } = this.pose;
     if (sameDirection(forward, cloud.sortedFor)) return;
     this.sorting = true;
     const order = await this.sorted(cloud.id, forward);
@@ -402,7 +500,7 @@ class Viewer implements SceneViewer {
       this.renderer.device.queue.writeBuffer(cloud.gpu.order, 0, order);
       cloud.sortedFor = forward;
       this.redraw();
-    }
+    } else if (this.jumped) this.redraw();
     this.spareOrder = order;
   }
 
@@ -461,18 +559,36 @@ class Viewer implements SceneViewer {
   private setCamera(camera: OrbitCamera): void {
     this.camera = camera;
     this.motion = null;
+    this.roll = 0;
+    this.jumped = false;
     this.follow = false;
     this.redraw();
   }
 
-  private go(to: OrbitCamera, keep: Motion["keep"], duration: number): void {
+  private get pose(): Pose {
+    const { through, map } = this;
+    return through && map && !this.motion ? this.photoPose(through.camera) : rolled(this.camera.pose(), this.roll);
+  }
+
+  private slope(camera: number): Float32Array {
+    return this.map!.fov.subarray(camera * 2, camera * 2 + 2);
+  }
+
+  private photoPose(camera: number, aspect = this.aspect): Pose {
+    return photoPose(this.map!.poses.subarray(camera * 7, camera * 7 + 7), this.slope(camera), aspect);
+  }
+
+  private go(to: OrbitCamera, keep: Motion["keep"], duration: number, roll = 0): void {
     const still = !this.opened || duration === 0 || matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (still) {
       this.camera = to;
       this.motion = null;
+      this.roll = roll;
     } else {
-      this.motion = { from: this.camera, to, keep, started: performance.now(), duration };
+      const tilt: Motion["roll"] = [this.roll, this.roll + turn(roll - this.roll)];
+      this.motion = { from: this.camera, to, keep, started: performance.now(), duration, roll: tilt };
     }
+    this.jumped = still;
     this.redraw();
   }
 
@@ -480,23 +596,118 @@ class Viewer implements SceneViewer {
     this.applyMap(performance.now());
     if (typeof at === "string") {
       this.follow = false;
+      this.release();
       const { bounds } = this;
       this.go((bounds ? this.framed(bounds) : this.camera).preset(at), "target", 450);
       return;
     }
-    if (!this.map || !(at.camera >= 0 && at.camera < this.map.photos.length)) return;
+    if (this.map && at.camera >= 0 && at.camera < this.map.photos.length) this.enter(at.camera, 500);
+  }
+
+  // ---- Looking through a camera --------------------------------------------------------
+
+  private enter(camera: number, duration: number): void {
     this.follow = false;
-    this.selected = at.camera;
     this.pivot = null;
-    const [across, down] = this.map.fov.subarray(at.camera * 2, at.camera * 2 + 2);
-    // As much of the scene as the photo shows, whatever the shape of the view.
-    const fov = clamp(2 * Math.atan(Math.max(down, across / this.aspect)), 0.35, 1.75);
-    this.go(this.lookThrough(at.camera, 0.15).with({ fov }), "eye", 500);
+    this.selected = camera;
+    this.through = { camera, photo: this.map!.photos[camera] };
+    const pose = this.photoPose(camera);
+    const to = this.lookThrough(camera, 0.15).with({ fov: 2 * Math.atan(0.5 / pose.focal) });
+    this.go(to, "eye", duration, rollOf(pose, to.pose()));
+    this.setCursor(false);
+    this.report();
+  }
+
+  step(by: 1 | -1): void {
+    this.applyMap(performance.now());
+    const { through, map } = this;
+    if (!through || !map) return;
+    const inOrder = [...map.photos.keys()].sort((a, b) => map.photos[a] - map.photos[b]);
+    const count = inOrder.length;
+    this.enter(inOrder[(inOrder.indexOf(through.camera) + by + count) % count], 0);
+  }
+
+  leaveCamera(): void {
+    this.leave(250);
+  }
+
+  /** To the upright normal view from the same place; at once when the user already moves it. */
+  private leave(duration: number): void {
+    if (!this.through) return;
+    this.release();
+    this.go(this.camera.with({ fov: FIELD_OF_VIEW }), "eye", duration);
+  }
+
+  /** No longer look through a camera; `camera` then stands where it does, as the map has it now. */
+  private release(placed = true): void {
+    const { through } = this;
+    if (!through) return;
+    if (placed && !this.motion) this.camera = this.lookThrough(through.camera, 0.15).with({ fov: this.camera.fov });
+    this.motion = null;
+    this.through = null;
+    this.selected = -1;
+    this.setCursor(false);
+    this.report();
+  }
+
+  setSplit(split: number): void {
+    const next = clamp(split, 0, 1);
+    if (next === this.split) return;
+    this.split = next;
+    this.report();
+    this.overDirty = true;
+    this.schedule();
+  }
+
+  private splitAt(x: number): void {
+    const { left, width } = pictureIn(this.slope(this.through!.camera), this.size.css[0], this.height);
+    this.setSplit((x - left) / width);
+  }
+
+  setPhoto(photo: CameraPhoto | null): void {
+    if (photo === this.photo) return;
+    this.photo = photo;
+    this.photoChanged = true;
+    this.overDirty = true;
+    this.schedule();
+  }
+
+  /** The photo for the current camera over the left part of its picture, in a canvas of this size. */
+  private frameFor(width: number, height: number, now: number): Frame | null {
+    const { through, map, motion, photo } = this;
+    if (!through || !map) return null;
+    const slope = this.slope(through.camera);
+    const ready = photo?.photo === through.photo && !motion;
+    return {
+      picture: pictureIn(slope, width, height),
+      slope,
+      split: ready ? this.split : 0,
+      k: photo?.k ?? 0,
+      shade: motion ? clamp((now - motion.started) / motion.duration, 0, 1) : 1,
+    };
+  }
+
+  private report(): void {
+    const { through, map, told, split } = this;
+    const arrived = !this.motion;
+    let view: CameraView | null = null;
+    if (through && map) {
+      const picture = pictureIn(this.slope(through.camera), this.size.css[0], this.height);
+      view = { camera: through.camera, picture, split, arrived };
+    }
+    const same =
+      view === told ||
+      (view && told && view.camera === told.camera && split === told.split && arrived === told.arrived &&
+        (["left", "top", "width", "height"] as const).every((key) => view.picture[key] === told.picture[key]));
+    if (same) return;
+    this.told = view;
+    this.onCameraView?.(view);
   }
 
   reset(): void {
     this.applyMap(performance.now());
     this.pivot = null;
+    this.release();
     this.selected = -1;
     this.go(this.openingView(), this.cloud ? "eye" : "target", 450);
     this.follow = true;
@@ -504,6 +715,7 @@ class Viewer implements SceneViewer {
 
   /** All of the scene, from the side it is seen from now. */
   private showAll(): void {
+    this.release();
     this.pivot = null;
     this.follow = false;
     if (this.bounds) this.go(this.framed(this.bounds), "target", 450);
@@ -521,7 +733,11 @@ class Viewer implements SceneViewer {
 
   // ---- Input ---------------------------------------------------------------------------
 
-  private drag = (dx: number, dy: number, how: "main" | "other" | "touch"): void => {
+  private drag = (dx: number, dy: number, how: "main" | "other" | "touch", x: number): void => {
+    if (this.through) {
+      if (how !== "other") return this.splitAt(x);
+      this.leave(0);
+    }
     const { camera, height } = this;
     this.canvas.style.cursor = "grabbing";
     if (this.options.tool === "fly") this.setCamera(how === "main" ? camera.pan(dx, dy, height, this.flyStep) : camera.look(dx, dy));
@@ -529,6 +745,7 @@ class Viewer implements SceneViewer {
   };
 
   private click = (x: number, y: number, { alt, touch }: { alt: boolean; touch: boolean }): void => {
+    if (this.through) return this.splitAt(x);
     const camera = alt ? null : this.cameraAt(x, y, touch ? 24 : 14);
     if (camera === null) {
       const point = this.options.tool === "pick" || alt ? this.pointAt(x, y) : null;
@@ -542,7 +759,9 @@ class Viewer implements SceneViewer {
   };
 
   private key = (code: string): boolean => {
-    if (code === "KeyF") this.showAll();
+    if (this.through && (code === "ArrowLeft" || code === "ArrowRight")) this.step(code === "ArrowLeft" ? -1 : 1);
+    else if (this.through && code === "Escape") this.leaveCamera();
+    else if (code === "KeyF") this.showAll();
     else if (code === "Home") this.reset();
     else if (code === "BracketLeft" || code === "BracketRight") {
       this.setOptions({ flySpeed: this.options.flySpeed * (code === "BracketLeft" ? 0.8 : 1.25) });
@@ -558,6 +777,11 @@ class Viewer implements SceneViewer {
   private moveByKeys(seconds: number): boolean {
     const { held, shift } = this.controls;
     if (held.size === 0) return false;
+    if (this.through) {
+      // There the arrows go from camera to camera. The other keys move on from its place.
+      if ([...held].every((code) => code.startsWith("Arrow"))) return false;
+      this.leave(0);
+    }
     const along = (more: string, less: string) => Number(held.has(more)) - Number(held.has(less));
     const step = seconds * (shift ? 2.5 : 1) * this.flyStep;
     const [forward, right, up] = [along("KeyW", "KeyS"), along("KeyD", "KeyA"), along("KeyE", "KeyQ")];
@@ -579,13 +803,13 @@ class Viewer implements SceneViewer {
 
   private setCursor(overCamera: boolean): void {
     const { tool } = this.options;
-    this.canvas.style.cursor = overCamera ? "pointer" : tool === "pick" ? "crosshair" : tool === "fly" ? "move" : "grab";
+    this.canvas.style.cursor = this.through ? "ew-resize" : overCamera ? "pointer" : tool === "pick" ? "crosshair" : tool === "fly" ? "move" : "grab";
   }
 
   private cameraAt(x: number, y: number, within: number): number | null {
     const { map } = this;
-    if (!map || !this.options.showCameras) return null;
-    const pose = this.camera.pose();
+    if (!map || !this.options.showCameras || this.through) return null;
+    const { pose } = this;
     let found: number | null = null;
     let nearest = within;
     for (let i = 0; i < map.photos.length; i++) {
@@ -601,7 +825,7 @@ class Viewer implements SceneViewer {
 
   /** The surface under a pixel, or the depth of the last turning point where there is none. */
   private pointAt(x: number, y: number): Vec3 | null {
-    const pose = this.camera.pose();
+    const { pose } = this;
     const [width] = this.size.css;
     const { height } = this;
     const cloud = this.shownCloud;
@@ -634,7 +858,7 @@ class Viewer implements SceneViewer {
   }
 
   private schedule = (): void => {
-    if (this.frame || this.disposed || document.hidden || !this.onScreen || this.size.css[0] < 1 || this.size.css[1] < 1) return;
+    if (this.frame || this.disposed || this.lost || document.hidden || !this.onScreen || this.size.css[0] < 1 || this.size.css[1] < 1) return;
     // The graphics card is behind, perhaps busy with training: `finished` goes on.
     if (this.framesWaiting >= MAX_FRAMES_WAITING) return;
     this.frame = requestAnimationFrame(this.draw);
@@ -677,12 +901,14 @@ class Viewer implements SceneViewer {
       cameraAlpha: overSplats ? 0.45 : 0.85,
       now: this.seconds(now),
       selected: this.selected,
+      trained: this.through !== null,
     };
   }
 
   /** The horizon, and the mark of the point the view turns around. */
   private helperLines(pose: Pose, now: number): Float32Array<ArrayBuffer> {
     const lines: number[] = [];
+    if (this.through) return new Float32Array(0);
     const line = (x0: number, y0: number, x1: number, y1: number, width: number, alpha = 1, dash = 0, gap = 0) =>
       lines.push(x0, y0, x1, y1, width, dash, gap, ...TEAL, alpha);
     const [width] = this.size.css;
@@ -713,12 +939,14 @@ class Viewer implements SceneViewer {
     const { motion } = this;
     if (motion) {
       const t = clamp((now - motion.started) / motion.duration, 0, 1);
-      this.camera = motion.from.toward(motion.to, t * t * (3 - 2 * t), motion.keep);
+      const eased = t * t * (3 - 2 * t);
+      this.camera = motion.from.toward(motion.to, eased, motion.keep);
+      this.roll = motion.roll[0] + (motion.roll[1] - motion.roll[0]) * eased;
       if (t >= 1) this.motion = null;
       this.sceneDirty = true;
     }
     const byKeys = this.moveByKeys(seconds);
-    const turning = this.options.autoRotate && !this.controls.dragging && !this.motion && (this.cloud !== null || this.map !== null);
+    const turning = this.options.autoRotate && !this.controls.dragging && !this.motion && !this.through && (this.cloud !== null || this.map !== null);
     if (turning) {
       this.camera = this.camera.with({ yaw: this.camera.yaw + seconds * 0.25 });
       this.sceneDirty = true;
@@ -728,18 +956,26 @@ class Viewer implements SceneViewer {
 
   private draw = (): void => {
     this.frame = 0;
-    if (this.disposed || document.hidden || !this.onScreen) return;
+    if (this.disposed || this.lost || document.hidden || !this.onScreen) return;
     const now = performance.now();
     const before = this.camera;
     this.applyMap(now);
     this.applySplats();
     const moving = this.advance(now, Math.min((now - this.lastFrame) / 1000, 0.05));
     this.lastFrame = now;
-    if (this.camera !== before || this.controls.dragging) this.lastMove = now;
+    // A drag through a camera moves the divider, not the view.
+    if (this.camera !== before || (this.controls.dragging && !this.through)) this.lastMove = now;
+    const pose = this.pose;
+    if (this.jumped && this.shownCloud && !sameDirection(pose.forward, this.shownCloud.sortedFor)) {
+      // The splats in the order of the old view would flash up in the new one.
+      void this.sortForView();
+      return;
+    }
+    this.jumped = false;
+    this.report();
 
     const resting = !moving && now - this.lastMove > REST_MS;
     const scale = resting ? 1 : this.scale;
-    const pose = this.camera.pose();
     const scene = this.sceneFor(pose, now);
     const [width, height] = this.size.pixels;
     if (this.canvas.width !== width || this.canvas.height !== height) {
@@ -756,7 +992,11 @@ class Viewer implements SceneViewer {
     const encoder = renderer.device.createCommandEncoder();
     if (again) renderer.drawScene(encoder, target, scene, this.shownCloud?.gpu ?? null, cssHeight);
     renderer.setLines(this.helperLines(pose, now));
-    const show = { cameras: this.options.showCameras, lines: true };
+    if (this.photoChanged) {
+      this.photoChanged = false;
+      renderer.setPhoto(this.photo?.image ?? null);
+    }
+    const show = { cameras: this.options.showCameras && !this.through, lines: true, frame: this.frameFor(width, height, now) };
     renderer.drawOver(encoder, this.context.getCurrentTexture().createView(), target, scene, { width, height, cssHeight }, show);
     renderer.device.queue.submit([encoder.finish()]);
     this.targets.drawn = target;
@@ -801,6 +1041,8 @@ class Viewer implements SceneViewer {
   // ---- Pictures ------------------------------------------------------------------------
 
   async capture({ from, width, height }: CaptureOptions = {}): Promise<Blob> {
+    await this.restarting;
+    if (this.lost) throw new Error("The graphics card is not available.");
     this.applyMap(performance.now());
     this.applySplats();
     await this.loading?.done;
@@ -811,9 +1053,10 @@ class Viewer implements SceneViewer {
     const h = clamp(Math.round(height ?? (this.size.css[1] ? this.size.pixels[1] : 1000)), 1, limit);
     const cssHeight = height || !this.size.css[1] ? h / Math.max(1, devicePixelRatio) : this.height;
 
+    const through = from === undefined && this.map ? this.through : null;
     let camera = this.motion?.to ?? this.camera;
     if (from) camera = (this.bounds ? this.framed(this.bounds, w / h) : camera).preset(from);
-    const pose = camera.pose();
+    const pose = through ? this.photoPose(through.camera, w / h) : camera.pose();
     // Training may replace the splats while they are sorted: then take the new ones.
     let cloud = this.shownCloud;
     let order = cloud && (await this.sorted(cloud.id, pose.forward));
@@ -832,11 +1075,12 @@ class Viewer implements SceneViewer {
     const bytesPerRow = Math.ceil((w * 4) / 256) * 256;
     const buffer = device.createBuffer({ size: bytesPerRow * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const encoder = device.createCommandEncoder();
-    const scene = this.sceneFor(pose, this.glowUntil + GLOW_MS);
+    const scene = { ...this.sceneFor(pose, this.glowUntil + GLOW_MS), trained: through !== null };
     renderer.drawScene(encoder, target, scene, gpu, cssHeight);
     renderer.drawOver(encoder, picture.createView(), target, { ...scene, selected: -1 }, { width: w, height: h, cssHeight }, {
-      cameras: this.options.showCameras,
+      cameras: this.options.showCameras && !through,
       lines: false,
+      frame: null,
     });
     encoder.copyTextureToBuffer({ texture: picture }, { buffer, bytesPerRow }, [w, h]);
     device.queue.submit([encoder.finish()]);

@@ -88,9 +88,6 @@ export const processStrings = {
   "proc.live.cameras": ["กล้อง {0} ตัว · จุด {1}", "{0} cameras · {1} points"],
   "proc.live.splats": ["โมเดลสด รอบที่ {0} · {1} splats", "Live model at step {0} · {1} splats"],
   "proc.live.splats_only": ["โมเดลสด · {0} splats", "Live model · {0} splats"],
-  "proc.camera.selected": ["กล้องที่เลือก", "Selected camera"],
-  "proc.camera.open_frame": ["ดูภาพ", "View frame"],
-  "proc.camera.free_view": ["มุมมองอิสระ", "Free view"],
 
   // Training quality strip (P50–P90, Solid, Needle, Grid)
   "proc.qual.solid": ["แน่น", "Solid"],

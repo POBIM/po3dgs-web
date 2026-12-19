@@ -19,14 +19,12 @@ const BACKDROPS: Array<[Backdrop, I18nKey]> = [
   ["paper", "bg.paper"],
 ];
 
-/** Whether there are splats changes twice in a job, not with every copy of them. */
-function useHasSplats(): boolean {
-  return useSyncExternalStore(
-    jobLog.subscribe,
-    () => jobLog.splats !== null,
-    () => false
-  );
+/** Whether the job has something changes twice in a job, not with every copy of it. */
+function useJobHas(has: () => boolean): boolean {
+  return useSyncExternalStore(jobLog.subscribe, has, () => false);
 }
+const splatsThere = () => jobLog.splats !== null;
+const camerasThere = () => (jobLog.map?.photos.length ?? 0) > 0;
 
 /** After a click the keys should act on the picture; who came by keyboard stays on the button. */
 const focusPicture = (e: MouseEvent) => {
@@ -36,7 +34,8 @@ const focusPicture = (e: MouseEvent) => {
 export function ViewerToolbar() {
   const t = useT();
   const { options } = useSharedViewer();
-  const hasSplats = useHasSplats();
+  const hasSplats = useJobHas(splatsThere);
+  const hasCameras = useJobHas(camerasThere);
   const backdrop = useStudio((s) => s.backdrop);
   const layer = hasSplats ? options.layer : "points";
 
@@ -77,6 +76,20 @@ export function ViewerToolbar() {
                 {t(key)}
               </button>
             ))}
+            <button
+              className="ribbon-btn"
+              type="button"
+              disabled={!hasCameras}
+              title={t("viewer.from_camera.hint")}
+              onClick={(e) => {
+                // The panel would lie over the photo.
+                e.currentTarget.closest<HTMLElement>("[popover]")?.hidePopover();
+                sharedViewer.lookThroughFirst();
+                sharedViewer.focus();
+              }}
+            >
+              {t("viewer.from_camera")}
+            </button>
           </div>
           <Slider
             label={t("viewer.fly_speed")}

@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
+// Some cases come from the tests of the PO3DGS desktop app, src/viewer/ (f4d9086); see NOTICE.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -10,8 +11,12 @@ import {
   dot,
   horizonLine,
   normalize,
+  photoPose,
+  pictureIn,
   project,
   rayThrough,
+  rollOf,
+  rolled,
   type Vec3,
 } from "../src/viewer/camera.ts";
 import { pickPoint, positionsOf, robustBounds, wordsOf } from "../src/viewer/cloud.ts";
@@ -174,4 +179,50 @@ test("the horizon is level and lies where level rays fall", () => {
   assert.ok(Math.abs(dot(rayThrough(x0, y0, pose, 800, 600), camera.up)) < 1e-9);
   assert.equal(horizonLine(camera.up, camera.with({ pitch: 1.5707 }).pose(), 800, 600), null);
   assert.ok(Math.abs(camera.fov - FIELD_OF_VIEW) < 1e-12);
+});
+
+// ---- Looking through the camera of a photo ---------------------------------------------
+
+/** A camera rolled by 25 degrees and turned, as a hand-held one is. */
+const PLACED = (() => {
+  const q = [0.12, 0.52, 0.21, 0.82];
+  const length = Math.hypot(...q);
+  return [1, -2, 0.5, ...q.map((v) => v / length)];
+})();
+
+test("the picture of a camera is as large as fits, in the middle of the view", () => {
+  // Upright, 9:16, in a wide view and in a narrow one.
+  const slope = [0.45, 0.8];
+  assert.deepEqual(pictureIn(slope, 1000, 800), { left: 275, top: 0, width: 450, height: 800 });
+  const narrow = pictureIn(slope, 360, 800);
+  assert.ok(Math.abs(narrow.height - 640) < 1e-9 && narrow.left === 0 && Math.abs(narrow.top - 80) < 1e-9);
+});
+
+test("through a camera every point falls where it is in the photo, tilt included", () => {
+  const [width, height, focal] = [1080, 1920, 969.67];
+  const slope = [width / (2 * focal), height / (2 * focal)];
+  const { right, down, forward } = axesOf(PLACED[3], PLACED[4], PLACED[5], PLACED[6]);
+  for (const [w, h] of [[1400, 700], [390, 800]]) {
+    const picture = pictureIn(slope, w, h);
+    const pose = photoPose(PLACED, slope, w / h);
+    for (const [u, v, depth] of [[0, 0, 2], [1080, 1920, 5], [540, 960, 1], [200, 1500, 9]]) {
+      const ray = [0, 1, 2].map((k) => forward[k] + right[k] * ((u - width / 2) / focal) + down[k] * ((v - height / 2) / focal));
+      const point = ray.map((r, k) => PLACED[k] + r * depth) as unknown as Vec3;
+      const [x, y] = project(point, pose, w, h)!;
+      assert.ok(Math.abs(x - (picture.left + (u / width) * picture.width)) < 1e-6, `${x} across`);
+      assert.ok(Math.abs(y - (picture.top + (v / height) * picture.height)) < 1e-6, `${y} down`);
+    }
+  }
+});
+
+test("the upright view tilted by its roll is the view of the camera", () => {
+  const pose = photoPose(PLACED, [0.5, 0.5], 1);
+  const level = new OrbitCamera().lookAlong(pose.eye, pose.forward).pose();
+  const roll = rollOf(pose, level);
+  assert.ok(Math.abs(roll) > 0.1);
+  const tilted = rolled(level, roll);
+  close(tilted.right, pose.right);
+  close(tilted.down, pose.down);
+  close(tilted.eye, pose.eye);
+  assert.equal(rolled(level, 0), level);
 });

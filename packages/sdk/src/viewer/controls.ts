@@ -2,8 +2,8 @@
 
 /** What the user does on the canvas, in CSS pixels from its corner. */
 export interface ControlHandlers {
-  /** A drag with the main button or one finger, or with any other button or Shift. */
-  drag(dx: number, dy: number, how: "main" | "other" | "touch"): void;
+  /** A drag with the main button or one finger, or with any other button or Shift; now at `x`. */
+  drag(dx: number, dy: number, how: "main" | "other" | "touch", x: number): void;
   /** Two fingers: how far they moved together, and by what factor they moved apart. */
   pinch(dx: number, dy: number, factor: number): void;
   /** Wheel or trackpad, in pixels of scrolling; positive towards the user. */
@@ -74,8 +74,8 @@ export function attachControls(canvas: HTMLCanvasElement, on: ControlHandlers): 
       on.pinch(dx / 2, dy / 2, apart);
     } else if (e.pointerType === "touch") {
       // The finger left over from a pinch does not turn the view.
-      if (mostPointers === 1) on.drag(dx, dy, "touch");
-    } else on.drag(dx, dy, e.buttons & 1 && !e.shiftKey ? "main" : "other");
+      if (mostPointers === 1) on.drag(dx, dy, "touch", now.x);
+    } else on.drag(dx, dy, e.buttons & 1 && !e.shiftKey ? "main" : "other", now.x);
   });
   const release = (e: PointerEvent) => {
     if (!pointers.delete(e.pointerId) || pointers.size > 0) return;

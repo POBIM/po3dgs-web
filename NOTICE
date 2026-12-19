@@ -9,8 +9,8 @@ This repository is dual-notice (`MIT AND Apache-2.0`):
   Version 2.0 (LICENSE-APACHE).
 - GPU kernels, rendering, loss, optimizer, refinement, and model components derived from
   POSplats / Brush retain the Apache License, Version 2.0 (LICENSE-APACHE).
-- The training plan adapted from the PO3DGS desktop app retains the Apache License,
-  Version 2.0 (LICENSE-APACHE).
+- The training plan and the 3D viewer (packages/sdk/src/viewer) adapted from the PO3DGS desktop
+  app retain the Apache License, Version 2.0 (LICENSE-APACHE).
   See docs/LICENSING.md for file-level scope.
 
 This product includes Structure-from-Motion components adapted from POMap (Apache-2.0)
@@ -38,6 +38,10 @@ and refinement components adapted from POSplats (MIT AND Apache-2.0) and upstrea
 Brush acknowledges gsplat for Gaussian splatting kernel references and Raph Levien for the
 original GPU radix sort. File origins and local modifications from POSplats are recorded in
 docs/ORIGINS.json and file-level SPDX headers.
+
+The free view of the 3D viewer and of the display render fades each splat to zero at its edge with
+the formula used by PlayCanvas SuperSplat (https://github.com/playcanvas/supersplat, MIT,
+Copyright (c) 2011-2024 PlayCanvas Ltd.).
 
 External Rust and JavaScript/TypeScript dependencies (Burn, CubeCL, wgpu, nalgebra,
 lambda-twist, wasm-bindgen, ONNX Runtime Web, Next.js, React, etc.) retain their respective licenses.

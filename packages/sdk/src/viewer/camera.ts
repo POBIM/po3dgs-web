@@ -1,6 +1,7 @@
-// SPDX-License-Identifier: MIT
-// The orbit and fly camera of the desktop viewer. Camera space follows COLMAP, as the photos and
-// the trainer do: x right, y down, z forward.
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from the PO3DGS desktop app, src/viewer/camera.rs (f4d9086); see NOTICE.
+// The orbit and fly camera. Camera space follows COLMAP, as the photos and the trainer do: x right,
+// y down, z forward.
 import type { ViewerPreset } from "./types";
 
 export type Vec3 = readonly [x: number, y: number, z: number];
@@ -43,6 +44,46 @@ export interface Pose {
   /** Focal length per pixel of the view's height. */
   focal: number;
 }
+
+/** Where the picture of a camera lies in a view, in the view's pixels. */
+export interface Picture {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** The largest picture of a camera that fits into a view, in its middle. `slope`: see `photoPose`. */
+export function pictureIn([across, down]: ArrayLike<number> & Iterable<number>, width: number, height: number): Picture {
+  const w = Math.min(width, (height * across) / down);
+  const h = Math.min(height, (width * down) / across);
+  return { left: (width - w) / 2, top: (height - h) / 2, width: w, height: h };
+}
+
+/**
+ * The view of a placed camera, tilt included, with its picture as `pictureIn` lays it. `placed`:
+ * centre and rotation to the world (x, y, z, w). `slope`: half the picture's width and height at a
+ * distance of 1. `aspect`: width of the view per height.
+ */
+export function photoPose(placed: ArrayLike<number>, slope: ArrayLike<number>, aspect: number): Pose {
+  const share = Math.min(1, (aspect * slope[1]) / slope[0]);
+  return {
+    eye: [placed[0], placed[1], placed[2]],
+    ...axesOf(placed[3], placed[4], placed[5], placed[6]),
+    focal: (0.5 / slope[1]) * share,
+  };
+}
+
+/** The view with the head tilted by an angle around where it looks. */
+export function rolled(pose: Pose, angle: number): Pose {
+  if (angle === 0) return pose;
+  const [c, s] = [Math.cos(angle), Math.sin(angle)];
+  const { right, down } = pose;
+  return { ...pose, right: add(add([0, 0, 0], right, c), down, s), down: add(add([0, 0, 0], down, c), right, -s) };
+}
+
+/** By how much a view is tilted against another one in the same direction: what `rolled` takes. */
+export const rollOf = (pose: Pose, level: Pose): number => Math.atan2(dot(pose.right, level.down), dot(pose.right, level.right));
 
 /** Pixels from the view's corner, and the depth; null for a point behind the eye. */
 export function project(p: Vec3, pose: Pose, width: number, height: number): [x: number, y: number, depth: number] | null {

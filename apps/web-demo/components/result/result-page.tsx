@@ -20,7 +20,6 @@ export function ResultPage() {
   const dustFree = useStudio((s) => s.dustFree);
   const busyPct = useStudio((s) => s.busyPct);
 
-  const [pickedCamera, setPickedCamera] = useState<number | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -77,13 +76,6 @@ export function ResultPage() {
     });
   }, [actions, runAction, showNotice, t]);
 
-  const pickedPhotoName =
-    pickedCamera !== null && log.map && pickedCamera >= 0 && pickedCamera < log.map.photos.length
-      ? log.photos[log.map.photos[pickedCamera]]?.name ?? null
-      : pickedCamera !== null
-        ? log.photos[pickedCamera]?.name ?? null
-        : null;
-
   const heading = scene || t("result.title");
 
   return (
@@ -128,7 +120,7 @@ export function ResultPage() {
 
       <div className="result-split">
         <div className="result-viewer-wrap">
-          <SceneView toolbar onPick={setPickedCamera} />
+          <SceneView toolbar />
 
           {!has3dContent && (
             <div className="result-empty-overlay">
@@ -147,27 +139,6 @@ export function ResultPage() {
                   {t("result.action_open_file")}
                 </button>
               </div>
-            </div>
-          )}
-
-          {pickedCamera !== null && has3dContent && (
-            <div className="result-picked-card" role="status">
-              <div className="result-picked-meta">
-                <span className="semibold small">{t("result.picked_camera", pickedCamera + 1)}</span>
-                {pickedPhotoName && (
-                  <span className="muted small" title={pickedPhotoName}>
-                    {t("result.picked_camera_name", pickedPhotoName)}
-                  </span>
-                )}
-              </div>
-              <button
-                className="btn-subtle btn-xs"
-                type="button"
-                aria-label={t("common.close")}
-                onClick={() => setPickedCamera(null)}
-              >
-                ×
-              </button>
             </div>
           )}
 
