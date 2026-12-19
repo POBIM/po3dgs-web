@@ -1,4 +1,6 @@
 import {
+  CameraInputError,
+  DEFAULT_VIEWS,
   DEVICE_PROFILES,
   DUST_MIN_OPACITY,
   GaussianTrainer,
@@ -11,18 +13,23 @@ import {
   initWebGpu,
   mapOfSaved,
   readSplats,
+  recognizePhotos,
+  recognizeVideo,
   recommendDeviceProfile,
   runSmokeTest,
   viewSplats,
   type AdapterSummary,
+  type CameraKind,
   type DeviceProfileId,
   type MaskTargets,
   type PipelineEvent,
   type ProjectMeta,
+  type Recognized,
   type SfmReconstruction,
   type SfmStats,
   type SplatFormat,
   type StepStats,
+  type ViewSettings,
 } from "@po3dgs/web-sdk";
 import { jobLog } from "./job-log";
 import { translate, type I18nKey, type Lang } from "./i18n";
@@ -42,6 +49,10 @@ export type Backdrop = "studio" | "daylight" | "paper";
 
 export interface StagedInput {
   kind: "photos" | "video" | "colmap";
+  /** What the pictures were taken with. The user may choose between `normal` and `equirect`. */
+  camera: CameraKind;
+  /** What the file itself says about it; null when it says nothing. */
+  seen: Recognized | null;
   files: File[];
   label: string;
   totalBytes: number;
@@ -89,6 +100,8 @@ export interface StudioState {
   settings: SettingsForm;
   /** What to leave out of the photos. With nothing chosen the model for it is not even loaded. */
   leaveOut: MaskTargets;
+  /** How stitched 360 degree pictures are cut into flat views. */
+  views: ViewSettings;
   staged: StagedInput | null;
   importError: string | null;
   /** The project that was saved last. */
@@ -125,13 +138,16 @@ const PHOTO = /\.(jpe?g|png|webp)$/i;
 
 type ColmapFiles = Pick<SfmReconstruction, "camerasBin" | "imagesBin" | "points3dBin">;
 
-function settingsOf(id: DeviceProfileId): SettingsForm {
+/** Pictures per second of video, as in the desktop app. Every moment of an Osmo 360 gives two. */
+const fpsOf = (camera: CameraKind | undefined) => String(camera === "osv" ? 1 : VIDEO_FPS);
+
+function settingsOf(id: DeviceProfileId, camera?: CameraKind): SettingsForm {
   const p = DEVICE_PROFILES[id];
   return {
     iterations: String(p.trainConfig.iterations),
     maxSplats: String(p.trainConfig.max_splats),
     maxDim: String(p.trainMaxDim),
-    videoFps: String(VIDEO_FPS),
+    videoFps: fpsOf(camera),
     videoFrames: String(p.videoFrames),
   };
 }
@@ -172,6 +188,7 @@ class StudioSession {
     profile: "balanced",
     settings: settingsOf("balanced"),
     leaveOut: {},
+    views: DEFAULT_VIEWS,
     staged: null,
     importError: null,
     latest: null,
@@ -198,6 +215,11 @@ class StudioSession {
   private toastTimer = 0;
 
   readonly projects = createProjectStore();
+
+  /** What the user chose to leave out, or to keep; the rest follows the camera. */
+  private leaveOutChosen: MaskTargets = {};
+  /** Counts the chosen inputs, so that one that is still being read gives way to a newer one. */
+  private staging = 0;
 
   private trainer: GaussianTrainer | null = null;
   /** The training that goes on. */
@@ -244,7 +266,7 @@ class StudioSession {
     try {
       const adapter = await initWebGpu();
       const { id, label } = recommendDeviceProfile(adapter);
-      this.set({ adapter, gpuError: null, recommended: id, profile: id, settings: settingsOf(id) });
+      this.set({ adapter, gpuError: null, recommended: id, profile: id, settings: settingsOf(id, this.state.staged?.camera) });
       this.log(`Initialized WebGPU (${adapter.name}, ${adapter.backend}). Auto-selected "${label}" profile.`);
     } catch (err) {
       this.set({ gpuError: err instanceof Error ? err.message : String(err) });
@@ -294,6 +316,7 @@ class StudioSession {
       return this.t(`error.storage_${err.code}`, mb(err.needed), mb(err.free));
     }
     if (err instanceof SplatFormatError) return this.t(`error.model_${err.code}`);
+    if (err instanceof CameraInputError) return this.t(`error.camera_${err.code}`);
     return err instanceof Error ? err.message : String(err);
   }
 
@@ -316,30 +339,38 @@ class StudioSession {
   // ---- Settings ----------------------------------------------------------------------
 
   setProfile = (id: DeviceProfileId): void => {
-    this.set({ profile: id, settings: settingsOf(id) });
+    this.set({ profile: id, settings: settingsOf(id, this.state.staged?.camera) });
     const { label } = DEVICE_PROFILES[id];
     this.log(`Switched profile to "${label}".`);
     this.toast(this.t("toast.profile_switched", label));
   };
 
-  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile) });
+  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera) });
 
   editSetting = (key: keyof SettingsForm, value: string): void => {
     this.set({ settings: { ...this.state.settings, [key]: value } });
   };
 
   toggleLeaveOut = (target: keyof MaskTargets): void => {
-    const { leaveOut } = this.state;
-    this.set({ leaveOut: { ...leaveOut, [target]: !leaveOut[target] } });
+    this.leaveOutChosen = { ...this.leaveOutChosen, [target]: !this.state.leaveOut[target] };
+    this.set({ leaveOut: this.leaveOutFor(this.state.staged?.camera) });
   };
+
+  /** As in the desktop app, the sky of an Osmo 360 is left out unless the user wants it. */
+  private leaveOutFor(camera: CameraKind | undefined): MaskTargets {
+    return { ...(camera === "osv" && { sky: true }), ...this.leaveOutChosen };
+  }
+
+  editViews = (views: Partial<ViewSettings>): void => this.set({ views: { ...this.state.views, ...views } });
 
   private get options() {
     const { settings, profile } = this.state;
     const p = DEVICE_PROFILES[profile];
     return {
       maxDim: Number(settings.maxDim) || p.trainMaxDim,
-      videoFps: Number(settings.videoFps) || VIDEO_FPS,
+      videoFps: Number(settings.videoFps) || Number(fpsOf(this.state.staged?.camera)),
       videoFrames: Number(settings.videoFrames) || p.videoFrames,
+      pictureBytes: p.pictureBytes,
       trainConfig: {
         iterations: Number(settings.iterations) || p.trainConfig.iterations,
         max_splats: Number(settings.maxSplats) || p.trainConfig.max_splats,
@@ -351,29 +382,68 @@ class StudioSession {
 
   private stage(staged: StagedInput | null, importError: string | null = null): void {
     const old = this.state.staged?.thumbUrl;
-    if (old) URL.revokeObjectURL(old);
-    this.set({ staged, importError });
+    if (old && old !== staged?.thumbUrl) URL.revokeObjectURL(old);
+    this.staging++;
+    const { settings, staged: before } = this.state;
+    const camera = staged?.camera;
+    // A number the user typed stays.
+    const videoFps = settings.videoFps === fpsOf(before?.camera) ? fpsOf(camera) : settings.videoFps;
+    this.set({ staged, importError, leaveOut: this.leaveOutFor(camera), settings: { ...settings, videoFps } });
   }
+
+  /** Stage what `read` finds out about the files, unless others were chosen in the meantime. */
+  private async stageRead(read: () => Promise<StagedInput>): Promise<void> {
+    const turn = ++this.staging;
+    const result = await read().catch((err: unknown) => this.reason(err));
+    if (turn !== this.staging) return;
+    if (typeof result === "string") this.stage(null, result);
+    else this.stage(result);
+  }
+
+  /** The pictures come from an ordinary camera, or are stitched 360 degree ones after all. */
+  setCamera = (camera: "normal" | "equirect"): void => {
+    const { staged } = this.state;
+    if (staged && staged.camera !== "osv") this.stage({ ...staged, camera });
+  };
 
   clearStaged = (): void => this.stage(null);
 
-  stagePhotos = (files: File[]): void => {
+  stagePhotos = async (files: File[]): Promise<void> => {
     const photos = files.filter((f) => PHOTO.test(f.name));
     if (photos.length < 2) {
       this.stage(null, this.t("import.drop_error"));
       return;
     }
-    this.stage({
-      kind: "photos",
-      files: photos,
-      label: `${photos.length} photos`,
-      totalBytes: photos.reduce((sum, f) => sum + f.size, 0),
-      thumbUrl: URL.createObjectURL(photos[0]),
+    await this.stageRead(async () => {
+      // A photo that cannot be read is reported when the model is built.
+      const first = await createImageBitmap(photos[0]).catch(() => null);
+      const seen = first && recognizePhotos(first.width, first.height);
+      first?.close();
+      return {
+        kind: "photos",
+        camera: seen?.kind ?? "normal",
+        seen,
+        files: photos,
+        label: `${photos.length} photos`,
+        totalBytes: photos.reduce((sum, f) => sum + f.size, 0),
+        thumbUrl: URL.createObjectURL(photos[0]),
+      };
     });
   };
 
-  stageVideo = (file: File): void => {
-    this.stage({ kind: "video", files: [file], label: file.name, totalBytes: file.size, thumbUrl: null });
+  stageVideo = async (file: File): Promise<void> => {
+    await this.stageRead(async () => {
+      const seen = await recognizeVideo(file);
+      return {
+        kind: "video",
+        camera: seen?.kind ?? "normal",
+        seen,
+        files: [file],
+        label: file.name,
+        totalBytes: file.size,
+        thumbUrl: null,
+      };
+    });
   };
 
   stageColmap = (files: File[]): void => {
@@ -381,6 +451,8 @@ class StudioSession {
     const photo = files.find((f) => PHOTO.test(f.name));
     this.stage({
       kind: "colmap",
+      camera: "normal",
+      seen: null,
       files,
       label: files[0].webkitRelativePath?.split("/")[0] || "COLMAP dataset",
       totalBytes: files.reduce((sum, f) => sum + f.size, 0),
@@ -390,19 +462,19 @@ class StudioSession {
 
   stageDropped = (files: File[]): void => {
     if (files.length === 0) return;
-    const video = files.find((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv)$/i.test(f.name));
-    if (video) this.stageVideo(video);
+    const video = files.find((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv|osv)$/i.test(f.name));
+    if (video) void this.stageVideo(video);
     else if (files.some((f) => /^(cameras|images|points3d)\.(bin|txt)$/i.test(f.name))) this.stageColmap(files);
-    else this.stagePhotos(files);
+    else void this.stagePhotos(files);
   };
 
   // ---- Building a model --------------------------------------------------------------
 
   /** Build the model from the chosen input, from photos to the trained splats. */
   build = async (): Promise<void> => {
-    const { staged } = this.state;
+    const { staged, views, leaveOut } = this.state;
     if (!staged) return;
-    const { maxDim, videoFps, videoFrames, trainConfig } = this.options;
+    const { maxDim, videoFps, videoFrames, pictureBytes, trainConfig } = this.options;
 
     if (staged.kind === "colmap") {
       await this.prepare(staged.label, "COLMAP load", async (signal) => {
@@ -413,7 +485,7 @@ class StudioSession {
       return;
     }
 
-    const source = staged.kind;
+    const { kind: source, camera, seen, files } = staged;
     await this.prepare(staged.label, "Reconstruction", async (signal) => {
       this.set({ source });
       const options = {
@@ -422,7 +494,9 @@ class StudioSession {
         sfm: {
           lomaModelUrl: new URL("models/loma/", document.baseURI).href,
           denseFeatures: DEVICE_PROFILES[this.state.profile].denseFeatures,
-          masks: { modelUrl: new URL("models/eomt/", document.baseURI).href, targets: this.state.leaveOut },
+          // The masks of a stitched panorama would have to reach its flat views too, which is not done yet.
+          masks: camera === "equirect" ? undefined : { modelUrl: new URL("models/eomt/", document.baseURI).href, targets: leaveOut },
+          focal35mm: (camera === "normal" && seen?.focal35mm) || undefined,
         },
         signal,
         onEvents: (events: PipelineEvent[]) => {
@@ -434,13 +508,18 @@ class StudioSession {
         },
       };
       this.log(`Placing the cameras of ${staged.label}…`);
+      const capture = { fps: videoFps, memoryBytes: pictureBytes };
       const { trainer, sfm } =
-        source === "video"
-          ? await GaussianTrainer.createFromVideo(staged.files[0], {
-              ...options,
-              video: { fps: videoFps, maxFrames: videoFrames },
-            })
-          : await GaussianTrainer.createFromPhotos(staged.files, options);
+        camera === "osv"
+          ? await GaussianTrainer.createFromLenses(files[0], { ...options, capture: { ...capture, maxMoments: videoFrames } })
+          : camera === "equirect"
+            ? await GaussianTrainer.createFromPanoramas(source === "video" ? files[0] : files, {
+                ...options,
+                capture: { ...capture, maxPanoramas: videoFrames, views },
+              })
+            : source === "video"
+              ? await GaussianTrainer.createFromVideo(files[0], { ...options, video: { fps: videoFps, maxFrames: videoFrames } })
+              : await GaussianTrainer.createFromPhotos(files, options);
       if (!signal.aborted) {
         this.setSfm(sfm);
         await this.createProject(staged.label, source, sfm, signal);
@@ -475,7 +554,7 @@ class StudioSession {
       await this.prepare(saved.meta.name, "Training", async (signal) => {
         this.setSfm(sfm);
         this.set({ source: saved.meta.source, project: id });
-        jobLog.load(saved.cameras.photos, mapOfSaved(sfm.cameras, sfm.points3dBin, saved.report?.up), {
+        jobLog.load(saved.cameras.photos, mapOfSaved(sfm, saved.report?.up), {
           ...(saved.report ?? { steps: {}, cameras: [], up: null }),
           trainMs: null,
           training: [],
@@ -840,7 +919,7 @@ class StudioSession {
       this.reset(meta.name);
       this.colmap = colmapOf(cameras);
       this.file = file;
-      jobLog.load(cameras.photos, mapOfSaved(cameras.cameras, cameras.points3dBin, report?.up), report);
+      jobLog.load(cameras.photos, mapOfSaved(cameras, report?.up), report);
       if (cloud) jobLog.setSplats(cloud);
       this.set({
         page: "result",

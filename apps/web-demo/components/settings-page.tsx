@@ -1,4 +1,4 @@
-import { DEVICE_PROFILES, type DeviceProfileId, type MaskTargets } from "@po3dgs/web-sdk";
+import { DEVICE_PROFILES, viewCount, type DeviceProfileId, type MaskTargets, type ViewSettings } from "@po3dgs/web-sdk";
 import type { I18nKey, Lang } from "../lib/i18n";
 import { studio, type SettingsForm } from "../lib/session";
 import type { ThemeChoice } from "../lib/theme";
@@ -17,6 +17,13 @@ const FIELDS: Array<{ key: keyof SettingsForm; label: I18nKey; min: number; max:
 const LEAVE_OUT: Array<keyof MaskTargets> = ["people", "animals", "sky", "vehicles"];
 /** Size of the model that finds them, from `npm run build:models`. */
 const LEAVE_OUT_MB = 48;
+
+const VIEW_CHOICES: { [K in keyof ViewSettings]: readonly ViewSettings[K][] } = {
+  layout: ["interior", "exterior", "triple-ring"],
+  horizontal: [4, 6, 8, 10],
+  fov: [90, 100, 110, 120],
+  aspect: ["1:1", "3:4", "9:16"],
+};
 
 const THEMES: ThemeChoice[] = ["system", "light", "dark"];
 const LANGS: Array<[Lang, string]> = [
@@ -88,6 +95,7 @@ export function SettingsPage() {
         </div>
       </div>
 
+      <PanoramaViews />
       <LeaveOut />
 
       <div className="two-col-cards">
@@ -113,12 +121,56 @@ export function SettingsPage() {
   );
 }
 
+/** How stitched 360 degree pictures are cut into the flat views that the model is trained with. */
+function PanoramaViews() {
+  const t = useT();
+  const views = useStudio((s) => s.views);
+  const panoramas = useStudio((s) => s.staged?.camera === "equirect");
+  if (!panoramas) return null;
+  const choice = <K extends keyof ViewSettings>(key: K, label: I18nKey, text: (value: ViewSettings[K]) => string) => (
+    <label className="form-field">
+      <span className="form-label">{t(label)}</span>
+      <select
+        value={String(views[key])}
+        onChange={(e) => studio.editViews({ [key]: VIEW_CHOICES[key].find((v) => String(v) === e.target.value) })}
+      >
+        {VIEW_CHOICES[key].map((value) => (
+          <option key={String(value)} value={String(value)}>
+            {text(value)}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  return (
+    <div className="card">
+      <h2 className="section-title">{t("adv.360")}</h2>
+      <p className="small muted">{t("adv.360.hint", viewCount(views))}</p>
+      <div className="form-grid">
+        {choice("layout", "adv.layout", (layout) => t(`adv.layout.${layout}`))}
+        {choice("horizontal", "adv.views", String)}
+        {choice("fov", "adv.view_fov", (fov) => `${fov}°`)}
+        {choice("aspect", "adv.aspect", String)}
+      </div>
+    </div>
+  );
+}
+
 function LeaveOut() {
   const t = useT();
   const leaveOut = useStudio((s) => s.leaveOut);
+  const camera = useStudio((s) => s.staged?.camera);
   // A COLMAP project comes with its cameras, and with the masks it had.
   const colmap = useStudio((s) => s.staged?.kind === "colmap");
   if (colmap) return null;
+  if (camera === "equirect") {
+    return (
+      <div className="card leave-out">
+        <h2 className="section-title">{t("leave_out.title")}</h2>
+        <p className="small muted">{t("leave_out.not_360")}</p>
+      </div>
+    );
+  }
   return (
     <div className="card leave-out">
       <h2 className="section-title">{t("leave_out.title")}</h2>
@@ -132,6 +184,7 @@ function LeaveOut() {
         ))}
       </div>
       {leaveOut.vehicles && <p className="small muted">{t("leave_out.parked")}</p>}
+      {camera === "osv" && <p className="small muted">{t("leave_out.osv")}</p>}
     </div>
   );
 }

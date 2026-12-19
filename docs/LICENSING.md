@@ -13,6 +13,7 @@ upstream code under MIT alone.
 | `crates/pomap-core/src/sift.rs` | MIT | Original `po3dgs-web` code |
 | `packages/sdk/src/loma/`, `packages/sdk/src/sfm/guided.ts`, `tools/loma-bench/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) |
 | `packages/sdk/src/masks/` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0), or written for it here |
+| `packages/sdk/src/cameras/{container,detect,layout,lenses,projector}.ts` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0) at `f4d9086` |
 | `packages/sdk/src/viewer/{camera,cloud,scene-viewer,shaders,sort}.ts`, `packages/sdk/test/viewer.test.ts` | Apache-2.0 | Adapted from the viewer of the PO3DGS desktop app (Apache-2.0) at `f4d9086` |
 | `crates/splat-core/src/gpu/` (except `context.rs`, `capabilities.rs`), `rendering/`, `objective/loss/`, `model/{splats,bounds,quaternion,initialize}.rs`, `dataset/camera.rs`, `optimization/adam.rs`, `refinement/{statistics,policy,constraints,apply}.rs` | Apache-2.0 | Adapted from POSplats / Brush (`a6abbf42`, `5ee20534`) |
 | `crates/splat-core/src/training/plan.rs` | Apache-2.0 | Adapted from the PO3DGS desktop app (Apache-2.0) |

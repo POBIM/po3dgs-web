@@ -43,6 +43,14 @@ export interface MapSnapshot {
   poses: Float32Array;
   /** Two numbers per camera: tangent of half the horizontal and of half the vertical field of view. */
   fov: Float32Array;
+  /**
+   * One number per camera: the radial distortion of the photo as it was taken (COLMAP's
+   * SIMPLE_RADIAL). 0 where there is none, and for fisheye lenses and panoramas, which need more than
+   * this. Missing for saved projects, whose photos are straightened.
+   */
+  k?: Float32Array;
+  /** Set where the photos are not flat pictures. They cannot be laid over the model as they are. */
+  lens?: "fisheye" | "panorama";
   /** Three numbers per point. */
   points: Float32Array;
   /** Red, green and blue per point. */

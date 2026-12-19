@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
+import type { LensCapture, PanoramaCapture } from "../cameras";
 import { makeMasks, type MaskTargets } from "../masks";
 import type { PipelineListener } from "../pipeline";
 import type { SfmReconstruction } from "../types";
-import type { SfmOutput, SfmPhoto } from "./reconstruct";
+import type { MappingOptions, SfmOutput, SfmPhoto } from "./reconstruct";
 import type { SfmRequest, SfmResponse } from "./sfm.worker";
 import { workerName } from "../resources/names";
 
@@ -18,6 +19,13 @@ export interface SfmOptions {
   denseFeatures?: number;
   /** Long edge of the straightened photos the result holds (default 1920). */
   photoMaxDim?: number;
+  /**
+   * Focal length as on a 35 mm camera, for photos that do not tell it themselves, such as those
+   * from a video: `focal35mm` of `recognizeVideo`. The reconstruction refines it.
+   */
+  focal35mm?: number;
+  /** Field of view along the long edge, in degrees, when nothing tells the focal length (default 60). */
+  fieldOfView?: number;
   /** What to leave out of the cameras and the model; without it the photos are used as they are. */
   masks?: { modelUrl: string; targets: MaskTargets };
   signal?: AbortSignal;
@@ -89,17 +97,41 @@ export async function reconstructFromPhotoFiles(
   const chosen = Array.from(files)
     .filter((f) => PHOTO.test(f.name))
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-  const photos: SfmPhoto[] = chosen.map((file) => ({ name: file.name, file }));
-  if (photos.length < 3) {
+  return place(chosen, options);
+}
+
+/**
+ * The same for a 360 degree capture from `preparePanoramas`. The cameras are placed with the whole
+ * panoramas, which the events count as photos; the result holds their flat views for training.
+ */
+export async function reconstructFromPanoramas(capture: PanoramaCapture, options: SfmOptions = {}): Promise<SfmReconstruction> {
+  return place(capture.photos, options, { panoramas: { plan: capture.plan, files: capture.views } });
+}
+
+/**
+ * The same for both lenses of a DJI Osmo 360 from `prepareLenses`. The result holds the round frames
+ * with their fisheye cameras, and a mask that leaves the dark rim out.
+ */
+export async function reconstructFromLenses(capture: LensCapture, options: SfmOptions = {}): Promise<SfmReconstruction> {
+  return place(capture.photos, options, { lenses: { mask: capture.mask } });
+}
+
+/** The masks of a panorama would have to reach its training views as well, or the two would disagree. */
+const whyNoPanoramaMasks = ({ masks }: SfmOptions) =>
+  masks && Object.values(masks.targets).some(Boolean) ? "this is not possible for stitched 360° pictures yet" : null;
+
+async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOptions, "panoramas" | "lenses"> = {}): Promise<SfmReconstruction> {
+  if (chosen.length < 3) {
     throw new Error("Choose at least 3 photos (JPG, PNG or WebP) that overlap.");
   }
   options.signal?.throwIfAborted();
   options.onEvents?.([{ type: "photos", photos: chosen }]);
-  const problem = await addMasks(photos, options);
+  const photos: SfmPhoto[] = chosen.map((file) => ({ name: file.name, file }));
+  const problem = camera.panoramas ? whyNoPanoramaMasks(options) : await addMasks(photos, options);
   const { photos: straight, ...model } = await runWorker(
     {
       photos,
-      photoMaxDim: options.photoMaxDim ?? 1920,
+      mapping: { photoMaxDim: options.photoMaxDim ?? 1920, focal35mm: options.focal35mm, fieldOfView: options.fieldOfView, ...camera },
       lomaModelUrl: options.lomaModelUrl,
       denseFeatures: options.denseFeatures ?? 16384,
       events: options.onEvents !== undefined,

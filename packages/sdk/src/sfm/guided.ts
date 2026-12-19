@@ -44,6 +44,7 @@ export function packDescriptors(descriptors: Float32Array): Int8Array<ArrayBuffe
 // there is little left to mix it up with.
 const SHADER = /* wgsl */ `
 override NEAR = false;
+override WIDE = false; // a fisheye lens: places are angles from its axis, as they lie in the photo
 override FARTHEST = 0.4; // squared distance of two descriptors; cosine 0.8
 override RATIO = 0.64; // 0.8, squared
 
@@ -66,6 +67,17 @@ const NONE = 0xffffffffu;
 const FAR = 1e30;
 
 var<workgroup> found: array<vec4f, 64>; // best, second, index of the best + 1
+
+/** Where a viewing direction meets the photo, and back for a fisheye lens. */
+fn place(ray: vec3f) -> vec2f {
+  if (!WIDE) { return ray.xy / ray.z; }
+  let side = length(ray.xy);
+  return ray.xy * select(1.0, atan2(side, ray.z) / side, side > 1e-6);
+}
+fn direction(at: vec2f) -> vec3f {
+  let angle = length(at);
+  return vec3f(at * select(1.0, sin(angle) / angle, angle > 1e-6), cos(angle));
+}
 
 fn near(p: vec3f, ray: vec3f) -> bool {
   let off = cross(p, ray);
@@ -109,12 +121,16 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
   let gate = EPIPOLAR * dot(line, line);
   let goal = expected[i];
   let radius = pair.e[0].w;
+  let goal_ray = direction(goal);
   var best = FAR;
   var second = FAR;
   var index = 0u;
   for (var j = lane; j < pair.count.y; j += 64u) {
     let other = rays_b[j].xyz;
-    if (NEAR) {
+    if (NEAR && WIDE) {
+      let off = other - goal_ray;
+      if (dot(off, off) > radius * radius) { continue; }
+    } else if (NEAR) {
       let off = other.xy - goal * other.z;
       if (dot(off, off) > radius * radius * other.z * other.z) { continue; }
     }
@@ -154,7 +170,7 @@ fn middle(values: array<f32, 6>) -> f32 {
 @compute @workgroup_size(64)
 fn predict(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= pair.count.x) { return; }
-  let here = rays_a[id.x].xy / rays_a[id.x].z;
+  let here = place(rays_a[id.x].xyz);
   var away = array<f32, 6>(FAR, FAR, FAR, FAR, FAR, FAR);
   var x: array<f32, 6>;
   var y: array<f32, 6>;
@@ -213,7 +229,9 @@ export async function matchWithCameras(
   geometry: (a: number, b: number) => Float32Array,
   /** Verified matches from `PomapSession.completionAnchors`, or none. */
   anchors: (a: number, b: number) => Float32Array,
-  onMatches: (a: number, b: number, matches: Uint32Array, distances: Float32Array, near: boolean) => void
+  onMatches: (a: number, b: number, matches: Uint32Array, distances: Float32Array, near: boolean) => void,
+  /** The photos are from a fisheye lens. */
+  fisheye = false
 ): Promise<void> {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
   if (!adapter) throw new Error("WebGPU found no usable GPU.");
@@ -232,8 +250,8 @@ export async function matchWithCameras(
       device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint, constants } });
     const [line, near, predict] = await Promise.all([
       pipeline("main"),
-      pipeline("main", { NEAR: 1, FARTHEST: 0.6, RATIO: 0.81 }), // cosine 0.7, and 0.9 squared
-      pipeline("predict"),
+      pipeline("main", { NEAR: 1, WIDE: Number(fisheye), FARTHEST: 0.6, RATIO: 0.81 }), // cosine 0.7, and 0.9 squared
+      pipeline("predict", { WIDE: Number(fisheye) }),
     ]);
 
     const residents = new Map<number, Resident>();
