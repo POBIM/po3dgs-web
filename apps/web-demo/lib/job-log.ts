@@ -23,6 +23,14 @@ export interface StepTiming {
   total: number;
 }
 
+export interface PhotoMask {
+  /** Black is left out, dark grey is sky, white is used; null when the whole photo is used. */
+  mask: Blob | null;
+  /** Shares of the photo. */
+  removed: number;
+  sky: number;
+}
+
 export interface PairSample {
   /** Where the pair is in `pairs`. */
   index: number;
@@ -47,6 +55,7 @@ class JobLog {
   steps: StepTiming[] = [];
   /** By photo. */
   features = new Map<number, { count: number; kept: number }>();
+  masks = new Map<number, PhotoMask>();
   pairs: PairRecord[] = [];
   valid = 0;
   samples: PairSample[] = [];
@@ -89,6 +98,7 @@ class JobLog {
     this.photos = [];
     this.steps = [];
     this.features = new Map();
+    this.masks = new Map();
     this.pairs = [];
     this.valid = 0;
     this.samples = [];
@@ -110,6 +120,7 @@ class JobLog {
     for (const event of events) {
       if (event.type === "photos") this.photos = event.photos;
       else if (event.type === "features") this.features.set(event.photo, { count: event.count, kept: event.kept });
+      else if (event.type === "mask") this.masks.set(event.photo, event);
       else if (event.type === "map") this.map = event.map;
       else if (event.type === "pair") this.addPair(event.pair);
       else if (event.type === "sample") {

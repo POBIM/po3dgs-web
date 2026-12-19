@@ -11,7 +11,7 @@ Open-source **Photo/Video-to-3D Gaussian Splatting** full pipeline in **Rust →
 Give it a **video** or **overlapping photos** and it does what the PO3DGS desktop app does, in the browser:
 
 1. **Frames**: reads the video with WebCodecs and keeps the sharpest frame of each third of a second.
-2. **Cameras**: finds and matches features with the LoMa networks on WebGPU, then places the cameras with POMap compiled to WebAssembly. Focal length and lens distortion are worked out from the photos. Browsers that cannot run LoMa use SIFT, which finds fewer matches.
+2. **Cameras**: finds and matches features with the LoMa networks on WebGPU, then places the cameras with POMap compiled to WebAssembly. Focal length and lens distortion are worked out from the photos. Browsers that cannot run LoMa use SIFT, which finds fewer matches. If you choose so in the settings, people, vehicles, animals and the sky are found first (EoMT on WebGPU) and left out of the cameras and the model.
 3. **Training**: trains the splats on WebGPU, in a worker of its own, so the page stays smooth.
 4. **Result**: look around in 3D and export `.ply`, `.sog`, `.spz` or COLMAP `.bin`.
 
@@ -31,11 +31,12 @@ po3dgs-web/
 │                       #   3D viewer, file formats, projects
 ├── apps/
 │   └── web-demo/       # The studio: a Next.js app exported as static files, with no server
-├── scripts/            # Build steps: WASM packages, LoMa models and licence texts
-├── tools/              # Benchmarks and the LoMa model converter
+├── scripts/            # Build steps: WASM packages, AI models and licence texts
+├── tools/              # Benchmarks and the converters of the AI models
 └── docs/
     ├── LICENSING.md    # File-level MIT / Apache-2.0 scope
     ├── ORIGINS.json    # Upstream POSplats / Brush / POMap provenance
+    ├── LICENSE-eomt.txt
     ├── LICENSE-loma.txt
     ├── LICENSE-lambda-twist.txt
     └── licenses/       # Licence texts that no package brings along: ONNX Runtime, Sarabun
@@ -51,7 +52,7 @@ Training needs 10 storage buffers per shader, which Chrome and Edge offer on des
 
 ### Camera placement
 
-`pomap-core` is the mapper of the desktop app with the same settings: pair planning, geometric verification, focal length search, a coarse pass over all photos and a second pass with the pairs found around the placed cameras. With the cameras final, up to 16,384 features per photo are matched again on the GPU and become extra points: first within a radius of the place that the verified matches around a feature predict, then along the whole epipolar line. The first step stands in for the desktop's dense pairs, which run LoMa on tiles around the same predictions. The mapper runs on one thread, because static hosts such as GitHub Pages cannot send the headers that shared memory needs. Not in the browser version yet: masks for moving people, and 360 degree cameras.
+`pomap-core` is the mapper of the desktop app with the same settings: pair planning, geometric verification, focal length search, a coarse pass over all photos and a second pass with the pairs found around the placed cameras. With the cameras final, up to 16,384 features per photo are matched again on the GPU and become extra points: first within a radius of the place that the verified matches around a feature predict, then along the whole epipolar line. The first step stands in for the desktop's dense pairs, which run LoMa on tiles around the same predictions. The mapper runs on one thread, because static hosts such as GitHub Pages cannot send the headers that shared memory needs. Not in the browser version yet: 360 degree cameras.
 
 ## Prerequisites
 
@@ -62,6 +63,7 @@ Training needs 10 storage buffers per shader, which Chrome and Edge offer on des
 - [`wasm-pack`](https://rustwasm.github.io/wasm-pack/)
 - Node.js 20.9+ and npm
 - Python 3.9+, to convert the LoMa models; without it the app falls back to SIFT
+- Python 3.12+ or [uv](https://docs.astral.sh/uv/), to convert the EoMT model (about 1 GB of packages); without it the app cannot leave out people and sky
 - A WebGPU-enabled browser (Chrome 113+, Edge 113+, Safari 18+, Firefox Nightly)
 
 ## Quick Start
@@ -70,7 +72,7 @@ Training needs 10 storage buffers per shader, which Chrome and Edge offer on des
 # 1. Install JS/TS workspace dependencies
 npm install
 
-# 2. Start the studio. The first run compiles the Rust packages to WASM and downloads the LoMa
+# 2. Start the studio. The first run compiles the Rust packages to WASM and downloads the AI
 #    models; later runs only do so again after a change to their sources.
 npm run dev
 ```
@@ -94,7 +96,11 @@ await initWebGpu();
 const { trainer, sfm } = await GaussianTrainer.createFromPhotos(photoFiles, {
   maxDim: 1280,
   // The folder `npm run build:models` writes. Without it, SIFT is used.
-  sfm: { lomaModelUrl: "/models/loma/" },
+  sfm: {
+    lomaModelUrl: "/models/loma/",
+    // Optional: what to leave out of the cameras and the model.
+    masks: { modelUrl: "/models/eomt/", targets: { people: true, sky: true } },
+  },
   trainConfig: { iterations: 10_000, max_splats: 500_000 },
   onProgress: (stage, pct) => console.log(`${Math.round(pct * 100)}% ${stage}`),
   // Optional: every step, photo pair, camera and point as it is found.
@@ -126,6 +132,7 @@ This repository is licensed under **`MIT AND Apache-2.0`** to faithfully preserv
 - Camera placement (`crates/pomap-core`, `crates/pomap-wasm`) and the LoMa frontend (`packages/sdk/src/loma`) adapted from `POMap`: **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - GPU kernels, rendering, loss, optimizer, and model modules adapted from POSplats / [Brush](https://github.com/ArthurBrussee/brush): **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE))
 - LoMa models, which the build downloads and converts: **MIT**, with a matcher that builds on LightGlue (**Apache-2.0**) ([docs/LICENSE-loma.txt](docs/LICENSE-loma.txt))
+- EoMT model, which the build downloads and converts: **MIT**, building on DINOv2 (**Apache-2.0**) ([docs/LICENSE-eomt.txt](docs/LICENSE-eomt.txt)); the mask code (`packages/sdk/src/masks`) is adapted from the PO3DGS desktop app and `POMap`: **Apache-2.0**
 - P3P solver via `lambda-twist`, used unchanged: **MPL-2.0** ([docs/LICENSE-lambda-twist.txt](docs/LICENSE-lambda-twist.txt))
 - Everything else that ships in the app: `npm run build:licenses` collects the licence texts into `licenses/third-party.txt` beside the app, and stops the build when a dependency has a licence that is not on its list of free ones
 

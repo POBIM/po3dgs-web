@@ -28,6 +28,18 @@ const PARTS: ReadonlyArray<{ name: string; url: string; does: I18nKey; license: 
     license: "Apache-2.0",
   },
   {
+    name: "EoMT",
+    url: "https://github.com/tue-mps/eomt",
+    does: "welcome.part.eomt",
+    license: "MIT",
+  },
+  {
+    name: "DINOv2",
+    url: "https://github.com/facebookresearch/dinov2",
+    does: "welcome.part.dinov2",
+    license: "Apache-2.0",
+  },
+  {
     name: "Brush",
     url: "https://github.com/ArthurBrussee/brush",
     does: "welcome.part.brush",
@@ -151,6 +163,10 @@ export function WelcomePage() {
         <div className="parts-note">
           <h3>{t("parts.loma.title")}</h3>
           <p>{t("parts.loma.text")}</p>
+        </div>
+        <div className="parts-note">
+          <h3>{t("parts.eomt.title")}</h3>
+          <p>{t("parts.eomt.text")}</p>
         </div>
         <p className="small muted">{t("parts.summary")}</p>
         <div className="action-bar">

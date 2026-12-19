@@ -119,6 +119,8 @@ export function FramesView({ follow, framePick, onPickFrame, onResumeFollow }: F
   const fullPhoto = useDecodedPhoto(selectedFile, "full");
   const thumbPhoto = useDecodedPhoto(selectedFile, "thumb");
   const selectedFeat = features.get(selected);
+  const selectedMask = log.masks.get(selected);
+  const maskTint = useMaskTint(selectedMask?.mask ?? null);
 
   if (photos.length === 0) {
     return (
@@ -143,6 +145,11 @@ export function FramesView({ follow, framePick, onPickFrame, onResumeFollow }: F
     : null;
 
   const stampText = featLabel ? `${t("proc.frames.stamped")} · ${featLabel}` : null;
+
+  const percent = (share: number) => (share < 0.001 ? "<0.1" : (share * 100).toFixed(share < 0.1 ? 1 : 0));
+  const leftOut: string[] = [];
+  if (selectedMask?.removed) leftOut.push(t("proc.frames.left_out_objects", percent(selectedMask.removed)));
+  if (selectedMask?.sky) leftOut.push(t("proc.frames.left_out_sky", percent(selectedMask.sky)));
 
   const sizeParts: string[] = [];
   if (fullPhoto?.naturalWidth && fullPhoto?.naturalHeight) {
@@ -188,6 +195,7 @@ export function FramesView({ follow, framePick, onPickFrame, onResumeFollow }: F
       <div className="process-detail-col">
         <FrameDetailCanvas
           photo={fullPhoto ?? thumbPhoto}
+          tint={maskTint}
           stampText={stampText}
           alt={selectedFile?.name ?? `#${selected + 1}`}
         />
@@ -210,6 +218,12 @@ export function FramesView({ follow, framePick, onPickFrame, onResumeFollow }: F
             <dd>{sizeParts.length > 0 ? sizeParts.join(" · ") : "—"}</dd>
             <dt>{t("proc.frames.features")}</dt>
             <dd>{featLabel ?? t("proc.frames.not_yet")}</dd>
+            {selectedMask && (
+              <>
+                <dt>{t("proc.frames.left_out")}</dt>
+                <dd>{leftOut.length > 0 ? leftOut.join(" · ") : t("proc.frames.left_out_none")}</dd>
+              </>
+            )}
             <dt>{t("proc.frames.pairs")}</dt>
             <dd>
               {pairSummary.total > 0
@@ -271,12 +285,45 @@ const FrameRow = memo(function FrameRow({
   );
 });
 
+/** A mask as colours to lay over its photo: red for what is taken out, blue for the sky. */
+function useMaskTint(mask: Blob | null): OffscreenCanvas | null {
+  const [tint, setTint] = useState<{ mask: Blob; canvas: OffscreenCanvas } | null>(null);
+  useEffect(() => {
+    if (!mask) return;
+    let current = true;
+    void createImageBitmap(mask).then((bitmap) => {
+      const scale = Math.min(1, 960 / Math.max(bitmap.width, bitmap.height));
+      const canvas = new OffscreenCanvas(Math.max(1, Math.round(bitmap.width * scale)), Math.max(1, Math.round(bitmap.height * scale)));
+      const ctx = canvas.getContext("2d")!;
+      // Values in between would mean something else.
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      bitmap.close();
+      const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const { data } = image;
+      for (let i = 0; i < data.length; i += 4) {
+        const value = data[i];
+        const colour = value === 0 ? [230, 50, 50, 130] : value < 254 ? [60, 110, 240, 110] : [0, 0, 0, 0];
+        data.set(colour, i);
+      }
+      ctx.putImageData(image, 0, 0);
+      if (current) setTint({ mask, canvas });
+    });
+    return () => {
+      current = false;
+    };
+  }, [mask]);
+  return tint && tint.mask === mask ? tint.canvas : null;
+}
+
 function FrameDetailCanvas({
   photo,
+  tint,
   stampText,
   alt,
 }: {
   photo: ReturnType<typeof useDecodedPhoto>;
+  tint: OffscreenCanvas | null;
   stampText: string | null;
   alt: string;
 }) {
@@ -321,6 +368,7 @@ function FrameDetailCanvas({
     try {
       r = fitRect(photo.width, photo.height, r);
       ctx.drawImage(photo.bitmap, r.x, r.y, r.w, r.h);
+      if (tint) ctx.drawImage(tint, r.x, r.y, r.w, r.h);
     } catch {
       return;
     }
@@ -348,7 +396,7 @@ function FrameDetailCanvas({
       ctx.textBaseline = "middle";
       ctx.fillText(label, sx + 9, sy + pillH / 2 + 0.5, pillW - 16);
     }
-  }, [photo, stampText, size]);
+  }, [photo, tint, stampText, size]);
 
   return (
     <div ref={stageRef} className="process-media-stage">

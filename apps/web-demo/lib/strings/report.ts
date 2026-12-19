@@ -88,6 +88,7 @@ export const reportStrings = {
   "report.unit_minutes": ["นาที", "minutes"],
   "report.unit_seconds": ["วินาที", "seconds"],
   "report.step_frames": ["เลือกเฟรมจากวิดีโอ", "Pick video frames"],
+  "report.step_masks": ["ตัดคนและท้องฟ้า", "Leave out people and sky"],
   "report.step_features": ["หาจุดเด่นภาพ", "Find features"],
   "report.step_matching": ["จับคู่ภาพ", "Match pairs"],
   "report.step_cameras": ["วางตำแหน่งกล้อง", "Place cameras"],

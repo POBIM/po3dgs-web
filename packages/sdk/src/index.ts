@@ -9,6 +9,7 @@ export * from "./resources/types";
 export { resourceMonitor } from "./resources/monitor";
 export * from "./trainer";
 export * from "./viewer";
+export { MaskUnsupportedError, type MaskTargets } from "./masks";
 export { reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
 export { mapOfSaved } from "./sfm/saved";
 
