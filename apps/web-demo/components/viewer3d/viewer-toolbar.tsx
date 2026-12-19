@@ -81,7 +81,12 @@ export function ViewerToolbar() {
               type="button"
               disabled={!hasCameras}
               title={t("viewer.from_camera.hint")}
-              onClick={() => sharedViewer.lookThroughFirst()}
+              onClick={(e) => {
+                // The panel would lie over the photo.
+                e.currentTarget.closest<HTMLElement>("[popover]")?.hidePopover();
+                sharedViewer.lookThroughFirst();
+                sharedViewer.focus();
+              }}
             >
               {t("viewer.from_camera")}
             </button>
