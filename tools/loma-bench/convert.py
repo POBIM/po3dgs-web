@@ -1,26 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from POMap (POMap/scripts/prepare_loma_coreml.py and build_loma_coreml_program.py).
-"""Write the LoMa-B networks as ONNX graphs that onnxruntime-web runs well on WebGPU.
+"""Write the LoMa-B networks for WebGPU: weights for our own shaders, and an ONNX graph.
 
 The weights are the ones their authors trained on commercially licensed data only. They publish
 them as a PyTorch checkpoint, which is a ZIP file of plain arrays: numpy reads it, PyTorch is not
-needed. The graphs are written here from the checkpoint; only the detector starts from its ONNX file.
+needed. The detector's weights come from its ONNX file.
 
-* detector: the CNN up to its logit map. NMS, top-K and sub-pixel refinement run in TypeScript
-  (packages/sdk/src/loma/keypoints.ts), as desktop POMap runs them in Rust. The input is the
-  normalized image. The three bicubic upsamples become bilinear, as in the Core ML detector that
-  desktop POMap ships (the bicubic FP16 shader of onnxruntime-web 1.31.1 does not compile).
-* descriptor (DeDoDe-G): DINOv2 ViT-L/14 beside a VGG-19, and a decoder. Batch norms are folded
-  into their convolutions. The linear layers of the ViT, 93% of all weights, are stored with 4 bits
-  a weight (MatMulNBits: blocks of 32 weights with a scale and an offset each); everything else is
-  FP16. The ViT sees the image at 616 x 616 instead of 784 x 784, which takes a third less time;
-  its patches are then resized to the 56 x 56 the decoder wants. The original upsamples a
-  256-channel map to 784 x 784, adds a 1x1 convolution and samples the sum at the keypoints. All of
-  that is linear, so the graph gathers only the sampled cells (9 each of the maps at 1/4 and 1/2 of
-  the size, 4 at full size); TypeScript computes the taps.
-* matcher: fused MultiHeadAttention and RotaryEmbedding, q/k/v as separate blocks. It returns the
-  two arg-max rows and the best score; the mutual check runs in TypeScript. The assignment head
-  computes in FP32.
+* detector (DaD) and descriptor (DeDoDe-G: DINOv2 ViT-L/14 beside a VGG-19, and a decoder) run in
+  the shaders of packages/sdk/src/loma/net.ts. They get their weights here as 4x4 blocks, in the
+  order the shaders read them. Batch norms are folded into their convolutions. The linear layers of
+  the ViT, 93% of all weights, are stored with 4 bits a weight (blocks of 32 weights with a scale
+  and an offset each); everything else is FP16. The ViT sees the image at 448 x 448 instead of
+  784 x 784, so its position embedding is resized here.
+* matcher: an ONNX graph written from the checkpoint, for onnxruntime-web. It has fused
+  MultiHeadAttention and RotaryEmbedding, and q/k/v as separate blocks. It returns the two arg-max
+  rows and the best score; the mutual check runs in TypeScript. The assignment head computes in FP32.
 
 usage: convert.py MODELS_DIR OUT_DIR    (needs numpy and onnx; 2 GB of memory, no GPU)
 """
@@ -93,14 +87,14 @@ def checkpoint(path):
     with archive.open(index) as f:
         tensors = Reader(f).load()
 
-    class Weights:
+    class Tensors:
         def __contains__(self, name):
             return name in tensors
 
         def __getitem__(self, name):
             return tensors[name]()
 
-    return Weights()
+    return Tensors()
 
 
 class Graph:
@@ -144,64 +138,10 @@ def half(value):
     return out
 
 
-def backbone(source, wanted, replace={}):
-    """The nodes of `source` needed for `wanted`, with FP16 weights; `replace` renames inputs."""
-    need, kept = set(wanted), []
-    for n in reversed(source.graph.node):
-        if set(n.output) & need:
-            for k, name in enumerate(n.input):
-                n.input[k] = replace.get(name, name)
-            kept.append(n)
-            need |= set(n.input)
-    g = Graph()
-    g.nodes = kept[::-1]
-    for i in source.graph.initializer:
-        if i.name in need:
-            value = N.to_array(i)
-            g.const(half(value) if value.dtype == np.float32 else value, i.name)
-    return g
-
-
-def split_concat_conv(g, name):
-    """conv1x1(concat(a, b)) as conv(a) + conv(b): the concat is the largest tensor of the graph."""
-    k, concat = next((k, n) for k, n in enumerate(g.nodes) if list(n.output) == [name])
-    conv = next(n for n in g.nodes if name in n.input)
-    assert conv.op_type == 'Conv' and len(concat.input) == 2
-    weight = N.to_array(g.inits[conv.input[1]])
-    first = {'cat_2': 64}[name]
-    attrs = {a.name: H.get_attribute_value(a) for a in conv.attribute}
-    (a, b), out = concat.input, conv.output[0]
-    parts = [
-        H.make_node('Conv', [a, g.const(weight[:, :first], name + '_wa')], [name + '_a'], name=name + '_a', **attrs),
-        H.make_node('Conv', [b, g.const(weight[:, first:], name + '_wb'), conv.input[2]], [name + '_b'], name=name + '_b', **attrs),
-        H.make_node('Add', [name + '_a', name + '_b'], [out], name=name + '_add'),
-    ]
-    at = g.nodes.index(conv)
-    g.nodes[at:at + 1] = parts
-    del g.nodes[k]
-
-
-def detector(source):
-    # The caller normalizes the image; add_229 is 0 + slice_2.
-    g = backbone(source, ['add_573'], {'div': 'image', 'add_229': 'slice_2'})
-    for n in g.nodes:
-        if n.op_type == 'Resize':
-            for a in n.attribute:
-                if a.name == 'mode':
-                    a.s = b'linear'
-    split_concat_conv(g, 'cat_2')
-    # The last sum in FP32: neighbouring logits differ by less than an FP16 step.
-    final = g.nodes.pop()
-    assert final.output[0] == 'add_573'
-    a, b = [g.cast(i, T.FLOAT) for i in final.input]
-    g.op('Add', a, b, out='logits')
-    return g.model('loma_detector', [('image', T.FLOAT16, [1, 3, 'height', 'width'])],
-                   [('logits', T.FLOAT, [1, 1, 'height', 'width'])])
-
-
-FULL, HALF, QUARTER, PATCHES, DESCRIPTOR = 784, 392, 196, 56, 256
-VIT_WIDTH, VIT_HEADS, VIT_LAYERS = 1024, 16, 24
-VIT_GRID, VIT_BITS = 44, 4  # patches a side, of 14 pixels each; bits of a weight
+DESCRIPTOR = 256
+VIT_LAYERS = 24
+VIT_GRID = 32  # patches a side, of 14 pixels each
+BLOCK = 32  # weights that share a scale and an offset
 PART_SIZE = 80_000_000  # bytes of a file at most: GitHub takes none over 100 MB
 
 
@@ -219,158 +159,137 @@ def cubic_matrix(source, target):
     return matrix
 
 
-def packed(weight, bits=VIT_BITS, block=32):
-    """An (inputs, outputs) matrix as MatMulNBits wants it: blocks, scales and zero points."""
-    inputs, outputs = weight.shape
-    assert inputs % block == 0
-    x = weight.T.reshape(outputs, inputs // block, block)
-    low, high = np.minimum(x.min(axis=2), 0), np.maximum(x.max(axis=2), 0)
-    top = 2 ** bits - 1
-    scale = half((high - low) / top)
-    safe = np.where(scale == 0, 1, scale).astype(np.float32)
-    zero = np.clip(np.round(-low / safe), 0, top)
-    q = np.clip(np.round(x / safe[:, :, None]) + zero[:, :, None], 0, top).astype(np.uint8)
-    zero = zero.astype(np.uint8)
-    q = q[:, :, 0::2] | q[:, :, 1::2] << 4  # two to a byte
-    zero = zero[:, 0::2] | zero[:, 1::2] << 4
-    return q, scale.reshape(-1), zero.reshape(-1)
+class Weights:
+    """FP16 weights in the order the shaders read them, in parts that GitHub and WebGPU take."""
+
+    def __init__(self):
+        self.index, self.parts = {}, [bytearray()]
+
+    def add(self, name, value):
+        raw = np.ascontiguousarray(value).tobytes()
+        if len(self.parts[-1]) and len(self.parts[-1]) + len(raw) > PART_SIZE:
+            self.parts.append(bytearray())
+        part = self.parts[-1]
+        self.index[name] = [len(self.parts) - 1, len(part), len(raw)]
+        part.extend(raw + bytes(-len(raw) % 256))  # WebGPU binds at multiples of 256
+
+    def vector(self, name, value):
+        self.add(name, half(np.pad(value, (0, -len(value) % 4))))
+
+    def dense(self, name, weight, bias=None):
+        """(outputs, inputs, taps...) as 4x4 blocks: output group, input group, tap, input, output."""
+        out, inp = weight.shape[:2]
+        x = np.pad(weight.reshape(out, inp, -1), ((0, -out % 4), (0, -inp % 4), (0, 0)))
+        x = x.reshape(x.shape[0] // 4, 4, x.shape[1] // 4, 4, x.shape[2]).transpose(0, 2, 4, 3, 1)
+        self.add(name + '.w', half(x))
+        if bias is not None:
+            self.vector(name + '.b', bias)
+
+    def depthwise(self, name, weight, bias):
+        """(channels, 1, 5, 5) as channel group, tap, channel."""
+        x = weight.reshape(len(weight) // 4, 4, 25).transpose(0, 2, 1)
+        self.add(name + '.w', half(x))
+        self.vector(name + '.b', bias)
+
+    def packed(self, name, weight, bias):
+        """(inputs, outputs) with 4 bits a weight."""
+        inputs, outputs = weight.shape
+        x = weight.T.reshape(outputs, inputs // BLOCK, BLOCK)
+        low, high = np.minimum(x.min(axis=2), 0), np.maximum(x.max(axis=2), 0)
+        scale = half((high - low) / 15)
+        safe = np.where(scale == 0, 1, scale).astype(np.float32)
+        zero = np.clip(np.round(-low / safe), 0, 15)
+        q = np.clip(np.round(x / safe[:, :, None]) + zero[:, :, None], 0, 15).astype(np.uint8)
+        b = q.reshape(outputs // 4, 4, inputs // 4, 4).transpose(0, 2, 3, 1)  # (column group, input group, input, column)
+        self.add(name + '.w', np.stack([b[:, :, 0] | b[:, :, 1] << 4, b[:, :, 2] | b[:, :, 3] << 4], axis=2).astype(np.uint8))
+        both = np.stack([scale, half((-zero * scale).astype(np.float32))], axis=0)  # (2, outputs, blocks)
+        self.add(name + '.s', both.reshape(2, outputs // 4, 4, -1).transpose(1, 3, 0, 2).astype(np.float16))
+        self.vector(name + '.b', bias)
 
 
-def descriptor(w):
-    g = Graph()
+def stage(s, name, read, hidden, joined):
+    """One decoder stage; `joined` channels of its input come from the encoder, the rest from the stage before."""
+    weight, bias = read('block1.0')
+    if joined:
+        s.dense(name + '.in0', weight[:, :joined])
+        s.dense(name + '.in1', weight[:, joined:], bias)
+    else:
+        s.dense(name + '.in0', weight, bias)
+    s.dense(name + '.mid', *read('block1.3'))
+    for k in range(hidden):
+        s.depthwise(f'{name}.dw{k}', *read(f'hidden_blocks.{k}.0'))
+        s.dense(f'{name}.pw{k}', *read(f'hidden_blocks.{k}.3'))
 
-    def conv(x, name, weight=None, bias=None, **attrs):
+
+def detector(s, source):
+    ini = {i.name: N.to_array(i).astype(np.float32) for i in source.graph.initializer if i.name.startswith('det.')}
+    convs = {n.input[1].removesuffix('.weight') for n in source.graph.node if n.op_type == 'Conv'}
+
+    def read(name):
+        assert name in convs
+        return ini[name + '.weight'], ini[name + '.bias']
+
+    for k in (0, 4, 8, 11, 15, 18):
+        s.dense(f'det.enc{k}', *read(f'det.encoder.layers.{k}'))
+    for stride, joined in ((8, 0), (4, 256), (2, 128), (1, 64)):
+        name = f'det.decoder.layers.{stride}.'
+        stage(s, f'det.{stride}', lambda k: read(name + k), 3, joined)
+        weight, bias = read(name + 'out_conv')
+        s.dense(f'det.{stride}.logit', weight[:1], bias[:1])
+        if stride > 1:
+            s.dense(f'det.{stride}.context', weight[1:], bias[1:])
+
+
+def descriptor(s, w):
+    def read(name):
         """A convolution with the batch norm that follows it, if there is one, folded in."""
-        if weight is None:
-            weight, bias = w[name + '.weight'], w[name + '.bias']
-            stem, number = name.rsplit('.', 1)
-            norm = f'{stem}.{int(number) + 1}' if number.isdigit() else ''
-            if norm + '.running_var' in w:
-                scale = w[norm + '.weight'] / np.sqrt(w[norm + '.running_var'] + np.float32(1e-5))
-                weight = weight * scale.reshape(-1, 1, 1, 1)
-                bias = (bias - w[norm + '.running_mean']) * scale + w[norm + '.bias']
-        side = weight.shape[2]
-        pad = attrs.pop('pad', side // 2)
-        inputs = [half(weight)] + ([half(bias)] if bias is not None else [])
-        return g.op('Conv', x, *inputs, kernel_shape=[side, side], pads=[pad] * 4, **attrs)
+        weight, bias = w[name + '.weight'], w[name + '.bias']
+        stem, number = name.rsplit('.', 1)
+        norm = f'{stem}.{int(number) + 1}' if number.isdigit() else ''
+        if norm + '.running_var' in w:
+            scale = w[norm + '.weight'] / np.sqrt(w[norm + '.running_var'] + np.float32(1e-5))
+            weight = weight * scale.reshape(-1, 1, 1, 1)
+            bias = (bias - w[norm + '.running_mean']) * scale + w[norm + '.bias']
+        return weight, bias
 
-    def linear(x, weight, bias):
-        """x @ weight + bias; weight is (inputs, outputs)."""
-        q, scale, zero = packed(weight)
-        y = g.op('MatMulNBits', x, q, half(scale), zero, domain='com.microsoft',
-                 K=weight.shape[0], N=weight.shape[1], bits=VIT_BITS, block_size=32, accuracy_level=0)
-        return g.op('Add', y, half(bias))
+    for k in (0, 3, 7, 10, 14, 17, 20, 23, 27, 30, 33, 36):
+        s.dense(f'desc.enc{k}', *read(f'_descriptor.encoder.vgg.layers.{k}'))
 
-    def lin(x, name):
-        return linear(x, w[name + '.weight'].T, w[name + '.bias'])
-
-    def resized(x, channels, side):
-        return g.op('Resize', x, '', '', np.array([1, channels, side, side], np.int64), mode='linear',
-                    coordinate_transformation_mode='half_pixel', nearest_mode='floor')
-
-    # VGG-19: the maps before each of its first four pools, at 1/1, 1/2, 1/4 and 1/8.
-    vgg, x = [], 'image'
-    for stage in ((0, 3), (7, 10), (14, 17, 20, 23), (27, 30, 33, 36)):
-        if vgg:
-            x = g.op('MaxPool', x, kernel_shape=[2, 2], strides=[2, 2])
-        for k in stage:
-            x = g.op('Relu', conv(x, f'_descriptor.encoder.vgg.layers.{k}'))
-        vgg.append(x)
-
-    # DINOv2: 56 x 56 patches and a class token.
     vit = '_descriptor.encoder.frozen_dinov2.dinov2_vitl14.'
     position = w[vit + 'pos_embed'][0]
     side = int(np.sqrt(len(position) - 1))
-    # ONNX Runtime computes this once, when it loads the network: the original embedding is smaller.
     resize = cubic_matrix(side, VIT_GRID).astype(np.float32)
-    grid = g.op('Reshape', g.cast(g.const(half(position[1:])), T.FLOAT), np.array([side, -1], np.int64))
-    grid = g.op('Reshape', g.op('MatMul', resize, grid), np.array([VIT_GRID, side, VIT_WIDTH], np.int64))
-    grid = g.op('Reshape', g.op('MatMul', resize, grid), np.array([1, -1, VIT_WIDTH], np.int64))
-    start = half((w[vit + 'cls_token'][0] + position[:1])[None].astype(np.float32))
-    x = resized('image', 3, 14 * VIT_GRID)
-    x = conv(x, '', w[vit + 'patch_embed.proj.weight'], w[vit + 'patch_embed.proj.bias'], strides=[14, 14], pad=0)
-    x = g.op('Transpose', g.op('Reshape', x, np.array([1, VIT_WIDTH, -1], np.int64)), perm=[0, 2, 1])
-    x = g.op('Add', x, g.cast(grid, T.FLOAT16))
-    x = g.op('Concat', start, x, axis=1)
-
-    def norm(x, name):
-        return g.op('LayerNormalization', x, half(w[name + '.weight']), half(w[name + '.bias']), axis=-1, epsilon=1e-6)
-
+    patches = np.einsum('yj,xi,jic->yxc', resize, resize, half(position[1:]).astype(np.float32).reshape(side, side, -1), optimize=True)
+    s.add('vit.position', half(patches.reshape(VIT_GRID ** 2, -1)))
+    s.add('vit.class', half(w[vit + 'cls_token'][0] + position[:1]))
+    weight = w[vit + 'patch_embed.proj.weight']
+    s.dense('vit.patch', weight.reshape(len(weight), -1), w[vit + 'patch_embed.proj.bias'])  # channel, row, column
     for layer in range(VIT_LAYERS):
-        name = f'{vit}blocks.{layer}.'
-        h = norm(x, name + 'norm1')
-        qkv, shift = w[name + 'attn.qkv.weight'].T, w[name + 'attn.qkv.bias']
-        q, k, v = [linear(h, qkv[:, s], shift[s]) for s in (slice(i * VIT_WIDTH, (i + 1) * VIT_WIDTH) for i in range(3))]
-        h = g.op('MultiHeadAttention', q, k, v, domain='com.microsoft', num_heads=VIT_HEADS)
-        # The layer scales stay apart: multiplied into the weights they leave the range of FP16.
-        h = g.op('Mul', lin(h, name + 'attn.proj'), half(w[name + 'ls1.gamma']))
-        x = g.op('Add', x, h)
-        h = g.op('Gelu', lin(norm(x, name + 'norm2'), name + 'mlp.fc1'), domain='com.microsoft')
-        x = g.op('Add', x, g.op('Mul', lin(h, name + 'mlp.fc2'), half(w[name + 'ls2.gamma'])))
-    x = g.op('Slice', norm(x, vit + 'norm'), np.array([1], np.int64), np.array([1 + VIT_GRID ** 2], np.int64), np.array([1], np.int64))
-    x = g.op('Reshape', g.op('Transpose', x, perm=[0, 2, 1]), np.array([1, VIT_WIDTH, VIT_GRID, VIT_GRID], np.int64))
-    x = resized(x, VIT_WIDTH, PATCHES)
+        p = f'{vit}blocks.{layer}.'
+        for k in ('norm1', 'norm2'):
+            s.vector(f'vit.{layer}.{k}.s', w[p + k + '.weight'])
+            s.vector(f'vit.{layer}.{k}.b', w[p + k + '.bias'])
+        for k, n in (('attn.qkv', 'qkv'), ('attn.proj', 'proj'), ('mlp.fc1', 'fc1'), ('mlp.fc2', 'fc2')):
+            s.packed(f'vit.{layer}.{n}', w[p + k + '.weight'].T, w[p + k + '.bias'])
+        s.vector(f'vit.{layer}.ls1', w[p + 'ls1.gamma'])
+        s.vector(f'vit.{layer}.ls2', w[p + 'ls2.gamma'])
+    s.vector('vit.norm.s', w[vit + 'norm.weight'])
+    s.vector('vit.norm.b', w[vit + 'norm.bias'])
 
-    # The decoder goes from coarse to fine: each stage adds to the descriptors and passes on context.
-    def part(x, first, last):
-        return g.op('Slice', x, *[np.array([v], np.int64) for v in (first, last, 1)])
-
-    total = None
-    for stride, below in ((14, None), (8, vgg[3]), (4, vgg[2]), (2, vgg[1]), (1, vgg[0])):
+    D = DESCRIPTOR
+    shift = 0
+    for stride, joined in ((14, 0), (8, 512), (4, 256), (2, 128), (1, 64)):
         name = f'_descriptor.decoder.layers.{stride}.'
-        if below is None:
-            y = conv(x, name + 'block1.0')
-        else:  # conv1x1(concat(a, b)) = conv(a) + conv(b): the concat would be the largest tensor
-            first = w[name + 'block1.0.weight'].shape[1] - context
-            scale = w[name + 'block1.1.weight'] / np.sqrt(w[name + 'block1.1.running_var'] + np.float32(1e-5))
-            weight = w[name + 'block1.0.weight'] * scale.reshape(-1, 1, 1, 1)
-            bias = (w[name + 'block1.0.bias'] - w[name + 'block1.1.running_mean']) * scale + w[name + 'block1.1.bias']
-            y = g.op('Add', conv(below, '', weight[:, :first]), conv(x, '', weight[:, first:], bias))
-        y = first_map = conv(g.op('Relu', y), name + 'block1.3')
-        for block in range(5):
-            y = conv(y, f'{name}hidden_blocks.{block}.0', group=w[name + 'block1.3.bias'].size)
-            y = conv(g.op('Relu', y), f'{name}hidden_blocks.{block}.3')
-        y = g.op('Div', g.op('Add', y, first_map), np.array(1.4, np.float16))
-        if stride == 1:
-            break
-        context = w[name + 'out_conv.bias'].size - DESCRIPTOR
-        if stride == 2:  # only its context: its descriptors are computed at the keypoints
-            middle = y
-            weight, bias = (w[f'{name}out_conv.{k}'][DESCRIPTOR:] for k in ('weight', 'bias'))
-            x = resized(conv(y, '', weight, bias), context, FULL)
-            continue
-        y = conv(y, name + 'out_conv')
-        found = part(y, 0, DESCRIPTOR)
-        total = found if total is None else g.op('Add', total, found)
-        x = part(y, DESCRIPTOR, DESCRIPTOR + context)
-        below_side = {14: 98, 8: QUARTER, 4: HALF}[stride]
-        if stride > 4:
-            total = resized(total, DESCRIPTOR, below_side)
-        x = resized(x, context, below_side)
-
-    def sample(x, channels, cells, name, taps):  # sum of `taps` weighted cells per keypoint -> (channels, K)
-        flat = g.op('Reshape', x, np.array([channels, cells], np.int64))
-        got = g.op('Gather', flat, f'{name}_index', axis=1)
-        got = g.op('Mul', got, g.cast(f'{name}_weight', T.FLOAT16))
-        return g.op('ReduceSum', g.op('Reshape', got, np.array([channels, -1, taps], np.int64)), np.array([2], np.int64), keepdims=0)
-
-    coarse = sample(total, DESCRIPTOR, QUARTER * QUARTER, 'coarse', 9)
-    shift, dense = 0, coarse
-    for stride, cells in ((2, sample(middle, 64, HALF * HALF, 'middle', 9)), (1, sample(y, 32, FULL * FULL, 'fine', 4))):
-        weight, bias = (w[f'_descriptor.decoder.layers.{stride}.out_conv.{k}'][:DESCRIPTOR] for k in ('weight', 'bias'))
-        dense = g.op('Add', dense, g.op('MatMul', half(weight[:, :, 0, 0]), cells))
-        shift = shift + bias
-    # The biases are sampled too: they fade where a keypoint's taps leave the image.
-    dense = g.op('Add', dense, g.op('Mul', half(shift.reshape(DESCRIPTOR, 1)), g.cast('inside', T.FLOAT16)))
-    out = g.op('Transpose', dense, perm=[1, 0])
-    g.cast(out, T.FLOAT, out='descriptors')
-    return g.model('loma_descriptor', [
-        ('image', T.FLOAT16, [1, 3, FULL, FULL]),
-        ('fine_index', T.INT32, ['fine_taps']), ('fine_weight', T.FLOAT, ['fine_taps']),
-        ('middle_index', T.INT32, ['middle_taps']), ('middle_weight', T.FLOAT, ['middle_taps']),
-        ('coarse_index', T.INT32, ['coarse_taps']), ('coarse_weight', T.FLOAT, ['coarse_taps']),
-        ('inside', T.FLOAT, [1, 'count']),
-    ], [('descriptors', T.FLOAT, ['count', DESCRIPTOR])])
+        stage(s, f'desc.{stride}', lambda k: read(name + k), 5, joined)
+        weight, bias = w[name + 'out_conv.weight'], w[name + 'out_conv.bias']
+        if stride > 2:
+            s.dense(f'desc.{stride}.found', weight[:D], bias[:D])
+        else:  # applied at the keypoints
+            s.dense(f'desc.{stride}.found', weight[:D])
+            shift = shift + bias[:D]
+        if stride > 1:
+            s.dense(f'desc.{stride}.context', weight[D:], bias[D:])
+    s.vector('desc.shift', shift)
 
 
 def matcher(w):
@@ -433,38 +352,13 @@ def matcher(w):
     return g.model('loma_matcher', inputs, [('score0', T.FLOAT, ['batch', 'n0']), ('best0', T.INT32, ['batch', 'n0']), ('best1', T.INT32, ['batch', 'n1'])])
 
 
-def write(out, name, model):
-    """The network's files, named by their hash, and their entry in the manifest.
-
-    A network larger than PART_SIZE keeps its large weights in files of their own (ONNX external
-    data), because GitHub takes no file over 100 MB. ONNX Runtime also loads those with less memory.
-    """
-    def save(data, suffix):
-        digest = hashlib.sha256(data).hexdigest()
-        file = f'loma_{name}.{digest[:12]}.{suffix}'
-        (out / file).write_bytes(data)
-        return {'file': file, 'bytes': len(data), 'sha256': digest}
-
-    for old in out.glob(f'loma_{name}.*'):
-        old.unlink()
-    weights = []
-    if model.ByteSize() > PART_SIZE:
-        large = [i for i in model.graph.initializer if len(i.raw_data) >= 1 << 16]
-        while large:
-            data, held = bytearray(), []
-            while large and len(data) + len(large[0].raw_data) <= PART_SIZE:
-                tensor = large.pop(0)
-                held.append((tensor, len(data), len(tensor.raw_data)))
-                data += tensor.raw_data + bytes(-len(tensor.raw_data) % 16)
-            entry = save(data, 'bin')
-            for tensor, offset, length in held:
-                tensor.ClearField('raw_data')
-                tensor.data_location = T.EXTERNAL
-                for key, value in (('location', entry['file']), ('offset', offset), ('length', length)):
-                    tensor.external_data.add(key=key, value=str(value))
-            weights.append(entry)
-    entry = save(model.SerializeToString(deterministic=True), 'onnx')
-    return {**entry, 'weights': weights} if weights else entry
+def write(out, name, suffix, data):
+    """A file named by its hash, and its entry in the manifest."""
+    digest = hashlib.sha256(data).hexdigest()
+    file = f'{name}.{digest[:12]}.{suffix}'
+    (out / file).write_bytes(data)
+    print(f'{file}: {len(data) / 1e6:.1f} MB', flush=True)
+    return {'file': file, 'bytes': len(data), 'sha256': digest}
 
 
 def main():
@@ -473,19 +367,21 @@ def main():
     p.add_argument('out', type=Path)
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    weights = checkpoint(checked(a.models, 'commercial_loma_B.pt'))
-    built = {
-        'detector': lambda: detector(onnx.load(checked(a.models, 'loma_detector.onnx'))),
-        'descriptor': lambda: descriptor(weights),
-        'matcher': lambda: matcher(weights),
+    for old in a.out.glob('loma_*'):
+        old.unlink()
+    tensors = checkpoint(checked(a.models, 'commercial_loma_B.pt'))
+    weights = Weights()
+    detector(weights, onnx.load(checked(a.models, 'loma_detector.onnx')))
+    descriptor(weights, tensors)
+    manifest = {
+        'network': {
+            'grid': VIT_GRID,
+            'parts': [write(a.out, 'loma_network', 'bin', part) for part in weights.parts],
+            'index': weights.index,
+        },
+        'matcher': write(a.out, 'loma_matcher', 'onnx', matcher(tensors).SerializeToString(deterministic=True)),
     }
-    manifest = {}
-    for name, build in built.items():
-        model = build()
-        manifest[name] = write(a.out, name, model)
-        files = [manifest[name], *manifest[name].get('weights', [])]
-        print(f'{name}: {sum(f["bytes"] for f in files) / 1e6:.1f} MB in {len(files)} file(s), {len(model.graph.node)} nodes', flush=True)
-    (a.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    (a.out / 'manifest.json').write_text(json.dumps(manifest) + '\n')
 
 
 if __name__ == '__main__':

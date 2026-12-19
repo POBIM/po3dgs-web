@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decodeKeypoints } from "./keypoints";
 import { mutualMatches, normalizedKeypoints } from "./matches";
-import { DETECTOR_NORMALIZATION, detectorSize, halfBits, halfPlanes, resizeRgb } from "./preprocess";
+import { DETECTOR_NORMALIZATION, detectorSize, halfBits, halfPlanes, resizeRgba } from "./preprocess";
+import { KERNEL_POINTS, toPixels, toPoints } from "./shaders";
 import { descriptorTaps } from "./taps";
 
 const near = (actual: number, expected: number, tolerance: number) =>
@@ -24,9 +25,9 @@ test("detector size keeps the shape and never enlarges", () => {
 
 test("resize samples at pixel centres and rounds to bytes", () => {
   const image = { width: 4, height: 1, data: Uint8Array.from([0, 9, 9, 255, 10, 9, 9, 255, 21, 9, 9, 255, 30, 9, 9, 255]) };
-  const half = resizeRgb(image, 4, 2, 1);
-  assert.deepEqual([...half.data], [5, 9, 9, 26, 9, 9]); // (0+10)/2, (21+30)/2 = 25.5 -> 26
-  assert.deepEqual([...resizeRgb(image, 4, 4, 1).data], [0, 9, 9, 10, 9, 9, 21, 9, 9, 30, 9, 9]);
+  const half = resizeRgba(image, 2, 1);
+  assert.deepEqual([...half.data], [5, 9, 9, 255, 26, 9, 9, 255]); // (0+10)/2, (21+30)/2 = 25.5 -> 26
+  assert.deepEqual(resizeRgba(image, 4, 1).data, image.data);
 });
 
 test("FP16 bits round to the nearest value", () => {
@@ -111,4 +112,22 @@ test("matches are mutual and reach the threshold", () => {
 test("matcher keypoints span -1..1 over the photo", () => {
   const features = { width: 200, height: 100, count: 2, keypoints: Float32Array.from([0, 0, 150, 50]), scores: new Float32Array(2), descriptors: new Float32Array(256), rgb: new Uint8Array(6) };
   assert.deepEqual([...normalizedKeypoints(features)], [-1, -1, 0.5, 0]);
+});
+
+/** Six values at the points from six pixels, as the shader has them, and four pixels back. */
+test("the Winograd shaders' numbers are a 3x3 convolution", () => {
+  const run = (code: string, names: Record<string, number>) => {
+    for (const [, name, value] of code.replaceAll("h", "").matchAll(/(?:let )?(\w+) = ([^;]+);/g)) {
+      names[name] = new Function(...Object.keys(names), `return ${value}`)(...Object.values(names)) as number;
+    }
+    return names;
+  };
+  const pixels = [0.3, -1.2, 2.5, 0.7, -0.4, 1.9];
+  const kernel = [0.25, -0.6, 1.1];
+  const of = (name: string, values: number[]) => Object.fromEntries(values.map((v, k) => [`${name}${k}`, v]));
+  const names = (name: string, n: number) => Array.from({ length: n }, (_, k) => `${name}${k}`);
+  const points = run(toPoints(names("p", 6), names("q", 6)), of("p", pixels));
+  const products = KERNEL_POINTS.map((row, k) => points[`q${k}`] * row.reduce((sum, v, j) => sum + v * kernel[j], 0));
+  const out = run(toPixels(names("p", 6), names("q", 4)), of("p", products));
+  for (let k = 0; k < 4; k++) near(out[`q${k}`], kernel.reduce((sum, v, j) => sum + v * pixels[k + j], 0), 1e-6);
 });
