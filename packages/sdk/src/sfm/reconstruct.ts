@@ -307,7 +307,7 @@ export async function reconstruct(
             events?.pair(session, a, b, "completion");
             added(++done, pairs.length / 2);
           },
-          fisheye !== undefined
+          lens
         );
         session.complete();
       } catch (err) {

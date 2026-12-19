@@ -234,8 +234,8 @@ export async function matchWithCameras(
   /** Verified matches from `PomapSession.completionAnchors`, or none. */
   anchors: (a: number, b: number) => Float32Array,
   onMatches: (a: number, b: number, matches: Uint32Array, distances: Float32Array, near: boolean) => void,
-  /** The photos are from a fisheye lens. */
-  fisheye = false
+  /** What the photos are, unless they are from an ordinary camera. */
+  lens?: "fisheye" | "panorama"
 ): Promise<void> {
   const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
   if (!adapter) throw new Error("WebGPU found no usable GPU.");
@@ -252,10 +252,12 @@ export async function matchWithCameras(
     const module = device.createShaderModule({ code: SHADER });
     const pipeline = (entryPoint: string, constants: Record<string, number> = {}) =>
       device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint, constants } });
+    const WIDE = Number(lens === "fisheye");
     const [line, near, predict] = await Promise.all([
-      pipeline("main"),
-      pipeline("main", { NEAR: 1, WIDE: Number(fisheye), FARTHEST: 0.7, RATIO: 0.86 }), // cosine 0.65
-      pipeline("predict", { WIDE: Number(fisheye) }),
+      // Panoramas have no near matches to bring the rest, so more is let through: up to cosine 0.8.
+      pipeline("main", lens === "panorama" ? { FARTHEST: 0.4 } : {}),
+      pipeline("main", { NEAR: 1, WIDE, FARTHEST: 0.7, RATIO: 0.86 }), // cosine 0.65
+      pipeline("predict", { WIDE }),
     ]);
 
     const residents = new Map<number, Resident>();
