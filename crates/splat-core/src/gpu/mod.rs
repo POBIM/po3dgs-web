@@ -19,6 +19,20 @@
 
 #![allow(clippy::should_implement_trait)]
 
+/// `launch_kernel!(kernel, [generics], arguments)`: launches a kernel with every index kept in
+/// bounds exactly once. CubeCL's checked mode clamps each index to the length of its buffer, and
+/// so does every browser for shaders of a page: there the second clamp only costs time.
+macro_rules! launch_kernel {
+    ($($path:ident)::+, [$($g:ty)?], $($args:tt)*) => {{
+        #[cfg(not(target_family = "wasm"))]
+        { $($path)::+::launch $(::<$g>)? ($($args)*) }
+        // SAFETY: WebGPU shaders cannot reach outside their buffers, and no kernel loops forever.
+        #[cfg(target_family = "wasm")]
+        unsafe { $($path)::+::launch_unchecked $(::<$g>)? ($($args)*) }
+    }};
+}
+pub(crate) use launch_kernel;
+
 mod host;
 #[cfg(test)]
 pub mod test_helpers;

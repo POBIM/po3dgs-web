@@ -24,6 +24,9 @@ pub struct View {
     pub has_sky: bool,
     pub l1_norm: f32,
     pub ssim_norm: f32,
+    /// Neighbouring pixels (right and below) that are both kept with their whole window:
+    /// the pairs the detail loss compares. Every pair of the image when it is not masked.
+    pub pairs: f32,
     /// Set on a training patch: its place in the full view.
     pub patch: Option<PatchOrigin>,
 }
@@ -43,6 +46,20 @@ pub struct Dataset {
     pub observations: Observations,
 }
 
+/// Neighbouring pixels of a packed `width`-wide image (right and below) whose alphas are both
+/// 255; see [`View::pairs`].
+pub(crate) fn kept_pairs(pixels: &[i32], width: usize) -> f32 {
+    let kept = |p: i32| (p as u32) >> 24 == 255;
+    let mut pairs = 0u64;
+    for (y, row) in pixels.chunks_exact(width).enumerate() {
+        pairs += row.windows(2).filter(|p| kept(p[0]) && kept(p[1])).count() as u64;
+        if let Some(below) = pixels.get((y + 1) * width..(y + 2) * width) {
+            pairs += row.iter().zip(below).filter(|(a, b)| kept(**a) && kept(**b)).count() as u64;
+        }
+    }
+    pairs as f32
+}
+
 impl View {
     /// A resident view from packed RGBA pixels whose alpha is a [`super::mask::window_mask`]
     /// (255 everywhere without a mask).
@@ -57,6 +74,7 @@ impl View {
             has_sky |= a == super::mask::MASK_SKY;
         }
         anyhow::ensure!(valid_l1 > 0, "{name} has no kept pixels");
+        let pairs = kept_pairs(&pixels, width as usize);
         let data = TensorData::new(pixels, [height as usize, width as usize]);
         Ok(Self {
             name,
@@ -69,6 +87,7 @@ impl View {
             has_sky: masked && has_sky,
             l1_norm: area as f32 / valid_l1 as f32,
             ssim_norm: if valid_ssim == 0 { 0. } else { area as f32 / valid_ssim as f32 },
+            pairs,
             patch: None,
         })
     }
@@ -124,6 +143,7 @@ impl View {
             camera: self.camera.patch(full, offset, size),
             width,
             height,
+            pairs: kept_pairs(&pixels, w),
             packed: TensorData::new(pixels, [h, w]),
             // SSIM-border pixels (kept, alpha 128..254) can lie in a patch whose ignored
             // pixels lie just outside it: still masked.

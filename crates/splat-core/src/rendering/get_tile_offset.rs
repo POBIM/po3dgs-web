@@ -9,7 +9,7 @@ use burn::cubecl::prelude::*;
 #[doc(hidden)]
 pub const CHECKS_PER_ITER: u32 = 8;
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn get_tile_offsets(
     counts: &Tensor<u32>,
     num_tiles: u32,

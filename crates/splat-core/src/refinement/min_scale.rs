@@ -27,7 +27,7 @@ mod kernels {
     use burn::cubecl;
     use burn::cubecl::{cube, prelude::*};
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn min_scale_floor(
         means: &Tensor<f32>,
         cameras: &Tensor<f32>,
@@ -94,7 +94,7 @@ impl MinScaleOps for CubeBackend {
         let rows = means.shape().as_slice()[0];
         let out = crate::gpu::create_tensor([rows], &means.device, DType::F32);
         let cube_dim = CubeDim::new_1d(256);
-        kernels::min_scale_floor::launch(
+        crate::gpu::launch_kernel!(kernels::min_scale_floor, [],
             &means.client,
             calculate_cube_count_elemwise(&means.client, rows, cube_dim),
             cube_dim,

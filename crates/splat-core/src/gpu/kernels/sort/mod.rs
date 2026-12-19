@@ -82,7 +82,7 @@ pub fn radix_argsort_counted(
     for pass in 0..sorting_bits.div_ceil(4) {
         let count_buf = create_tensor([(max_needed_wgs as usize) * 16], &device, DType::I32);
 
-        kernels::sort_count_kernel::launch(
+        crate::gpu::launch_kernel!(kernels::sort_count_kernel, [],
             &client,
             num_wgs.clone(),
             cube_dim,
@@ -102,7 +102,7 @@ pub fn radix_argsort_counted(
             let reduced_buf_size = max_chunks * BLOCK_SIZE;
             let reduced_buf = create_tensor([reduced_buf_size as usize], &device, DType::I32);
 
-            kernels::sort_reduce_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::sort_reduce_kernel, [],
                 &client,
                 num_reduce_wgs.clone(),
                 cube_dim,
@@ -110,7 +110,7 @@ pub fn radix_argsort_counted(
                 count_buf.clone().into_tensor_arg(),
                 reduced_buf.clone().into_tensor_arg(),
             );
-            kernels::sort_scan_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::sort_scan_kernel, [],
                 &client,
                 CubeCount::Static(1, 1, 1),
                 cube_dim,
@@ -119,7 +119,7 @@ pub fn radix_argsort_counted(
                 max_chunks,
             );
 
-            kernels::sort_scan_add_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::sort_scan_add_kernel, [],
                 &client,
                 num_reduce_wgs.clone(),
                 cube_dim,
@@ -132,7 +132,7 @@ pub fn radix_argsort_counted(
         let output_keys = create_tensor([max_n as usize], &device, cur_keys.dtype());
         let output_values = create_tensor([max_n as usize], &device, cur_vals.dtype());
 
-        kernels::sort_scatter_kernel::launch(
+        crate::gpu::launch_kernel!(kernels::sort_scatter_kernel, [],
             &client,
             num_wgs.clone(),
             cube_dim,

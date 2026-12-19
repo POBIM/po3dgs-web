@@ -141,7 +141,7 @@ impl SplatOps for CubeBackend {
             let cube_dim = CubeDim::new_1d(kernels::project_forward::WG_SIZE);
 
             if total_splats > 0 {
-                kernels::project_forward::project_forward_kernel::launch(
+                crate::gpu::launch_kernel!(kernels::project_forward::project_forward_kernel, [],
                     &client,
                     calculate_cube_count_elemwise(&client, total_splats, cube_dim),
                     cube_dim,
@@ -229,7 +229,7 @@ impl SplatOps for CubeBackend {
             let counts = create_tensor([4], &device, DType::U32);
             let visible_n = create_tensor([1], &device, DType::U32);
             let intersections_n = create_tensor([1], &device, DType::U32);
-            kernels::count_guards::clamp_counts_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::count_guards::clamp_counts_kernel, [],
                 &client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(1),
@@ -293,7 +293,7 @@ impl SplatOps for CubeBackend {
         let compact_counts = create_tensor([num_visible_sz], &device, DType::U32);
         {
             let cube_dim = CubeDim::new_1d(kernels::count_guards::WG_SIZE);
-            kernels::count_guards::finalize_visible_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::count_guards::finalize_visible_kernel, [],
                 &client,
                 calculate_cube_count_elemwise(&client, num_visible_sz, cube_dim),
                 cube_dim,
@@ -317,7 +317,7 @@ impl SplatOps for CubeBackend {
             // real count on the device.
             let uniforms = project_uniforms.to_launch_object();
             let cube_dim = CubeDim::new_1d(kernels::project_visible::WG_SIZE);
-            kernels::project_visible::project_visible_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::project_visible::project_visible_kernel, [],
                 &client,
                 calculate_cube_count_elemwise(&client, num_visible_sz, cube_dim),
                 cube_dim,
@@ -344,7 +344,7 @@ impl SplatOps for CubeBackend {
         let compact_gid_from_isect = create_tensor([buffer_size], &device, DType::U32);
         tracing::trace_span!("MapGaussiansToIntersect").in_scope(|| {
             let cube_dim = CubeDim::new_1d(kernels::map_gaussians::WG_SIZE);
-            kernels::map_gaussians::map_gaussians_to_intersect_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::map_gaussians::map_gaussians_to_intersect_kernel, [],
                 &client,
                 calculate_cube_count_elemwise(&client, num_visible_sz, cube_dim),
                 cube_dim,
@@ -373,7 +373,7 @@ impl SplatOps for CubeBackend {
             IntDType::U32,
         );
         tracing::trace_span!("GetTileOffsets").in_scope(|| {
-            get_tile_offsets::launch(
+            crate::gpu::launch_kernel!(get_tile_offsets, [],
                 &client,
                 calculate_cube_count_elemwise(
                     &client,
@@ -436,7 +436,7 @@ impl SplatOps for CubeBackend {
             );
             // One cube per tile, one thread per pixel in it.
             let cube_dim = CubeDim::new_1d(shaders::helpers::TILE_SIZE);
-            kernels::rasterize::rasterize_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::rasterize::rasterize_kernel, [],
                 &client,
                 calculate_cube_count_elemwise(
                     &client,
@@ -482,7 +482,7 @@ impl SplatOps for CubeBackend {
             let opacities = create_tensor([total_splats], &device, DType::F32);
             let max_radius = create_tensor([total_splats], &device, DType::F32);
             let cube_dim = CubeDim::new_1d(kernels::count_guards::WG_SIZE);
-            kernels::count_guards::unpack_splat_out_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::count_guards::unpack_splat_out_kernel, [],
                 &client,
                 calculate_cube_count_elemwise(&client, total_splats, cube_dim),
                 cube_dim,

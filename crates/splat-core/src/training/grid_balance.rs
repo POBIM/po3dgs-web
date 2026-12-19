@@ -7,11 +7,8 @@
 //!    redistributing budget to blurry buildings/surfaces and prioritizing the low-distortion
 //!    image center during early growth.
 
-use burn::tensor::{
-    Device, Tensor, TensorData,
-    module::{adaptive_avg_pool2d, interpolate},
-    ops::{InterpolateMode, InterpolateOptions},
-};
+use super::grid_gpu::{self, CellRules};
+use burn::tensor::{Device, Tensor};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -58,6 +55,17 @@ const LOSS_TILE_SIZE: usize = 16;
 const VIEW_SCORE_TRIM_TOP: f32 = 0.15;
 /// EMA smoothing factor for cell error and error-drop tracking.
 const EMA_ALPHA: f32 = 0.30;
+
+/// The constants above as the kernel that weighs the cells takes them.
+const CELL_RULES: CellRules = CellRules {
+    min_valid: MIN_CELL_VALID_FRAC,
+    soft_cap: SOFT_CAP_RATIO,
+    solved_ratio: SOLVED_MEAN_RATIO,
+    solved_err: (SOLVED_ERR_MIN, SOLVED_ERR_MAX),
+    solved_min_weight: SOLVED_MIN_WEIGHT,
+    weight: (MIN_CELL_WEIGHT, MAX_CELL_WEIGHT),
+    loss_weight: (LOSS_MIN_WEIGHT, LOSS_MAX_WEIGHT),
+};
 
 /// Per-view 16×16 cell history (lightweight CPU state: ~2 KB per view).
 #[derive(Clone)]
@@ -310,93 +318,26 @@ impl GridBalance {
             1.0
         };
 
-        // 1. Reduce kept pixel error and valid mask into [1, 2, 16, 16] on GPU.
-        let valid_px = error_map.clone().greater_equal_elem(0.0).float();
-        let pos_err = error_map.clone().clamp_min(0.0);
-        let stacked = Tensor::stack::<3>(vec![pos_err, valid_px.clone()], 0).unsqueeze_dim::<4>(0);
-        let pooled = adaptive_avg_pool2d(stacked, [GRID_N, GRID_N]);
-        let cell_err_sum = pooled.clone().slice([0..1, 0..1, 0..GRID_N, 0..GRID_N]);
-        let cell_valid_frac = pooled.slice([0..1, 1..2, 0..GRID_N, 0..GRID_N]);
-        let cell_valid = cell_valid_frac
-            .clone()
-            .greater_elem(MIN_CELL_VALID_FRAC)
-            .float();
-        let cell_err = (cell_err_sum / cell_valid_frac.clone().clamp_min(1e-4)) * cell_valid.clone();
+        // 1. Mean kept error and kept share of every cell.
+        let cells = grid_gpu::cells(error_map.clone());
 
-        // Pack [cell_err(256), cell_valid_frac(256)] for batched non-blocking host update.
-        let sample = view_idx.map(|idx| {
-            let stats = Tensor::cat(
-                vec![
-                    cell_err.clone().reshape([GRID_CELLS]),
-                    cell_valid_frac.reshape([GRID_CELLS]),
-                ],
-                0,
-            );
-            (idx, stats)
-        });
-
-        // 2. Per-cell Soft Cap (anti-foliage monopoly) + Solved-Cell Attenuation on GPU.
-        let valid_count = cell_valid.clone().sum().clamp_min(1.0);
-        let mean_err = (cell_err.clone().sum() / valid_count.clone()).clamp_min(0.04);
-        let e_cap = (mean_err.clone() * SOFT_CAP_RATIO).reshape([1, 1, 1, 1]);
-        // capped / e = 1 / (1 + e / e_cap): smoothly bounds extreme cells without dividing by e.
-        let w_cap = (cell_err.clone() / e_cap + 1.0).recip();
-
-        let e_good = (mean_err * SOLVED_MEAN_RATIO)
-            .clamp(SOLVED_ERR_MIN, SOLVED_ERR_MAX)
-            .reshape([1, 1, 1, 1]);
-        let t_solved = (cell_err / e_good).clamp(0.0, 1.0);
-        let w_solved =
-            t_solved.clone() * t_solved * (1.0 - SOLVED_MIN_WEIGHT) + SOLVED_MIN_WEIGHT;
-
-        // 3. Upload 256-float CPU prior (Center-First Radial × Stagnant-Noise Dampening).
-        let prior_host = self.prior_weights(view_idx, progress);
-        let w_prior = Tensor::<4>::from_data(
-            TensorData::new(prior_host.to_vec(), [1, 1, GRID_N, GRID_N]),
-            &device,
-        );
-
-        // 4. Normalize valid cell weights to mean ~1.0 so freed budget redistributes to blurry cells
-        //    while preserving V8 `growth_error_threshold` calibration.
-        let w_raw = w_cap * w_solved * w_prior;
-        let mean_w = ((w_raw.clone() * cell_valid.clone()).sum() / valid_count.clone()).clamp_min(0.10);
-        let w_cell = (w_raw / mean_w.reshape([1, 1, 1, 1])).clamp(MIN_CELL_WEIGHT, MAX_CELL_WEIGHT);
-
-        // Phase 2: Gentle bilinear photometric loss tile weights [1, tiles_h * tiles_w],
-        // smoothly fading to 1.0 across the final 25% of growth before polish begins.
+        // 2. Per cell: soft cap (no monopoly for foliage), less for solved cells, the host's
+        //    prior (centre first, stagnant cells dampened), normalized to a mean of ~1 so freed
+        //    budget moves to blurry cells while `growth_error_threshold` keeps its meaning.
+        //    The gentler loss weights fade to 1 across the last 25% of growth, before polish.
+        let prior = Tensor::<1>::from_floats(self.prior_weights(view_idx, progress).as_slice(), &device);
         let loss_strength = LOSS_WEIGHT_STRENGTH * (1.0 - smoothstep(0.75, 1.0, progress));
+        let weights = grid_gpu::weights(cells, prior, loss_strength, CELL_RULES);
+
+        // `[cell_err(256), cell_valid_frac(256)]` for the batched, non-blocking host update.
+        let sample = view_idx.map(|idx| (idx, weights.clone().slice([0..2, 0..GRID_CELLS]).reshape([2 * GRID_CELLS])));
         let tile_loss_weights = (loss_strength > 1e-3).then(|| {
-            let tiles_h = h.div_ceil(LOSS_TILE_SIZE);
-            let tiles_w = w.div_ceil(LOSS_TILE_SIZE);
-            let w_soft_raw = ((w_cell.clone() - 1.0) * loss_strength + 1.0)
-                .clamp(LOSS_MIN_WEIGHT, LOSS_MAX_WEIGHT);
-            let soft_mean = ((w_soft_raw.clone() * cell_valid.clone()).sum() / valid_count)
-                .clamp_min(0.50);
-            let w_soft = (w_soft_raw / soft_mean.reshape([1, 1, 1, 1]))
-                .clamp(LOSS_MIN_WEIGHT, LOSS_MAX_WEIGHT);
-            let w_soft_grid = w_soft * cell_valid.clone() + (cell_valid.clone().neg() + 1.0);
-            interpolate(
-                w_soft_grid,
-                [tiles_h, tiles_w],
-                InterpolateOptions::new(InterpolateMode::Bilinear),
-            )
-            .reshape([1, tiles_h * tiles_w])
+            grid_gpu::tiles(weights.clone(), h.div_ceil(LOSS_TILE_SIZE), w.div_ceil(LOSS_TILE_SIZE))
         });
 
-        // Fill invalid border cells with 1.0 before bilinear upsample to prevent border bleed.
-        let w_grid = w_cell * cell_valid.clone() + (cell_valid.neg() + 1.0);
-        let w_px = interpolate(
-            w_grid,
-            [h, w],
-            InterpolateOptions::new(InterpolateMode::Bilinear),
-        )
-        .reshape([h, w]);
-
-        // Apply weights ONLY to valid pixels; preserve exact -1.0 sentinel on masked/sky pixels.
-        let out = error_map.clone() * w_px * valid_px.clone()
-            + error_map * (valid_px.neg() + 1.0);
+        // 3. Weigh the kept pixels alone: the -1.0 of masked and sky pixels stays exact.
         GridReweightOutput {
-            error_map: out,
+            error_map: grid_gpu::apply(error_map, weights),
             sample,
             tile_loss_weights,
         }
@@ -523,6 +464,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::tensor::TensorData;
 
     #[test]
     fn radial_weights_prioritize_center_early_and_relax_late() {
@@ -684,5 +626,140 @@ mod tests {
             center_ratio > solved_ratio * 2.0,
             "center blurry ({center_ratio:.3}) should get >2x weight ratio of solved ({solved_ratio:.3})"
         );
+    }
+
+    /// The same reweighting from single tensor operations, as the reference of the kernels.
+    fn reference(gb: &GridBalance, view_idx: Option<usize>, error_map: Tensor<2>, progress: f32) -> GridReweightOutput {
+        use burn::tensor::{module::{adaptive_avg_pool2d, interpolate}, ops::{InterpolateMode, InterpolateOptions}};
+        let [h, w] = error_map.dims();
+        let device = error_map.device();
+        // 1. Reduce kept pixel error and valid mask into [1, 2, 16, 16] on GPU.
+        let valid_px = error_map.clone().greater_equal_elem(0.0).float();
+        let pos_err = error_map.clone().clamp_min(0.0);
+        let stacked = Tensor::stack::<3>(vec![pos_err, valid_px.clone()], 0).unsqueeze_dim::<4>(0);
+        let pooled = adaptive_avg_pool2d(stacked, [GRID_N, GRID_N]);
+        let cell_err_sum = pooled.clone().slice([0..1, 0..1, 0..GRID_N, 0..GRID_N]);
+        let cell_valid_frac = pooled.slice([0..1, 1..2, 0..GRID_N, 0..GRID_N]);
+        let cell_valid = cell_valid_frac
+            .clone()
+            .greater_elem(MIN_CELL_VALID_FRAC)
+            .float();
+        let cell_err = (cell_err_sum / cell_valid_frac.clone().clamp_min(1e-4)) * cell_valid.clone();
+
+        // Pack [cell_err(256), cell_valid_frac(256)] for batched non-blocking host update.
+        let sample = view_idx.map(|idx| {
+            let stats = Tensor::cat(
+                vec![
+                    cell_err.clone().reshape([GRID_CELLS]),
+                    cell_valid_frac.reshape([GRID_CELLS]),
+                ],
+                0,
+            );
+            (idx, stats)
+        });
+
+        // 2. Per-cell Soft Cap (anti-foliage monopoly) + Solved-Cell Attenuation on GPU.
+        let valid_count = cell_valid.clone().sum().clamp_min(1.0);
+        let mean_err = (cell_err.clone().sum() / valid_count.clone()).clamp_min(0.04);
+        let e_cap = (mean_err.clone() * SOFT_CAP_RATIO).reshape([1, 1, 1, 1]);
+        // capped / e = 1 / (1 + e / e_cap): smoothly bounds extreme cells without dividing by e.
+        let w_cap = (cell_err.clone() / e_cap + 1.0).recip();
+
+        let e_good = (mean_err * SOLVED_MEAN_RATIO)
+            .clamp(SOLVED_ERR_MIN, SOLVED_ERR_MAX)
+            .reshape([1, 1, 1, 1]);
+        let t_solved = (cell_err / e_good).clamp(0.0, 1.0);
+        let w_solved =
+            t_solved.clone() * t_solved * (1.0 - SOLVED_MIN_WEIGHT) + SOLVED_MIN_WEIGHT;
+
+        // 3. Upload 256-float CPU prior (Center-First Radial × Stagnant-Noise Dampening).
+        let prior_host = gb.prior_weights(view_idx, progress);
+        let w_prior = Tensor::<4>::from_data(
+            TensorData::new(prior_host.to_vec(), [1, 1, GRID_N, GRID_N]),
+            &device,
+        );
+
+        // 4. Normalize valid cell weights to mean ~1.0 so freed budget redistributes to blurry cells
+        //    while preserving V8 `growth_error_threshold` calibration.
+        let w_raw = w_cap * w_solved * w_prior;
+        let mean_w = ((w_raw.clone() * cell_valid.clone()).sum() / valid_count.clone()).clamp_min(0.10);
+        let w_cell = (w_raw / mean_w.reshape([1, 1, 1, 1])).clamp(MIN_CELL_WEIGHT, MAX_CELL_WEIGHT);
+
+        // Phase 2: Gentle bilinear photometric loss tile weights [1, tiles_h * tiles_w],
+        // smoothly fading to 1.0 across the final 25% of growth before polish begins.
+        let loss_strength = LOSS_WEIGHT_STRENGTH * (1.0 - smoothstep(0.75, 1.0, progress));
+        let tile_loss_weights = (loss_strength > 1e-3).then(|| {
+            let tiles_h = h.div_ceil(LOSS_TILE_SIZE);
+            let tiles_w = w.div_ceil(LOSS_TILE_SIZE);
+            let w_soft_raw = ((w_cell.clone() - 1.0) * loss_strength + 1.0)
+                .clamp(LOSS_MIN_WEIGHT, LOSS_MAX_WEIGHT);
+            let soft_mean = ((w_soft_raw.clone() * cell_valid.clone()).sum() / valid_count)
+                .clamp_min(0.50);
+            let w_soft = (w_soft_raw / soft_mean.reshape([1, 1, 1, 1]))
+                .clamp(LOSS_MIN_WEIGHT, LOSS_MAX_WEIGHT);
+            let w_soft_grid = w_soft * cell_valid.clone() + (cell_valid.clone().neg() + 1.0);
+            interpolate(
+                w_soft_grid,
+                [tiles_h, tiles_w],
+                InterpolateOptions::new(InterpolateMode::Bilinear),
+            )
+            .reshape([1, tiles_h * tiles_w])
+        });
+
+        // Fill invalid border cells with 1.0 before bilinear upsample to prevent border bleed.
+        let w_grid = w_cell * cell_valid.clone() + (cell_valid.neg() + 1.0);
+        let w_px = interpolate(
+            w_grid,
+            [h, w],
+            InterpolateOptions::new(InterpolateMode::Bilinear),
+        )
+        .reshape([h, w]);
+
+        // Apply weights ONLY to valid pixels; preserve exact -1.0 sentinel on masked/sky pixels.
+        let out = error_map.clone() * w_px * valid_px.clone()
+            + error_map * (valid_px.neg() + 1.0);
+        GridReweightOutput {
+            error_map: out,
+            sample,
+            tile_loss_weights,
+        }
+    }
+
+    #[tokio::test]
+    async fn kernels_match_the_reference() {
+        let device: Device = crate::gpu::test_helpers::test_device().await.into();
+        let mut gb = GridBalance::new(&["v".into()]);
+        for i in 0..6 {
+            let errs: Vec<f32> = (0..GRID_CELLS).map(|k| 0.1 + (k % 7) as f32 * 0.09 - 0.01 * i as f32).collect();
+            let flat: Vec<f32> = errs.into_iter().chain([1.; GRID_CELLS]).collect();
+            gb.observe_batch(&[0], &flat);
+        }
+        // Sizes the grid divides, sizes it does not, and cells without a kept pixel.
+        for (h, w) in [(64usize, 96usize), (135, 203), (17, 31)] {
+            let raw: Vec<f32> = (0..h * w)
+                .map(|i| {
+                    let (y, x) = (i / w, i % w);
+                    if y * 4 < h && x * 3 < w || (i * 7919) % 11 == 0 { -1. } else { ((i * 2654435761) % 1000) as f32 / 1000. * (x as f32 / w as f32) }
+                })
+                .collect();
+            let map = Tensor::<2>::from_data(burn::tensor::TensorData::new(raw, [h, w]), &device);
+            for step in [300u32, 9000, 15000] {
+                let a = gb.reweight_error_map("v", map.clone(), step, 15000);
+                let b = reference(&gb, Some(0), map.clone(), step as f32 / 15000.);
+                assert_eq!(a.tile_loss_weights.is_some(), b.tile_loss_weights.is_some());
+                let mut pairs = vec![(a.error_map.reshape([h * w]), b.error_map.reshape([h * w])), (a.sample.unwrap().1, b.sample.unwrap().1)];
+                if let (Some(a), Some(b)) = (a.tile_loss_weights, b.tile_loss_weights) {
+                    let n = a.dims()[1];
+                    pairs.push((a.reshape([n]), b.reshape([n])));
+                }
+                for (k, (a, b)) in pairs.into_iter().enumerate() {
+                    let a = a.into_data_async().await.unwrap().try_into_vec::<f32>().unwrap();
+                    let b = b.into_data_async().await.unwrap().try_into_vec::<f32>().unwrap();
+                    for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                        assert!((a - b).abs() <= 2e-5 * b.abs().max(1.), "{h}x{w} step {step} output {k} at {i}: {a} != {b}");
+                    }
+                }
+            }
+        }
     }
 }

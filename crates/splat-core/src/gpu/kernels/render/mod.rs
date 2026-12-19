@@ -12,6 +12,7 @@
     clippy::similar_names
 )]
 
+pub mod batch;
 pub mod camera_model;
 pub mod count_guards;
 pub mod helpers;

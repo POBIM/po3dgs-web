@@ -34,6 +34,7 @@ fn view(w: u32, h: u32, yaw: f32, seed: u64) -> View {
         has_sky: false,
         l1_norm: 1.,
         ssim_norm: 1.,
+        pairs: (2 * w * h - w - h) as f32,
         patch: None,
     }
 }

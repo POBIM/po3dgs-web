@@ -69,6 +69,7 @@ pub fn downscale(view: &View, factor: u32) -> Result<View> {
         camera: view.camera,
         width: nw as u32,
         height: nh as u32,
+        pairs: super::manifest::kept_pairs(&pixels, nw),
         packed: TensorData::new(pixels, [nh, nw]),
         masked: view.masked && valid_l1 < (nw * nh) as u64,
         has_sky: view.masked && has_sky,
@@ -96,6 +97,7 @@ mod tests {
             has_sky: false,
             l1_norm: 1.,
             ssim_norm: 1.,
+            pairs: 0.,
             patch: None,
         };
         let half = downscale(&view, 2).unwrap();
@@ -130,6 +132,7 @@ mod tests {
             has_sky: true,
             l1_norm: 1.,
             ssim_norm: 1.,
+            pairs: 0.,
             patch: None,
         };
         let half = downscale(&view, 2).unwrap();

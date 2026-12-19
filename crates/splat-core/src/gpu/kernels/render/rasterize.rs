@@ -23,10 +23,10 @@ use super::helpers::{
     alpha_cutoff_weight, calc_sigma, map_1d_to_2d,
 };
 use super::types::{RasterizeUniforms, Sym2, Vec3A};
-use crate::gpu::Sym3;
-use super::eval3d::{kb4_ray, RaySplat};
+use super::batch;
+use super::eval3d::kb4_ray;
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_kernel(
     compact_gid_from_isect: &Tensor<u32>,
@@ -47,7 +47,7 @@ pub fn rasterize_kernel(
     #[comptime] eval3d: bool,
     #[comptime] lens: [u32; 9],
 ) {
-    let lanes = comptime![if eval3d {18u32} else {9u32}];
+    let quads = comptime![batch::quads(eval3d)];
     let global_id = ABSOLUTE_POS as u32;
     let (pix_x, pix_y) = map_1d_to_2d(global_id, tile_bw_div);
     let pix_id = pix_x + pix_y * u.img_w;
@@ -63,7 +63,7 @@ pub fn rasterize_kernel(
     // Workgroup-shared splat batch + bookkeeping. The bwd-only `load_gid`
     // gets a comptime-tiny size when `bwd_info=false` so we don't pay
     // 1 KiB of static shared mem on the forward-only variant.
-    let mut local_batch = Shared::new_slice((TILE_SIZE * lanes) as usize);
+    let mut local_batch = Shared::<[batch::Quad]>::new_slice(comptime![(TILE_SIZE * batch::quads(eval3d)) as usize]);
     let mut load_gid =
         Shared::new_slice(comptime![if bwd_info { TILE_SIZE } else { 1u32 }] as usize);
     let num_done_atomic = Shared::<[Atomic<u32>]>::new_slice(1usize);
@@ -113,12 +113,7 @@ pub fn rasterize_kernel(
             compact_gid = compact_gid_from_isect[load_isect_id as usize];
         }
         if local_idx < remaining {
-            let src_base = (compact_gid * lanes) as usize;
-            let dst_base = (local_idx * lanes) as usize;
-            #[unroll]
-            for lane in 0..comptime![if eval3d {18usize} else {9usize}] {
-                local_batch[dst_base + lane] = projected[src_base + lane];
-            }
+            batch::load(&mut local_batch, projected, local_idx, compact_gid, eval3d);
             if comptime![bwd_info] {
                 load_gid[local_idx as usize] = global_from_compact_gid[compact_gid as usize];
             }
@@ -126,28 +121,24 @@ pub fn rasterize_kernel(
         sync_cube();
 
         let was_done = done;
-        let mut t = 0u32;
-        while !done && t < remaining {
-            let dst_base = (t * lanes) as usize;
-            // Read the spatial fields first; defer color loads to the
-            // contributing branch so non-contributing splats don't pay
-            // for the rgb reads.
-            let xy_x = local_batch[dst_base];
-            let xy_y = local_batch[dst_base + 1];
-            let conic = Sym2 {
-                c00: local_batch[dst_base + 2],
-                c01: local_batch[dst_base + 3],
-                c11: local_batch[dst_base + 4],
-            };
-            let color_a = local_batch[dst_base + 5];
+        // A counted loop: browsers guard every other kind against running forever, on each turn.
+        for t in 0u32..remaining {
+            if done {
+                break;
+            }
+            // The spatial vectors first; the colour waits for the contributing branch so
+            // non-contributing splats don't pay for it.
+            let at = (t * quads) as usize;
+            let first = local_batch[at];
+            let second = local_batch[at + 1];
+            let color_a = if comptime![eval3d] { first.extract(3usize) } else { second.extract(1usize) };
             let sigma = if comptime![eval3d] {
-                let rs = RaySplat {
-                    mean: Vec3A::new(local_batch[dst_base+9],local_batch[dst_base+10],local_batch[dst_base+11]),
-                    precision: Sym3 {c00:local_batch[dst_base+12],c01:local_batch[dst_base+13],c02:local_batch[dst_base+14],
-                        c11:local_batch[dst_base+15],c12:local_batch[dst_base+16],c22:local_batch[dst_base+17]},
-                };
+                let rs = batch::ray_splat(first, second, local_batch[at + 2]);
                 rs.sigma(rs.residual(ray))
-            } else { calc_sigma(pixel_coord_x, pixel_coord_y, conic, xy_x, xy_y) };
+            } else {
+                let conic = Sym2 { c00: first.extract(2usize), c01: first.extract(3usize), c11: second.extract(0usize) };
+                calc_sigma(pixel_coord_x, pixel_coord_y, conic, first.extract(0usize), first.extract(1usize))
+            };
             let alpha = if comptime![normalized] {
                 // Display only: match SplatsRender's zero-valued Gaussian edge.
                 let edge = 0.018315639f32; // exp(-4)
@@ -183,9 +174,10 @@ pub fn rasterize_kernel(
                             }
                         }
                     }
-                    pix_r += max(local_batch[dst_base + 6], 0.0f32) * vis;
-                    pix_g += max(local_batch[dst_base + 7], 0.0f32) * vis;
-                    pix_b += max(local_batch[dst_base + 8], 0.0f32) * vis;
+                    let color = local_batch[at + comptime![batch::quads(eval3d) as usize - 1]];
+                    pix_r += max(color.extract(0usize), 0.0f32) * vis;
+                    pix_g += max(color.extract(1usize), 0.0f32) * vis;
+                    pix_b += max(color.extract(2usize), 0.0f32) * vis;
                     t_acc = next_t;
                     last_useful_isect = batch_start + t + 1u32;
                     if comptime![normalized] {
@@ -196,7 +188,6 @@ pub fn rasterize_kernel(
                     }
                 }
             }
-            t += 1u32;
         }
         if !was_done && done {
             Atomic::fetch_add(&num_done_atomic[0], 1u32);

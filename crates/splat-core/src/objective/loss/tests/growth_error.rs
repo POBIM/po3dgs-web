@@ -109,6 +109,7 @@ async fn kernel_matches_reference() {
     let gt = Tensor::<2, Int>::from_data(TensorData::new(packed, [h, w]), &device);
     let pred_t = Tensor::<1>::from_floats(pred.as_slice(), &device).reshape([h, w, 3]);
     let cfg = ImageLossConfig {
+        detail_weight: 0.0,
         window_mask: true,
         l1_weight: 0.8,
         ssim_weight: -0.2,
@@ -131,7 +132,7 @@ async fn edge_weight_emphasizes_gt_edges_without_mask_borders() {
     let (h,w) = (16,16);
     let mut packed: Vec<i32> = (0..h*w).map(|i| if i%w<8 {0xff000000u32 as i32} else {-1}).collect();
     let prediction = Tensor::ones([h,w,3], &d) * 0.25;
-    let cfg = ImageLossConfig {alpha_weight:0.,l1_weight:0.8,ssim_weight:-0.2,composite_bg:None,mask:true,window_mask:true};
+    let cfg = ImageLossConfig {detail_weight:0.,alpha_weight:0.,l1_weight:0.8,ssim_weight:-0.2,composite_bg:None,mask:true,window_mask:true};
     let maps = async |values: Vec<i32>| {
         let gt = Tensor::from_data(TensorData::new(values,[h,w]), &d);
         let read = async |t: Tensor<2>| t.into_data_async().await.unwrap().try_into_vec::<f32>().unwrap();

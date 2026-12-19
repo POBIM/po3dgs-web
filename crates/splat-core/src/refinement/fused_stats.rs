@@ -129,7 +129,7 @@ mod kernels {
     use burn::cubecl;
     use burn::cubecl::{cube, prelude::*};
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn observe_votes_kernel(
         state: &mut Tensor<f32>,
@@ -237,7 +237,7 @@ mod kernels {
 
     // One kernel on the desktop; two here, because WebGPU guarantees browsers only
     // 10 storage buffers per kernel.
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn gather_refine_weight_kernel(
         refine_weight_norm: &mut Tensor<f32>,
@@ -267,7 +267,7 @@ mod kernels {
         }
     }
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn gather_stats_kernel(
         vis_weight: &mut Tensor<f32>,
@@ -347,7 +347,7 @@ impl FusedRefineStatsOps for CubeBackend {
             let count = calculate_cube_count_elemwise(client, n, dim);
             macro_rules! launch_obs {
                 ($stride:expr, $mode:expr) => {
-                    kernels::observe_votes_kernel::launch(
+                    crate::gpu::launch_kernel!(kernels::observe_votes_kernel, [],
                         client,
                         count,
                         dim,
@@ -420,7 +420,7 @@ impl FusedRefineStatsOps for CubeBackend {
             let dim = CubeDim::new_1d(256);
             let count = calculate_cube_count_elemwise(client, n, dim);
             if new_view {
-                kernels::gather_refine_weight_kernel::launch(
+                crate::gpu::launch_kernel!(kernels::gather_refine_weight_kernel, [],
                     client,
                     count.clone(),
                     dim,
@@ -432,7 +432,7 @@ impl FusedRefineStatsOps for CubeBackend {
                     n as u32,
                 );
             }
-            kernels::gather_stats_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::gather_stats_kernel, [],
                 client,
                 count,
                 dim,

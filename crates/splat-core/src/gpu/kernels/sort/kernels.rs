@@ -24,7 +24,7 @@ fn div_ceil(a: u32, b: u32) -> u32 {
     }
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn sort_count_kernel(
     num_keys_arr: &Tensor<u32>,
     src: &Tensor<u32>,
@@ -62,7 +62,7 @@ pub fn sort_count_kernel(
     }
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn sort_reduce_kernel(
     num_keys_arr: &Tensor<u32>,
     counts: &Tensor<u32>,
@@ -96,7 +96,7 @@ pub fn sort_reduce_kernel(
     }
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn sort_scan_kernel(
     num_keys_arr: &Tensor<u32>,
     reduced: &mut Tensor<u32>,
@@ -138,7 +138,7 @@ pub fn sort_scan_kernel(
     }
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn sort_scan_add_kernel(
     num_keys_arr: &Tensor<u32>,
     reduced: &Tensor<u32>,
@@ -188,7 +188,7 @@ pub fn sort_scan_add_kernel(
     }
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn sort_scatter_kernel(
     num_keys_arr: &Tensor<u32>,
     src: &Tensor<u32>,

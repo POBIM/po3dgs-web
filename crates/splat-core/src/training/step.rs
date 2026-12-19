@@ -1,4 +1,4 @@
-use crate::objective::loss::{ImageLossConfig, growth_error_map_with_edges, image_loss, image_loss_partials};
+use crate::objective::loss::{ImageLossConfig, image_loss_partials, image_loss_partials_and_growth, kept_weights};
 use crate::rendering::{Splats, backward::burn_glue::render_splats_with_tiles};
 use crate::{
     dataset::View,
@@ -397,7 +397,9 @@ impl Trainer {
             self.metric_image = Some(prediction.clone().inner());
             self.metric_gt = Some(gt.clone());
         }
+        let eff_grad_w = effective_gradient_loss_weight(self.step_count, &self.config, polishing);
         let loss_cfg = ImageLossConfig {
+            detail_weight: eff_grad_w / (3. * view.pairs).max(1.),
             alpha_weight: if view.has_sky { self.config.sky_alpha_weight } else { 0.0 },
             l1_weight: (1. - self.config.ssim_weight) * view.l1_norm,
             ssim_weight: -self.config.ssim_weight * view.ssim_norm,
@@ -405,69 +407,45 @@ impl Trainer {
             mask: view.masked,
             window_mask: view.masked,
         };
-        // Structural error of the exposure-corrected render; the render
-        // backward weights each splat's blend weight by it.
+        // Structural error of the exposure-corrected render, from the same pass as the loss; the
+        // render backward weights each splat's blend weight by it.
         self.last_grid_sample = None;
         let mut tile_loss_weights: Option<Tensor<2>> = None;
-        let error_map = (crate::training::growth::error_signal_due(&self.config, self.step_count) && !polishing)
-            .then(|| {
-                let raw = growth_error_map_with_edges(
-                    prediction.clone().inner(),
-                    gt.clone(),
-                    loss_cfg,
-                    self.config.growth_edge_weight,
-                );
-                if let Some(gb) = self.grid_balance.as_ref() {
-                    let res = gb.reweight_error_map(
-                        &view.name,
-                        raw,
-                        self.step_count,
-                        self.config.growth_stop_iter,
-                    );
-                    self.last_grid_sample = res.sample;
-                    tile_loss_weights = res.tile_loss_weights;
-                    res.error_map
-                } else {
-                    raw
-                }
-            });
+        let (partials, error_map) = if crate::training::growth::error_signal_due(&self.config, self.step_count) && !polishing {
+            let (partials, raw) =
+                image_loss_partials_and_growth(prediction, gt.clone(), loss_cfg, self.config.growth_edge_weight);
+            let raw = raw.without_autodiff();
+            let map = if let Some(gb) = self.grid_balance.as_ref() {
+                let res = gb.reweight_error_map(&view.name, raw, self.step_count, self.config.growth_stop_iter);
+                self.last_grid_sample = res.sample;
+                tile_loss_weights = res.tile_loss_weights;
+                res.error_map
+            } else {
+                raw
+            };
+            (partials, Some(map))
+        } else {
+            (image_loss_partials(prediction, gt.clone(), loss_cfg), None)
+        };
         // Ray alpha-blending entropy weights: 0 on ignore (0) and empty-sky (64)
         // pixels, eff_entropy_w / valid_l1 on kept scene pixels (packed alpha >= 128).
         let entropy_weights = (eff_entropy_w > 0.0).then(|| {
             let per_pixel = eff_entropy_w * view.l1_norm / ((view.width as f32) * (view.height as f32));
-            if view.masked {
-                gt.clone()
-                    .bitwise_right_shift_scalar(24)
-                    .bitwise_and_scalar(128)
-                    .not_equal_elem(0)
-                    .float()
-                    .mul_scalar(per_pixel)
-            } else {
-                Tensor::<2>::ones([view.height as usize, view.width as usize], &inner)
-                    .mul_scalar(per_pixel)
-            }
+            kept_weights(gt, per_pixel)
         });
-        let eff_grad_w = effective_gradient_loss_weight(self.step_count, &self.config, polishing);
-        let detail_loss = (eff_grad_w > 0.).then(||
-            crate::objective::detail::gradient_loss(prediction.clone(), gt.clone(), view.masked) * eff_grad_w);
-        let mut loss = {
-                if let Some(tw) = tile_loss_weights {
-                    let partials = image_loss_partials(prediction, gt, loss_cfg);
-                    let [planes, tiles] = partials.dims();
-                    let tw_ad = Tensor::from_inner(tw);
-                    if planes == 4 {
-                        // Keep sky-alpha plane (plane 3) unweighted at 1.0.
-                        let ones = Tensor::<2>::ones([1, tiles], &device);
-                        let weights = Tensor::cat(vec![tw_ad.clone(), tw_ad.clone(), tw_ad, ones], 0);
-                        (partials * weights).sum()
-                    } else {
-                        (partials * tw_ad).sum()
-                    }
-                } else {
-                    image_loss(prediction, gt, loss_cfg)
-                }
+        let mut loss = if let Some(tw) = tile_loss_weights {
+            let [planes, tiles] = partials.dims();
+            let tw = if planes > 3 {
+                // The sky alpha and the detail term stay unweighted at 1.0.
+                let ones = Tensor::<2>::ones([planes - 3, tiles], &inner);
+                Tensor::cat(vec![tw.clone(), tw.clone(), tw, ones], 0)
+            } else {
+                tw
+            };
+            (partials * Tensor::from_inner(tw)).sum()
+        } else {
+            partials.sum()
         };
-        if let Some(detail) = detail_loss { loss = loss + detail; }
         if let Some(p) = &correction {
             loss = loss + p.clone().powi_scalar(2).mean() * 0.0001;
         }

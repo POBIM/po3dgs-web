@@ -103,7 +103,7 @@ impl SplatBwdOps for CubeBackend {
             use kernels::rasterize_backwards::{CasAtomicAdd as Cas, HfAtomicAdd as Hf};
             if pixel_bwd {
                 macro_rules! launch_pixel { ($a:ty, $s:expr) => {
-                    rasterize_backwards_pixel_kernel::launch::<$a>(
+                    crate::gpu::launch_kernel!(rasterize_backwards_pixel_kernel, [$a],
                         &client, cube_count, cube_dim,
                         compact_gid_from_isect.into_tensor_arg(),
                         tile_offsets.into_tensor_arg(),
@@ -138,7 +138,7 @@ impl SplatBwdOps for CubeBackend {
             };
             macro_rules! launch_bwd {
                 ($a:ty, $s:expr) => {
-                    rasterize_backwards_kernel::launch::<$a>(
+                    crate::gpu::launch_kernel!(rasterize_backwards_kernel, [$a],
                         &client,
                         cube_count,
                         cube_dim,
@@ -220,7 +220,7 @@ impl SplatBwdOps for CubeBackend {
         let planes = crate::gpu::context::subgroups() && !POSE_WITHOUT_PLANES.load(std::sync::atomic::Ordering::Relaxed);
 
         tracing::trace_span!("ProjectBackwards").in_scope(|| {
-            kernels::project_backwards::project_backwards_kernel::launch(
+            crate::gpu::launch_kernel!(kernels::project_backwards::project_backwards_kernel, [],
                 &client,
                 calculate_cube_count_elemwise(&client, rows, cube_dim),
                 cube_dim,

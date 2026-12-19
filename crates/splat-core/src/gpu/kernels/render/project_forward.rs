@@ -24,7 +24,7 @@ pub const WG_SIZE: u32 = 256;
 /// One buffer, because WebGPU guarantees browsers only 10 storage buffers per kernel.
 pub const SPLAT_OUT: u32 = 3;
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn project_forward_kernel(
     active_tiles: &Tensor<u32>,

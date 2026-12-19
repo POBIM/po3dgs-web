@@ -12,7 +12,8 @@
 //!   gt_eff)` over the RGB pixels, plus an optional weighted alpha-match
 //!   term, with optional background-compositing of GT (`gt_eff = gt + (1 -
 //!   gt.a) * bg`) and optional mask multiplication (`out = out * gt.a`)
-//!   folded into the kernel. The differentiable entry; the kernel reduces
+//!   folded into the kernel, and an optional detail term between neighbouring
+//!   pixels. The differentiable entry; the kernel reduces
 //!   its own 16×16 tiles so the per-pixel map never touches memory.
 //! - [`image_loss_eval`]: forward-only per-pixel loss map, for eval.
 //! - [`psnr_from_mse`] / [`psnr`]: PSNR in dB, with MSE floored so identical
@@ -33,6 +34,7 @@ use burn::{
             grads::Gradients,
             ops::{Backward, Ops, OpsKind},
         },
+        fusion::custom::TensorSpec,
         tensor::{FloatTensor, IntTensor},
     },
     tensor::{DType, Int, Shape, Tensor},
@@ -62,6 +64,12 @@ pub struct ImageLossConfig {
     /// `mean |pred.a - gt.a|` normally, or `mean |pred.a|` restricted to sky pixels (`a == 64`)
     /// when `window_mask` is true. Zero disables it: the alpha channel gets a zero gradient.
     pub alpha_weight: f32,
+    /// Weight of one unit of the detail term: the sum, over neighbouring pixels and RGB, of
+    /// how far their colour errors differ (`|(pred - gt)[p] - (pred - gt)[q]|`), between fully
+    /// kept pixels when `mask` is set (see [`crate::dataset::manifest::View::pairs`]). It sharpens
+    /// edges: an error that is the same on both sides of one costs nothing. It ignores
+    /// `composite_bg`. Zero disables it.
+    pub detail_weight: f32,
 }
 
 /// Side of the square tiles the loss kernel reduces; partial sums come back
@@ -78,9 +86,14 @@ fn alpha_match(cfg: &ImageLossConfig, cn: u32) -> bool {
     cfg.alpha_weight > 0.0 && cn == 4
 }
 
-/// Channel planes the kernels launch: rgb, plus alpha when matching.
+/// Rows of partial sums: rgb, plus alpha when matching, plus the detail term when weighted.
 fn planes(cfg: &ImageLossConfig, cn: u32) -> u32 {
-    if alpha_match(cfg, cn) { 4 } else { 3 }
+    3 + u32::from(alpha_match(cfg, cn)) + u32::from(cfg.detail_weight > 0.0)
+}
+
+/// The detail term's row among [`planes`], or 0 when it is off.
+fn detail_row(cfg: &ImageLossConfig, cn: u32) -> u32 {
+    if cfg.detail_weight > 0.0 { planes(cfg, cn) - 1 } else { 0 }
 }
 
 /// Weights that turn the per-tile channel sums into the loss: rgb averaged
@@ -98,8 +111,8 @@ fn channel_weights(cfg: &ImageLossConfig, h: u32, w: u32) -> (f32, f32) {
 pub trait LossOps: Backend {
     /// Forward loss. `reduce` picks the output: `false` writes the per-pixel
     /// map `[H, W, C]` (eval only), `true` the weighted per-tile partial sums
-    /// `[planes, tiles]` (rows r, g, b, and alpha when matching) that add up
-    /// to the loss, so the per-pixel map never touches memory. Only the
+    /// `[planes, tiles]` (rows r, g, b, alpha when matching, and the detail term
+    /// when weighted) that add up to the loss, so the per-pixel map never touches memory. Only the
     /// reduced form carries a gradient.
     #[fusion(dtype = pred, shape = {
         if *reduce {
@@ -131,15 +144,26 @@ pub trait LossOps: Backend {
     /// Reduced forward that also stashes the SSIM partials for the fused
     /// backward: one flat buffer, `[planes * tiles]` partial sums followed by
     /// `[3 channels][3 partials][H * W]`.
-    #[fusion(dtype = pred, shape = Shape::new([
-        planes(cfg, pred[2] as u32) as usize * loss_tiles(pred[0], pred[1])
-            + 9 * pred[0] * pred[1]
-    ]))]
+    /// With `growth` the second output is the growth error map for that edge
+    /// weight ([`growth_error_map_with_edges`]), else one unset number.
+    #[fusion(meta = forward_stash_meta)]
     fn image_loss_forward_stash(
         pred: FloatTensor<Self>,
         gt_packed: IntTensor<Self>,
         cfg: ImageLossConfig,
-    ) -> FloatTensor<Self>;
+        growth: Option<f32>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
+
+    /// The partial sums of [`LossOps::image_loss_forward`] and the growth error
+    /// map ([`LossOps::growth_error_map`]) of the same image, which carries no
+    /// gradient; tracked on the fused path, they come from one pass.
+    #[fusion(meta = loss_and_growth_meta)]
+    fn image_loss_and_growth(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        cfg: ImageLossConfig,
+        edge_weight: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>);
 
     /// Backward from the stash written by [`LossOps::image_loss_forward_stash`].
     #[fusion(dtype = pred, shape = pred)]
@@ -154,6 +178,10 @@ pub trait LossOps: Backend {
     #[fusion(dtype = DType::F32, shape = Shape::new([gt_packed[0], gt_packed[1], 3]))]
     fn unpack_gt_rgb(gt_packed: IntTensor<Self>, composite_bg: Option<Vec3>) -> FloatTensor<Self>;
 
+    /// `[H, W]`: `weight` on kept pixels, 0 on the others; see [`kept_weights`].
+    #[fusion(dtype = DType::F32, shape = gt_packed)]
+    fn kept_weights(gt_packed: IntTensor<Self>, weight: f32) -> FloatTensor<Self>;
+
     /// Forward-only growth error map `[H, W]`; see [`growth_error_map`].
     #[fusion(dtype = pred, shape = Shape::new([pred[0], pred[1]]))]
     fn growth_error_map(
@@ -162,6 +190,29 @@ pub trait LossOps: Backend {
         cfg: ImageLossConfig,
         edge_weight: f32,
     ) -> FloatTensor<Self>;
+}
+
+fn forward_stash_meta(
+    pred: &TensorSpec,
+    _gt_packed: &TensorSpec,
+    cfg: &ImageLossConfig,
+    growth: &Option<f32>,
+) -> (TensorSpec, TensorSpec) {
+    let (h, w, cn) = (pred.shape[0], pred.shape[1], pred.shape[2] as u32);
+    let flat = planes(cfg, cn) as usize * loss_tiles(h, w) + 9 * h * w;
+    let map = if growth.is_some() { Shape::new([h, w]) } else { Shape::new([1]) };
+    (TensorSpec::new(Shape::new([flat]), pred.dtype), TensorSpec::new(map, pred.dtype))
+}
+
+fn loss_and_growth_meta(
+    pred: &TensorSpec,
+    _gt_packed: &TensorSpec,
+    cfg: &ImageLossConfig,
+    _edge_weight: &f32,
+) -> (TensorSpec, TensorSpec) {
+    let (h, w, cn) = (pred.shape[0], pred.shape[1], pred.shape[2] as u32);
+    let partials = Shape::new([planes(cfg, cn) as usize, loss_tiles(h, w)]);
+    (TensorSpec::new(partials, pred.dtype), TensorSpec::new(Shape::new([h, w]), pred.dtype))
 }
 
 /// `[H, W, C]` dims of a pred tensor, checked against `gt_packed`.
@@ -201,19 +252,22 @@ fn cube_count_3d_bwd(c: u32, h: u32, w: u32) -> burn::cubecl::prelude::CubeCount
 /// Runs the forward kernel. `reduce = false` writes the `[H, W, C]` loss map
 /// (alpha channel only when matching); `reduce = true` writes weighted
 /// per-tile partial sums `[planes, tiles]` instead and leaves the map
-/// untouched.
+/// untouched. The second output is the growth error map when asked for.
 fn launch_image_forward(
     pred: CubeTensor,
     gt_packed: CubeTensor,
     cfg: ImageLossConfig,
     reduce: bool,
     write_stash: bool,
-) -> CubeTensor {
+    growth: Option<f32>,
+) -> (CubeTensor, CubeTensor) {
     use burn::cubecl::prelude::CubeDim;
 
     let pred = into_contiguous(pred);
     let gt_packed = into_contiguous(gt_packed);
     let (h, w, cn) = image_dims(&pred, &gt_packed);
+    // The per-pixel map has no row for the detail term.
+    let cfg = if reduce || write_stash { cfg } else { ImageLossConfig { detail_weight: 0.0, ..cfg } };
     let planes = planes(&cfg, cn);
     let (rgb_weight, alpha_weight) = channel_weights(&cfg, h, w);
 
@@ -248,14 +302,21 @@ fn launch_image_forward(
             create_tensor([1], &device, DType::F32),
         )
     };
-    kernels::image_loss_forward_kernel::launch::<f32>(
+    // Every in-image pixel is written, so the map needs no fill.
+    let error_map = match growth {
+        Some(_) => create_tensor([h as usize, w as usize], &device, DType::F32),
+        None => create_tensor([1], &device, DType::F32),
+    };
+    crate::gpu::launch_kernel!(kernels::image_loss_forward_kernel, [f32],
         &client,
-        cube_count_3d(planes, h, w),
+        // One depth for the three colours, one for each further row.
+        cube_count_3d(planes - 2, h, w),
         CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
         pred.into_tensor_arg(),
         gt_packed.into_tensor_arg(),
         map.clone().into_tensor_arg(),
         partials.clone().into_tensor_arg(),
+        error_map.clone().into_tensor_arg(),
         h,
         w,
         cn,
@@ -272,8 +333,12 @@ fn launch_image_forward(
         reduce || write_stash,
         write_stash,
         stash_offset as u32,
+        cfg.detail_weight,
+        detail_row(&cfg, cn),
+        growth.unwrap_or(0.0),
+        growth.is_some(),
     );
-    if reduce || write_stash { partials } else { map }
+    (if reduce || write_stash { partials } else { map }, error_map)
 }
 
 fn launch_image_backward(
@@ -310,7 +375,7 @@ fn launch_image_backward(
     );
     let client = pred.client.clone();
 
-    kernels::image_loss_backward_kernel::launch::<f32>(
+    crate::gpu::launch_kernel!(kernels::image_loss_backward_kernel, [f32],
         &client,
         cube_count_3d_bwd(cn, h, w),
         CubeDim::new_2d(kernels::BLOCK_X_BWD, kernels::BLOCK_Y_BWD),
@@ -332,6 +397,8 @@ fn launch_image_backward(
         cfg.mask,
         cfg.window_mask,
         alpha_match,
+        cfg.detail_weight,
+        detail_row(&cfg, cn),
     );
     dl_dpred
 }
@@ -366,7 +433,7 @@ fn launch_image_backward_stash(
         DType::F32,
     );
     let client = pred.client.clone();
-    kernels::image_loss_backward_stash_kernel::launch::<f32>(
+    crate::gpu::launch_kernel!(kernels::image_loss_backward_stash_kernel, [f32],
         &client,
         cube_count_3d(cn, h, w),
         CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
@@ -390,6 +457,8 @@ fn launch_image_backward_stash(
         cfg.window_mask,
         alpha_match,
         stash_offset as u32,
+        cfg.detail_weight,
+        detail_row(&cfg, cn),
     );
     dl_dpred
 }
@@ -424,7 +493,7 @@ fn launch_unpack_gt_rgb(gt_packed: CubeTensor, composite_bg: Option<Vec3>) -> Cu
         h.div_ceil(kernels::BLOCK_Y),
         1,
     );
-    kernels::unpack_gt_rgb_kernel::launch::<f32>(
+    crate::gpu::launch_kernel!(kernels::unpack_gt_rgb_kernel, [f32],
         &client,
         cube_count,
         CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
@@ -451,7 +520,7 @@ fn launch_growth_error_map(pred: CubeTensor, gt_packed: CubeTensor, cfg: ImageLo
     // Every in-image pixel is written, so the map needs no fill.
     let map = create_tensor([h as usize, w as usize], &pred.device, DType::F32);
     let client = pred.client.clone();
-    kernels::growth_error_map_kernel::launch::<f32>(
+    crate::gpu::launch_kernel!(kernels::growth_error_map_kernel, [f32],
         &client,
         cube_count_3d(1, h, w),
         CubeDim::new_2d(kernels::BLOCK_X, kernels::BLOCK_Y),
@@ -472,14 +541,37 @@ fn launch_growth_error_map(pred: CubeTensor, gt_packed: CubeTensor, cfg: ImageLo
     map
 }
 
+fn launch_kept_weights(gt_packed: CubeTensor, weight: f32) -> CubeTensor {
+    use burn::cubecl::{calculate_cube_count_elemwise, prelude::CubeDim};
+
+    let gt_packed = into_contiguous(gt_packed);
+    let [h, w] = gt_packed.shape().dims();
+    let out = create_tensor([h, w], &gt_packed.device, DType::F32);
+    let client = gt_packed.client.clone();
+    crate::gpu::launch_kernel!(kernels::kept_weights_kernel, [f32],
+        &client,
+        calculate_cube_count_elemwise(&client, h * w, CubeDim::new_1d(256)),
+        CubeDim::new_1d(256),
+        gt_packed.into_tensor_arg(),
+        out.clone().into_tensor_arg(),
+        (h * w) as u32,
+        weight,
+    );
+    out
+}
+
 impl LossOps for CubeBackend {
+    fn kept_weights(gt_packed: IntTensor<Self>, weight: f32) -> FloatTensor<Self> {
+        launch_kept_weights(gt_packed, weight)
+    }
+
     fn image_loss_forward(
         pred: FloatTensor<Self>,
         gt_packed: IntTensor<Self>,
         cfg: ImageLossConfig,
         reduce: bool,
     ) -> FloatTensor<Self> {
-        launch_image_forward(pred, gt_packed, cfg, reduce, false)
+        launch_image_forward(pred, gt_packed, cfg, reduce, false, None).0
     }
 
     fn image_loss_backward(
@@ -495,8 +587,18 @@ impl LossOps for CubeBackend {
         pred: FloatTensor<Self>,
         gt_packed: IntTensor<Self>,
         cfg: ImageLossConfig,
-    ) -> FloatTensor<Self> {
-        launch_image_forward(pred, gt_packed, cfg, true, true)
+        growth: Option<f32>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        launch_image_forward(pred, gt_packed, cfg, true, true, growth)
+    }
+
+    fn image_loss_and_growth(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        cfg: ImageLossConfig,
+        edge_weight: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        launch_image_forward(pred, gt_packed, cfg, true, false, Some(edge_weight))
     }
 
     fn image_loss_backward_stash(
@@ -570,7 +672,8 @@ pub fn image_loss(pred: Tensor<3>, gt_packed: Tensor<2, Int>, cfg: ImageLossConf
 }
 
 /// The pieces of [`image_loss`] before the final sum: weighted per-tile
-/// sums `[planes, tiles]` (rows r, g, b, and alpha when matching), tiles in
+/// sums `[planes, tiles]` (rows r, g, b, alpha when matching, and the detail
+/// term when weighted), tiles in
 /// row-major order with [`TILE_SIZE`] pixels a side. For tests that want to
 /// probe part of the image.
 pub fn image_loss_partials(
@@ -585,6 +688,51 @@ pub fn image_loss_partials(
         true,
     );
     Tensor::<2>::from_dispatch(partials)
+}
+
+/// The reduced forward as one node of the graph. With `growth`, the growth error map of that
+/// edge weight comes along.
+fn tracked_loss<B: Backend + LossOps, C: CheckpointStrategy>(
+    pred: FloatTensor<Autodiff<B, C>>,
+    gt_packed: IntTensor<B>,
+    cfg: ImageLossConfig,
+    growth: Option<f32>,
+) -> (FloatTensor<Autodiff<B, C>>, Option<FloatTensor<B>>) {
+    let prep = ImageLossBackward
+        .prepare::<NoCheckpointing>([pred.node()])
+        .compute_bound()
+        .stateful();
+
+    let pred_p = pred.into_primitive();
+    let plain = |pred_p: FloatTensor<B>, gt_packed: IntTensor<B>| match growth {
+        Some(edge_weight) => {
+            let (partials, map) = B::image_loss_and_growth(pred_p, gt_packed, cfg, edge_weight);
+            (partials, Some(map))
+        }
+        None => (B::image_loss_forward(pred_p, gt_packed, cfg, true), None),
+    };
+    match prep {
+        OpsKind::Tracked(prep) if fused_ssim() => {
+            let [h, w, cn] = pred_p.shape().dims();
+            let shape = Shape::new([planes(&cfg, cn as u32) as usize, loss_tiles(h, w)]);
+            let (flat, map) = B::image_loss_forward_stash(pred_p.clone(), gt_packed.clone(), cfg, growth);
+            let partials = B::float_reshape(
+                B::float_slice(flat.clone(), &[(0..shape.num_elements()).into()]),
+                shape,
+            );
+            let state = ImageLossState { pred: pred_p, gt_packed, cfg, stash: Some(flat) };
+            (prep.finish(state, partials), growth.is_some().then_some(map))
+        }
+        OpsKind::Tracked(prep) => {
+            let (partials, map) = plain(pred_p.clone(), gt_packed.clone());
+            let state = ImageLossState { pred: pred_p, gt_packed, cfg, stash: None };
+            (prep.finish(state, partials), map)
+        }
+        OpsKind::UnTracked(prep) => {
+            let (partials, map) = plain(pred_p, gt_packed);
+            (prep.finish(partials), map)
+        }
+    }
 }
 
 impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
@@ -604,53 +752,17 @@ impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
                 false,
             ));
         }
+        tracked_loss::<B, C>(pred, gt_packed, cfg, None).0
+    }
 
-        let prep = ImageLossBackward
-            .prepare::<NoCheckpointing>([pred.node()])
-            .compute_bound()
-            .stateful();
-
-        let pred_p = pred.into_primitive();
-        match prep {
-            OpsKind::Tracked(prep) if fused_ssim() => {
-                let [h, w, cn] = pred_p.shape().dims();
-                let shape = Shape::new([planes(&cfg, cn as u32) as usize, loss_tiles(h, w)]);
-                let flat = <B as LossOps>::image_loss_forward_stash(
-                    pred_p.clone(),
-                    gt_packed.clone(),
-                    cfg,
-                );
-                let partials = B::float_reshape(
-                    B::float_slice(flat.clone(), &[(0..shape.num_elements()).into()]),
-                    shape,
-                );
-                prep.finish(
-                    ImageLossState {
-                        pred: pred_p,
-                        gt_packed,
-                        cfg,
-                        stash: Some(flat),
-                    },
-                    partials,
-                )
-            }
-            OpsKind::Tracked(prep) => {
-                let partials =
-                    <B as LossOps>::image_loss_forward(pred_p.clone(), gt_packed.clone(), cfg, true);
-                prep.finish(
-                    ImageLossState {
-                        pred: pred_p,
-                        gt_packed,
-                        cfg,
-                        stash: None,
-                    },
-                    partials,
-                )
-            }
-            OpsKind::UnTracked(prep) => prep.finish(
-                <B as LossOps>::image_loss_forward(pred_p, gt_packed, cfg, true),
-            ),
-        }
+    fn image_loss_and_growth(
+        pred: FloatTensor<Self>,
+        gt_packed: IntTensor<Self>,
+        cfg: ImageLossConfig,
+        edge_weight: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let (partials, map) = tracked_loss::<B, C>(pred, gt_packed, cfg, Some(edge_weight));
+        (partials, <Self as AutodiffBackend>::from_inner(map.expect("asked for")))
     }
 
     fn image_loss_backward(
@@ -671,12 +783,10 @@ impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
         pred: FloatTensor<Self>,
         gt_packed: IntTensor<Self>,
         cfg: ImageLossConfig,
-    ) -> FloatTensor<Self> {
-        <Self as AutodiffBackend>::from_inner(<B as LossOps>::image_loss_forward_stash(
-            pred.into_primitive(),
-            gt_packed,
-            cfg,
-        ))
+        growth: Option<f32>,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let (flat, map) = B::image_loss_forward_stash(pred.into_primitive(), gt_packed, cfg, growth);
+        (<Self as AutodiffBackend>::from_inner(flat), <Self as AutodiffBackend>::from_inner(map))
     }
 
     fn image_loss_backward_stash(
@@ -702,6 +812,10 @@ impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
         ))
     }
 
+    fn kept_weights(gt_packed: IntTensor<Self>, weight: f32) -> FloatTensor<Self> {
+        <Self as AutodiffBackend>::from_inner(<B as LossOps>::kept_weights(gt_packed, weight))
+    }
+
     fn growth_error_map(
         pred: FloatTensor<Self>,
         gt_packed: IntTensor<Self>,
@@ -715,6 +829,22 @@ impl<B: Backend + LossOps, C: CheckpointStrategy> LossOps for Autodiff<B, C> {
             edge_weight,
         ))
     }
+}
+
+/// [`image_loss_partials`] and the [`growth_error_map_with_edges`] of the same image.
+pub fn image_loss_partials_and_growth(
+    pred: Tensor<3>,
+    gt_packed: Tensor<2, Int>,
+    cfg: ImageLossConfig,
+    edge_weight: f32,
+) -> (Tensor<2>, Tensor<2>) {
+    let (partials, map) = <burn::backend::Dispatch as LossOps>::image_loss_and_growth(
+        pred.into_dispatch(),
+        gt_packed.into_dispatch(),
+        cfg,
+        edge_weight,
+    );
+    (Tensor::from_dispatch(partials), Tensor::from_dispatch(map))
 }
 
 /// Forward-only loss map for non-differentiable backends. Same kernel as
@@ -732,6 +862,12 @@ pub fn image_loss_eval(
         false,
     );
     Tensor::<3>::from_dispatch(map)
+}
+
+/// `[H, W]`: `weight` on the pixels an image keeps (packed alpha 128 or more), 0 on ignored
+/// and sky pixels.
+pub fn kept_weights(gt_packed: Tensor<2, Int>, weight: f32) -> Tensor<2> {
+    Tensor::from_dispatch(<burn::backend::Dispatch as LossOps>::kept_weights(gt_packed.into_dispatch(), weight))
 }
 
 /// Per-pixel growth error `[H, W]`: the RGB mean of `max(0, 1 - cs)`, with
@@ -787,3 +923,7 @@ mod reference_tests;
 #[cfg(test)]
 #[path = "tests/growth_error.rs"]
 mod growth_error_tests;
+
+#[cfg(test)]
+#[path = "tests/detail.rs"]
+mod detail_tests;

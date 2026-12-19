@@ -17,7 +17,7 @@ pub const WG_SIZE: u32 = 256;
 
 /// Clamp the atomic totals to the capacities the downstream buffers were
 /// sized for, and keep the raw totals beside them for the host check.
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn clamp_counts_kernel(
     totals: &Tensor<u32>,
     counts: &mut Tensor<u32>,
@@ -46,7 +46,7 @@ pub fn clamp_counts_kernel(
 /// gets its splat's intersection count; every slot past the real count is
 /// reset to splat 0 with a zero count, so the prefix sum stays flat and later
 /// kernels never chase an unwritten id.
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn finalize_visible_kernel(
     counts: &Tensor<u32>,
     global_from_compact_gid: &mut Tensor<u32>,
@@ -68,7 +68,7 @@ pub fn finalize_visible_kernel(
 }
 
 /// Splits `splat_out` into the two per-splat float tensors the trainer reads.
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn unpack_splat_out_kernel(
     splat_out: &Tensor<u32>,
     opacities: &mut Tensor<f32>,

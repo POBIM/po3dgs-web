@@ -65,7 +65,7 @@ mod kernels {
 
     /// Row-reduced second moment: one thread per row averages the squared
     /// gradient over the row. Only used when `moment_2` has one value per row.
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn row_moment(
         moment_2: &mut Tensor<f32>,
         grad: &Tensor<f32>,
@@ -99,7 +99,7 @@ mod kernels {
 
     /// One thread per parameter element, so neighbouring threads touch
     /// neighbouring memory.
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn fused_adam(
         param: &mut Tensor<f32>,
@@ -205,7 +205,7 @@ impl FusedAdamOps for CubeBackend {
         let cube_dim = CubeDim::new_1d(256);
         let t = time as i32;
         if reduce {
-            kernels::row_moment::launch(
+            crate::gpu::launch_kernel!(kernels::row_moment, [],
                 &client,
                 calculate_cube_count_elemwise(&client, rows, cube_dim),
                 cube_dim,
@@ -218,7 +218,7 @@ impl FusedAdamOps for CubeBackend {
             );
         }
         let elements = rows * width;
-        kernels::fused_adam::launch(
+        crate::gpu::launch_kernel!(kernels::fused_adam, [],
             &client,
             calculate_cube_count_elemwise(&client, elements, cube_dim),
             cube_dim,
