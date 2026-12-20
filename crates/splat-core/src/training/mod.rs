@@ -14,6 +14,7 @@ pub(crate) mod exposure;
 mod exposure_gpu;
 mod exposure_init;
 pub(crate) mod grid_balance;
+mod grid_gpu;
 pub(crate) mod holdout;
 pub(crate) mod patch;
 pub(crate) mod pose;

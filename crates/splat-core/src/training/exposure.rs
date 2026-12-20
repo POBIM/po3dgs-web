@@ -769,7 +769,7 @@ mod tests {
 
     fn named(name: &str) -> crate::dataset::View {
         crate::dataset::View { name: name.into(), camera: Default::default(), width: 1, height: 1,
-            packed: burn::tensor::TensorData::new(vec![0i32], [1, 1]), masked: false, has_sky: false, l1_norm: 0., ssim_norm: 0., patch: None }
+            packed: burn::tensor::TensorData::new(vec![0i32], [1, 1]), masked: false, has_sky: false, l1_norm: 0., ssim_norm: 0., pairs: 0., patch: None }
     }
 
     #[test]

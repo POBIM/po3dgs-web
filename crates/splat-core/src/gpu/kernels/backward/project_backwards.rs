@@ -216,7 +216,7 @@ fn write_zero_row(
 /// Outputs are compact with a zero row in front: row 0 is what culled splats
 /// gather through `compact_from_global`, visible splat `compact_gid` owns row
 /// `compact_gid + 1`. Every row is written, so the buffers need no fill.
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn project_backwards_kernel(
     transforms: &Tensor<f32>,

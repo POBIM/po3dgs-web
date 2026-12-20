@@ -23,8 +23,8 @@ use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
 
 use super::rasterize_backwards::AtomicAddF32;
-use crate::gpu::Sym3;
-use crate::rendering::kernels::eval3d::{RaySplat, kb4_ray};
+use crate::rendering::kernels::batch;
+use crate::rendering::kernels::eval3d::kb4_ray;
 use crate::rendering::kernels::helpers::{
     ALPHA_CUTOFF_MID, TILE_WIDTH, alpha_cutoff_weight, alpha_cutoff_weight_deriv,
 };
@@ -36,7 +36,7 @@ pub fn threads(ppt: u32, sub_stride: u32) -> u32 {
     (active_w * active_w) / ppt
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_backwards_pixel_kernel<A: AtomicAddF32>(
     compact_gid_from_isect: &Tensor<u32>,
@@ -58,7 +58,7 @@ pub fn rasterize_backwards_pixel_kernel<A: AtomicAddF32>(
     #[comptime] ppt: u32,
     #[comptime] sub_stride: u32,
 ) {
-    let lanes = comptime![if eval3d { 18u32 } else { 9u32 }];
+    let quads = comptime![batch::quads(eval3d)];
     let stride = comptime![if eval3d { 19usize } else { 10usize }];
     let active_w = comptime![TILE_WIDTH / sub_stride];
     let active_pixels = comptime![active_w * active_w];
@@ -165,7 +165,7 @@ pub fn rasterize_backwards_pixel_kernel<A: AtomicAddF32>(
         }
     }
 
-    let mut batch = Shared::new_slice(comptime![(active_pixels * lanes) as usize]);
+    let mut splats = Shared::<[batch::Quad]>::new_slice(comptime![(active_pixels * quads) as usize]);
     let mut batch_gid = Shared::new_slice(comptime![active_pixels as usize]);
     let num_done = Shared::<[Atomic<u32>]>::new_slice(1usize);
     let mut range = Shared::new_slice(2usize);
@@ -196,12 +196,7 @@ pub fn rasterize_backwards_pixel_kernel<A: AtomicAddF32>(
             if slot < remaining {
                 let gid = compact_gid_from_isect[(batch_start + slot) as usize];
                 batch_gid[slot as usize] = gid;
-                let src = gid as usize * projected.shape(1);
-                let dst = (slot * lanes) as usize;
-                #[unroll]
-                for l in 0..comptime![if eval3d { 18usize } else { 9usize }] {
-                    batch[dst + l] = projected[src + l];
-                }
+                batch::load(&mut splats, projected, slot, gid, eval3d);
             }
         }
         sync_cube();
@@ -209,32 +204,24 @@ pub fn rasterize_backwards_pixel_kernel<A: AtomicAddF32>(
         let was_done = done;
         // Every lane walks every splat so plane reductions stay uniform.
         for t in 0u32..remaining {
-            let b = (t * lanes) as usize;
-            let xy_x = batch[b];
-            let xy_y = batch[b + 1];
-            let c00 = batch[b + 2];
-            let c01 = batch[b + 3];
-            let c11 = batch[b + 4];
-            let color_a = batch[b + 5];
-            let color_r = batch[b + 6];
-            let color_g = batch[b + 7];
-            let color_b = batch[b + 8];
+            let at = (t * quads) as usize;
+            let first = splats[at];
+            let second = splats[at + 1];
+            let color = splats[at + comptime![batch::quads(eval3d) as usize - 1]];
+            // The image-space centre and shape; with rays only `rs` is used.
+            let xy_x = first.extract(0usize);
+            let xy_y = first.extract(1usize);
+            let c00 = first.extract(2usize);
+            let c01 = first.extract(3usize);
+            let c11 = second.extract(0usize);
+            let color_a = if comptime![eval3d] { first.extract(3usize) } else { second.extract(1usize) };
+            let color_r = color.extract(0usize);
+            let color_g = color.extract(1usize);
+            let color_b = color.extract(2usize);
             let clamped_r = max(color_r, 0.0f32);
             let clamped_g = max(color_g, 0.0f32);
             let clamped_b = max(color_b, 0.0f32);
-            let rs = RaySplat {
-                mean: Vec3A::new(batch[b + comptime![if eval3d {9usize} else {0usize}]],
-                    batch[b + comptime![if eval3d {10usize} else {0usize}]],
-                    batch[b + comptime![if eval3d {11usize} else {0usize}]]),
-                precision: Sym3 {
-                    c00: batch[b + comptime![if eval3d {12usize} else {0usize}]],
-                    c01: batch[b + comptime![if eval3d {13usize} else {0usize}]],
-                    c02: batch[b + comptime![if eval3d {14usize} else {0usize}]],
-                    c11: batch[b + comptime![if eval3d {15usize} else {0usize}]],
-                    c12: batch[b + comptime![if eval3d {16usize} else {0usize}]],
-                    c22: batch[b + comptime![if eval3d {17usize} else {0usize}]],
-                },
-            };
+            let rs = batch::ray_splat(first, second, splats[at + comptime![if eval3d { 2usize } else { 1usize }]]);
 
             let mut g_rgb_r = 0.0f32;
             let mut g_rgb_g = 0.0f32;

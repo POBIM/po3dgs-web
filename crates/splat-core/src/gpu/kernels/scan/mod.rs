@@ -45,7 +45,7 @@ pub fn prefix_sum(input: CubeTensor) -> CubeTensor {
         let blocks = level_len.div_ceil(BLOCK_SIZE_USIZE);
         let out = create_tensor([level_len], &device, dtype);
         let sums = create_tensor([blocks], &device, dtype);
-        kernels::scan_blocks_kernel::launch(
+        crate::gpu::launch_kernel!(kernels::scan_blocks_kernel, [],
             &client,
             calculate_cube_count_elemwise(
                 &client,
@@ -68,7 +68,7 @@ pub fn prefix_sum(input: CubeTensor) -> CubeTensor {
     // Unwind: the scanned block sums of level l+1 are the offsets for level l.
     for l in (0..scanned.len() - 1).rev() {
         let len = scanned[l].shape()[0];
-        kernels::add_block_offsets_kernel::launch(
+        crate::gpu::launch_kernel!(kernels::add_block_offsets_kernel, [],
             &client,
             calculate_cube_count_elemwise(&client, len, cube_dim),
             cube_dim,

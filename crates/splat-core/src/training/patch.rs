@@ -124,6 +124,7 @@ mod tests {
             has_sky: false,
             l1_norm: 1.,
             ssim_norm: 1.,
+            pairs: 0.,
             patch: None,
         }
     }

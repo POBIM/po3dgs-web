@@ -59,7 +59,7 @@ mod kernels {
         ((hash(v) >> 8u32) + 1u32) as f32 * (1.0f32 / 16777216.0f32)
     }
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn perturb_means(
         transforms: &mut Tensor<f32>,
@@ -117,7 +117,7 @@ mod kernels {
         transforms[base + 2] += clamp(n2 * scale, -clamp_to, clamp_to);
     }
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn flatten_thin_axis(
         transforms: &mut Tensor<f32>,
@@ -208,7 +208,7 @@ impl PerturbOps for CubeBackend {
         let visible = into_contiguous(visible);
         let rows = transforms.shape().as_slice()[0];
         let cube_dim = CubeDim::new_1d(256);
-        kernels::perturb_means::launch(
+        crate::gpu::launch_kernel!(kernels::perturb_means, [],
             &transforms.client,
             calculate_cube_count_elemwise(&transforms.client, rows, cube_dim),
             cube_dim,
@@ -247,7 +247,7 @@ impl PerturbOps for CubeBackend {
         let visible = into_contiguous(visible);
         let rows = transforms.shape().as_slice()[0];
         let cube_dim = CubeDim::new_1d(256);
-        kernels::flatten_thin_axis::launch(
+        crate::gpu::launch_kernel!(kernels::flatten_thin_axis, [],
             &transforms.client,
             calculate_cube_count_elemwise(&transforms.client, rows, cube_dim),
             cube_dim,

@@ -60,7 +60,7 @@ mod fill {
     use burn::cubecl;
     use burn::cubecl::{cube, prelude::*};
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn zero(out: &mut Tensor<f32>) {
         let i = ABSOLUTE_POS as usize;
         if i < out.len() {
@@ -74,7 +74,7 @@ pub fn create_zeros_f32<const D: usize>(shape: [usize; D], device: &CubeDevice) 
     let tensor = create_tensor(shape, device, DType::F32);
     let count = tensor.meta.num_elements();
     let cube_dim = CubeDim::new_1d(256);
-    fill::zero::launch(
+    crate::gpu::launch_kernel!(fill::zero, [],
         &tensor.client,
         burn::cubecl::calculate_cube_count_elemwise(&tensor.client, count, cube_dim),
         cube_dim,

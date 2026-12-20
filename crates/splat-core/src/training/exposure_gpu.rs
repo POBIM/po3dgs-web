@@ -106,7 +106,7 @@ mod kernels {
         select(is_finite_f32(x), x, 0.0f32)
     }
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn transform(
         input: &Tensor<f32>,
         params: &Tensor<f32>,
@@ -129,7 +129,7 @@ mod kernels {
     }
     // Each group reduces 256 pixels, so all six gradients have thousands of
     // independent groups instead of a full-image broadcast reduction.
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn partials(
         image: &Tensor<f32>,
         params: &Tensor<f32>,
@@ -183,38 +183,43 @@ mod kernels {
         let a3 = clamp(finite_or_zero(params[6]), -8.0f32, 8.0f32);
         1.0f32 + r2 * (a1 + r2 * (a2 + r2 * a3))
     }
-    /// Forward and image gradient alike: RGB scaled by v(r) 2^EV exp(k_c).
-    #[cube(launch)]
+    /// Forward and image gradient alike: RGB scaled by v(r) 2^EV exp(k_c). One invocation
+    /// per pixel, so the gains are worked out once for its three colours.
+    #[cube(launch, launch_unchecked)]
     pub fn transform_v2(
         input: &Tensor<f32>,
         params: &Tensor<f32>,
         output: &mut Tensor<f32>,
+        pixels: u32,
         width: u32,
         cx: f32,
         cy: f32,
         inv_radius: f32,
         veil: u32,
     ) {
-        let i = ABSOLUTE_POS as usize;
-        if i < output.len() {
-            let c = i % 4;
-            let mut value = finite_or_zero(input[i]);
-            if c < 3 {
-                let r2 = radius2((i / 4) as u32, width, cx, cy, inv_radius);
-                let v = clamp(polynomial(params, r2), 0.05f32, 8.0f32);
-                let ev = clamp(finite_or_zero(params[0]), -4.0f32, 4.0f32);
-                let gain = clamp(finite_or_zero(params[1 + c]), -1.5f32, 1.5f32);
-                value *= v * f32::exp(ev * 0.6931472f32 + gain);
-                if veil == 1 {
-                    value += clamp(finite_or_zero(params[7 + c]), -0.5f32, 0.5f32);
-                }
-            }
-            output[i] = value;
+        let pixel = ABSOLUTE_POS as u32;
+        if pixel >= pixels {
+            terminate!();
         }
+        let base = (pixel * 4) as usize;
+        let r2 = radius2(pixel, width, cx, cy, inv_radius);
+        let v = clamp(polynomial(params, r2), 0.05f32, 8.0f32);
+        let ev = clamp(finite_or_zero(params[0]), -4.0f32, 4.0f32);
+        #[unroll]
+        for c in 0..3usize {
+            let gain = clamp(finite_or_zero(params[1 + c]), -1.5f32, 1.5f32);
+            let mut value = finite_or_zero(input[base + c]) * (v * f32::exp(ev * 0.6931472f32 + gain));
+            if veil == 1 {
+                value += clamp(finite_or_zero(params[7 + c]), -0.5f32, 0.5f32);
+            }
+            output[base + c] = value;
+        }
+        output[base + 3] = finite_or_zero(input[base + 3]);
     }
-    // Seven components (EV, three gains, three vignette terms) or ten (and the RGB
-    // veil), 256 pixels per group.
-    #[cube(launch)]
+    /// One group per 256 pixels sums all `components` of their parameter gradient: seven (EV,
+    /// three gains, three vignette terms) or ten (and the RGB veil). `output` is
+    /// `[components, tiles]`.
+    #[cube(launch, launch_unchecked)]
     pub fn partials_v2(
         image: &Tensor<f32>,
         params: &Tensor<f32>,
@@ -226,68 +231,74 @@ mod kernels {
         cx: f32,
         cy: f32,
         inv_radius: f32,
-        components: u32,
+        #[comptime] components: usize,
     ) {
-        let group = CUBE_POS as u32;
-        if group >= tiles * components {
+        let tile = CUBE_POS as u32;
+        if tile >= tiles {
             terminate!();
         }
-        let component = group / tiles;
-        let pixel = (group % tiles) * 256 + UNIT_POS;
-        let mut value = 0.0f32;
+        let pixel = tile * 256 + UNIT_POS;
+        let at = UNIT_POS as usize;
+        // Row `c` of the shared sums holds component `c` of the group's 256 pixels.
+        let mut shared = Shared::<[f32]>::new_slice(comptime![components * 256]);
+        let mut log_sum = 0.0f32;
+        let mut v_sum = 0.0f32;
+        let mut r2 = 0.0f32;
         if pixel < pixels {
-            let r2 = radius2(pixel, width, cx, cy, inv_radius);
+            r2 = radius2(pixel, width, cx, cy, inv_radius);
             let raw = polynomial(params, r2);
             let v = clamp(raw, 0.05f32, 8.0f32);
-            let inside = raw > 0.05f32 && raw < 8.0f32;
             let ev = clamp(finite_or_zero(params[0]), -4.0f32, 4.0f32) * 0.6931472f32;
-            // d out_c / d(log gain) and d out_c / d v, each times the upstream gradient.
-            let mut log_sum = 0.0f32;
-            let mut v_sum = 0.0f32;
-            let mut own = 0.0f32;
-            for c in 0..3u32 {
-                let i = (pixel * 4 + c) as usize;
-                let g = finite_or_zero(gradient[i]);
-                let im = finite_or_zero(image[i]);
-                let gain = clamp(finite_or_zero(params[(1 + c) as usize]), -1.5f32, 1.5f32);
-                let base = g * im * f32::exp(ev + gain);
-                log_sum += base * v;
-                v_sum += base;
-                if component == c + 1 {
-                    own = base * v;
+            let base = (pixel * 4) as usize;
+            #[unroll]
+            for c in 0usize..3usize {
+                // d out_c / d(log gain) and d out_c / d v, each times the upstream gradient.
+                let g = finite_or_zero(gradient[base + c]);
+                let gain = clamp(finite_or_zero(params[1 + c]), -1.5f32, 1.5f32);
+                let unscaled = g * finite_or_zero(image[base + c]) * f32::exp(ev + gain);
+                log_sum += unscaled * v;
+                v_sum += unscaled;
+                shared[(1usize + c) * 256usize + at] = finite_or_zero(unscaled * v);
+                if comptime![components > 7] {
+                    shared[(7usize + c) * 256usize + at] = g;
                 }
             }
-            if component == 0 {
-                value = log_sum * 0.6931472f32;
-            } else if component < 4 {
-                value = own;
-            } else if component >= 7 {
-                value = finite_or_zero(gradient[(pixel * 4 + component - 7) as usize]);
-            } else if inside {
-                let mut power = r2;
-                if component >= 5 {
-                    power *= r2;
+            // A clamped vignette does not move with its polynomial.
+            if raw <= 0.05f32 || raw >= 8.0f32 {
+                v_sum = 0.0f32;
+            }
+        } else {
+            #[unroll]
+            for c in 0usize..3usize {
+                shared[(1usize + c) * 256usize + at] = 0.0f32;
+                if comptime![components > 7] {
+                    shared[(7usize + c) * 256usize + at] = 0.0f32;
                 }
-                if component == 6 {
-                    power *= r2;
-                }
-                value = v_sum * power;
             }
         }
-        value = finite_or_zero(value);
-        let mut shared = Shared::<[f32]>::new_slice(256usize);
-        shared[UNIT_POS as usize] = value;
+        shared[at] = finite_or_zero(log_sum * 0.6931472f32);
+        shared[1024usize + at] = finite_or_zero(v_sum * r2);
+        shared[1280usize + at] = finite_or_zero(v_sum * (r2 * r2));
+        shared[1536usize + at] = finite_or_zero(v_sum * (r2 * r2 * r2));
         sync_cube();
-        let mut stride = 128u32;
-        while stride > 0 {
+        #[unroll]
+        for level in 0..8u32 {
+            let stride = 128u32 >> level;
             if UNIT_POS < stride {
-                shared[UNIT_POS as usize] += shared[(UNIT_POS + stride) as usize];
+                #[unroll]
+                for c in 0usize..components {
+                    let row = c * 256usize + at;
+                    let other = shared[row + stride as usize];
+                    shared[row] += other;
+                }
             }
             sync_cube();
-            stride /= 2;
         }
         if UNIT_POS == 0 {
-            output[group as usize] = shared[0];
+            #[unroll]
+            for c in 0usize..components {
+                output[c * tiles as usize + tile as usize] = shared[c * 256usize];
+            }
         }
     }
 
@@ -352,7 +363,7 @@ mod kernels {
         (v1 - v0) * 3.0f32
     }
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn bgrid_forward(
         image: &Tensor<f32>,
         grid: &Tensor<f32>,
@@ -410,7 +421,7 @@ mod kernels {
         output[base + 3] = a;
     }
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn bgrid_image_grad(
         image: &Tensor<f32>,
         grid: &Tensor<f32>,
@@ -498,7 +509,7 @@ mod kernels {
     // Zero-atomic exact parameter gradient: 1 workgroup (256 threads) per grid cell
     // (256 workgroups total). Each cell iterates only over its compact spatial support
     // window, accumulates all 12 components in registers, and reduces in shared memory.
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn bgrid_params_grad(
         image: &Tensor<f32>,
         gradient: &Tensor<f32>,
@@ -677,7 +688,7 @@ impl ExposureOps for CubeBackend {
         let pixels = (image.shape().num_elements() / 4) as u32;
         let tiles = pixels.div_ceil(256);
         let partials = create_tensor([6, tiles as usize], &image.device, DType::F32);
-        kernels::partials::launch(
+        crate::gpu::launch_kernel!(kernels::partials, [],
             &image.client,
             calculate_cube_count_elemwise(
                 &image.client,
@@ -717,13 +728,14 @@ impl ExposureOps for CubeBackend {
             &input.device,
             DType::F32,
         );
-        kernels::transform_v2::launch(
+        crate::gpu::launch_kernel!(kernels::transform_v2, [],
             &input.client,
-            calculate_cube_count_elemwise(&input.client, shape.num_elements(), CubeDim::new_1d(256)),
+            calculate_cube_count_elemwise(&input.client, shape.num_elements() / 4, CubeDim::new_1d(256)),
             CubeDim::new_1d(256),
             input.clone().into_tensor_arg(),
             params.into_tensor_arg(),
             out.clone().into_tensor_arg(),
+            (shape.num_elements() / 4) as u32,
             width,
             cx,
             cy,
@@ -749,11 +761,11 @@ impl ExposureOps for CubeBackend {
         let tiles = pixels.div_ceil(256);
         let components = params.shape().as_slice()[1];
         let partials = create_tensor([components, tiles as usize], &image.device, DType::F32);
-        kernels::partials_v2::launch(
+        crate::gpu::launch_kernel!(kernels::partials_v2, [],
             &image.client,
             calculate_cube_count_elemwise(
                 &image.client,
-                tiles as usize * components * 256,
+                tiles as usize * 256,
                 CubeDim::new_1d(256),
             ),
             CubeDim::new_1d(256),
@@ -767,7 +779,7 @@ impl ExposureOps for CubeBackend {
             cx,
             cy,
             inv_radius,
-            components as u32,
+            components,
         );
         Self::float_reshape(Self::float_sum_dim(partials, 1), Shape::new([1, components]))
     }
@@ -789,7 +801,7 @@ impl ExposureOps for CubeBackend {
         assert_eq!(grid.shape().as_slice(), &[256, 12]);
         let out = create_tensor([height as usize, width as usize, 4], &image.device, DType::F32);
         let pixels = (width as usize) * (height as usize);
-        kernels::bgrid_forward::launch(
+        crate::gpu::launch_kernel!(kernels::bgrid_forward, [],
             &image.client,
             calculate_cube_count_elemwise(&image.client, pixels, CubeDim::new_1d(256)),
             CubeDim::new_1d(256),
@@ -822,7 +834,7 @@ impl ExposureOps for CubeBackend {
         let gradient = into_contiguous(gradient);
         let out = create_tensor([height as usize, width as usize, 4], &image.device, DType::F32);
         let pixels = (width as usize) * (height as usize);
-        kernels::bgrid_image_grad::launch(
+        crate::gpu::launch_kernel!(kernels::bgrid_image_grad, [],
             &image.client,
             calculate_cube_count_elemwise(&image.client, pixels, CubeDim::new_1d(256)),
             CubeDim::new_1d(256),
@@ -854,7 +866,7 @@ impl ExposureOps for CubeBackend {
         let image = into_contiguous(image);
         let gradient = into_contiguous(gradient);
         let out = create_tensor([256, 12], &image.device, DType::F32);
-        kernels::bgrid_params_grad::launch(
+        crate::gpu::launch_kernel!(kernels::bgrid_params_grad, [],
             &image.client,
             CubeCount::Static(256, 1, 1),
             CubeDim::new_1d(256),
@@ -888,7 +900,7 @@ fn transform(
         &input.device,
         DType::F32,
     );
-    kernels::transform::launch(
+    crate::gpu::launch_kernel!(kernels::transform, [],
         &input.client,
         calculate_cube_count_elemwise(&input.client, shape.num_elements(), CubeDim::new_1d(256)),
         CubeDim::new_1d(256),

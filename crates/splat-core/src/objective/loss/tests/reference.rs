@@ -60,6 +60,7 @@ async fn to_vec<const D: usize>(t: Tensor<D>) -> Vec<f32> {
 
 fn ssim_only_cfg() -> ImageLossConfig {
     ImageLossConfig {
+        detail_weight: 0.0,
         window_mask: false,
         l1_weight: 0.0,
         ssim_weight: 1.0,
@@ -120,6 +121,7 @@ async fn image_loss_backward_runs() {
         pred.clone(),
         gt,
         ImageLossConfig {
+            detail_weight: 0.0,
             window_mask: false,
             l1_weight: 0.8,
             ssim_weight: -0.2,
@@ -156,6 +158,7 @@ async fn alpha_match_via_4ch_pred() {
     let gt = gt_packed_from_bytes(&bytes, h, w, &device);
 
     let cfg = ImageLossConfig {
+        detail_weight: 0.0,
         window_mask: false,
         l1_weight: 1.0,
         ssim_weight: 0.0,
@@ -207,6 +210,7 @@ async fn partials_match_map_sums() {
     let pred = Tensor::<1>::from_floats(rgba.as_slice(), &device).reshape([h, w, 4]);
     let gt = gt_packed_from_bytes(&bytes_b, h, w, &device);
     let cfg = ImageLossConfig {
+        detail_weight: 0.0,
         window_mask: false,
         l1_weight: 0.7,
         ssim_weight: 0.3,
@@ -252,6 +256,7 @@ async fn partials_gradient_matches_finite_difference() {
     }
     let gt = gt_packed_from_bytes(&bytes_b, h, w, &device);
     let cfg = ImageLossConfig {
+        detail_weight: 0.0,
         window_mask: false,
         l1_weight: 0.6,
         ssim_weight: 0.4,
@@ -344,6 +349,7 @@ async fn window_mask_sky_penalizes_alpha_only_and_ignores_rgb() {
     let gt = gt_packed_from_bytes(&gt_bytes, h, w, &device);
     let alpha_weight = 0.25_f32;
     let cfg = ImageLossConfig {
+        detail_weight: 0.0,
         window_mask: true,
         l1_weight: 0.8,
         ssim_weight: -0.2,

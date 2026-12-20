@@ -21,7 +21,7 @@ fn unorm8(x: f32) -> u32 {
     (clamp(x, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32) as u32
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn pack_splats(
     transforms: &Tensor<f32>,
@@ -85,7 +85,7 @@ pub fn read(splats: &Splats) -> impl Future<Output = Result<impl Deref<Target = 
     let min_scale = min_scale.unwrap_or_else(|| create_tensor([1], &device, DType::F32));
     let out = create_tensor([count, BYTES_PER_SPLAT / 4], &device, DType::U32);
     let cube_dim = CubeDim::new_1d(256);
-    pack_splats::launch(
+    crate::gpu::launch_kernel!(pack_splats, [],
         &client,
         calculate_cube_count_elemwise(&client, count, cube_dim),
         cube_dim,

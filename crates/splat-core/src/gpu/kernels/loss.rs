@@ -67,8 +67,7 @@ fn read_pred<F: Float>(pred: &Tensor<F>, c: u32, y: u32, x: u32, oob: bool, cn: 
 /// rather than plane ops: WGSL only allows subgroup builtins in
 /// one-dimensional workgroups, and this kernel's is 2D.
 #[cube]
-fn tile_sum<F: Float>(value: F) -> F {
-    let mut buf = Shared::new_slice((BLOCK_X * BLOCK_Y) as usize);
+fn tile_sum<F: Float>(buf: &mut Shared<[F]>, value: F) -> F {
     let tid = UNIT_POS_Y * BLOCK_X + UNIT_POS_X;
     buf[tid as usize] = value;
     sync_cube();
@@ -158,23 +157,144 @@ fn gw<F: Float>(#[comptime] i: u32) -> F {
     F::new(comptime![gauss_taps()[i as usize]])
 }
 
-/// Forward: produce the L1 + SSIM loss map. When dispatched with `C = 4`,
-/// the workgroup at `c == 3` produces `|pred.a - gt.a|` into the alpha
-/// channel of the loss map — folding the previously-separate alpha-match
-/// kernel into the same launch.
+/// Whether the neighbours `a` and `b` (packed pixels) form a pair of the detail term:
+/// always without a mask, else only between two pixels kept with their whole window.
+#[cube]
+fn detail_pair(a: u32, b: u32, #[comptime] mask: bool) -> bool {
+    if mask {
+        (a >> 24u32) == 255u32 && (b >> 24u32) == 255u32
+    } else {
+        true.runtime()
+    }
+}
+
+/// Colour error of channel `c` at pixel index `p`, whose packed target is `val`.
+#[cube]
+fn detail_error<F: Float>(pred: &Tensor<F>, val: u32, c: u32, p: u32, cn: u32) -> F {
+    let byte = f32::cast_from((val >> (c * 8u32)) & 0xffu32);
+    pred[(p * cn + c) as usize] - F::cast_from(byte * INV_255)
+}
+
+/// The detail term of one pixel: how far its colour error differs from that of its right
+/// and lower neighbours, summed over RGB. Each pair belongs to its upper left pixel.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn detail_loss_at<F: Float>(
+    pred: &Tensor<F>,
+    gt_packed: &Tensor<u32>,
+    y: u32,
+    x: u32,
+    h: u32,
+    w: u32,
+    cn: u32,
+    #[comptime] mask: bool,
+) -> F {
+    let p = y * w + x;
+    let own = gt_packed[p as usize];
+    let mut sum = F::cast_from(0.0_f32);
+    if x + 1u32 < w {
+        let q = p + 1u32;
+        let other = gt_packed[q as usize];
+        if detail_pair(own, other, mask) {
+            #[unroll]
+            for c in 0u32..3u32 {
+                sum += F::abs(detail_error::<F>(pred, other, c, q, cn) - detail_error::<F>(pred, own, c, p, cn));
+            }
+        }
+    }
+    if y + 1u32 < h {
+        let q = p + w;
+        let other = gt_packed[q as usize];
+        if detail_pair(own, other, mask) {
+            #[unroll]
+            for c in 0u32..3u32 {
+                sum += F::abs(detail_error::<F>(pred, other, c, q, cn) - detail_error::<F>(pred, own, c, p, cn));
+            }
+        }
+    }
+    sum
+}
+
+/// Gradient of the detail term w.r.t. channel `c` of pixel `(y, x)`: the sign of each of its
+/// four pairs times the upstream gradient of the tile that counted the pair.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn detail_gradient_at<F: Float>(
+    pred: &Tensor<F>,
+    gt_packed: &Tensor<u32>,
+    dl_dpartials: &Tensor<F>,
+    c: u32,
+    y: u32,
+    x: u32,
+    h: u32,
+    w: u32,
+    cn: u32,
+    weight: F,
+    #[comptime] row: u32,
+    #[comptime] mask: bool,
+) -> F {
+    let p = y * w + x;
+    let own = gt_packed[p as usize];
+    let e = detail_error::<F>(pred, own, c, p, cn);
+    let chain = chain_at::<F>(dl_dpartials, row, y, x, h, w, weight);
+    let mut g = F::cast_from(0.0_f32);
+    if x + 1u32 < w {
+        let other = gt_packed[(p + 1u32) as usize];
+        if detail_pair(own, other, mask) {
+            g += sign::<F>(e - detail_error::<F>(pred, other, c, p + 1u32, cn)) * chain;
+        }
+    }
+    if y + 1u32 < h {
+        let other = gt_packed[(p + w) as usize];
+        if detail_pair(own, other, mask) {
+            g += sign::<F>(e - detail_error::<F>(pred, other, c, p + w, cn)) * chain;
+        }
+    }
+    if x > 0u32 {
+        let other = gt_packed[(p - 1u32) as usize];
+        if detail_pair(own, other, mask) {
+            g += sign::<F>(e - detail_error::<F>(pred, other, c, p - 1u32, cn))
+                * chain_at::<F>(dl_dpartials, row, y, x - 1u32, h, w, weight);
+        }
+    }
+    if y > 0u32 {
+        let other = gt_packed[(p - w) as usize];
+        if detail_pair(own, other, mask) {
+            g += sign::<F>(e - detail_error::<F>(pred, other, c, p - w, cn))
+                * chain_at::<F>(dl_dpartials, row, y - 1u32, x, h, w, weight);
+        }
+    }
+    g
+}
+
+/// -1, 0 or 1.
+#[cube]
+fn sign<F: Float>(v: F) -> F {
+    let zero = F::cast_from(0.0_f32);
+    let below: F = select(v < zero, F::cast_from(-1.0_f32), zero);
+    select(v > zero, F::cast_from(1.0_f32), below)
+}
+
+/// Forward: produce the L1 + SSIM loss map. One cube per 16x16 tile walks the
+/// three colours in turn. Further depths of the same launch produce the alpha
+/// match (`|pred.a - gt.a|`, into the alpha channel of the loss map) and the
+/// detail term.
 ///
 /// Comptime flags:
+/// - `growth`: also write the growth error map ([`growth_error_map_kernel`]),
+///   which needs the same blurred statistics.
 /// - `composite`: apply `gt + (1 - gt.a) * bg` to the gt sample. Set when
 ///   the source has real alpha and `bg != 0`; opaque/synthesised alpha or
 ///   zero bg make the math a no-op so callers gate it off to skip the work.
 /// - `mask`: multiply the loss-map output by `gt.a` per pixel.
 #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn image_loss_forward_kernel<F: Float>(
     pred: &Tensor<F>,
     gt_packed: &Tensor<u32>,
     loss_map: &mut Tensor<F>,
     partials: &mut Tensor<F>,
+    error_map: &mut Tensor<F>,
     h: u32,
     w: u32,
     cn: u32,
@@ -191,8 +311,13 @@ pub fn image_loss_forward_kernel<F: Float>(
     #[comptime] reduce: bool,
     #[comptime] write_stash: bool,
     stash_offset: u32,
+    detail_weight: f32,
+    #[comptime] detail_row: u32,
+    edge_weight: f32,
+    #[comptime] growth: bool,
 ) {
-    let c = CUBE_POS_Z;
+    // Depth 0 walks the three colours; every further depth is one more row of partial sums.
+    let extra_row = CUBE_POS_Z + 2u32;
     let tile_y0 = CUBE_POS_Y * BLOCK_Y;
     let tile_x0 = CUBE_POS_X * BLOCK_X;
     let pix_y = tile_y0 + UNIT_POS_Y;
@@ -200,9 +325,28 @@ pub fn image_loss_forward_kernel<F: Float>(
     let in_bounds = pix_x < w && pix_y < h;
     let tile_id = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
 
+    // One buffer for every sum: a browser may offer 16 KiB of workgroup memory.
+    let mut sums = Shared::<[F]>::new_slice((BLOCK_X * BLOCK_Y) as usize);
+
+    // Detail row, only launched by a reduced forward with a detail weight.
+    if detail_row > 0u32 {
+        if extra_row == detail_row {
+            let mut v = F::cast_from(0.0_f32);
+            if in_bounds {
+                v = detail_loss_at::<F>(pred, gt_packed, pix_y, pix_x, h, w, cn, mask);
+            }
+            let total = tile_sum::<F>(&mut sums, v);
+            if UNIT_POS == 0u32 {
+                partials[(detail_row * num_tiles(h, w) + tile_id) as usize] =
+                    total * F::cast_from(detail_weight);
+            }
+            terminate!();
+        }
+    }
+
     // Alpha-match channel, only launched when matching: per-pixel
     // `|pred - gt.a|` (or `|pred.a|` on sky-masked pixels under `window_mask`), no blur.
-    if c == 3u32 {
+    if extra_row == 3u32 {
         let mut v = F::cast_from(0.0_f32);
         if in_bounds {
             let idx = ((pix_y * w + pix_x) * cn + 3u32) as usize;
@@ -219,7 +363,7 @@ pub fn image_loss_forward_kernel<F: Float>(
             }
         }
         if reduce {
-            let total = tile_sum::<F>(v);
+            let total = tile_sum::<F>(&mut sums, v);
             if UNIT_POS == 0u32 {
                 partials[(3u32 * num_tiles(h, w) + tile_id) as usize] =
                     total * F::cast_from(alpha_weight);
@@ -238,203 +382,267 @@ pub fn image_loss_forward_kernel<F: Float>(
     let mut s_tile = Shared::new_slice((SHARED_Y * SHARED_X * 2) as usize);
     let mut x_conv = Shared::new_slice((SHARED_Y * BLOCK_X * 5) as usize);
 
-    let bg_c = if composite {
-        if c == 0u32 {
-            F::cast_from(bg_r)
-        } else if c == 1u32 {
-            F::cast_from(bg_g)
-        } else {
-            F::cast_from(bg_b)
-        }
-    } else {
-        F::cast_from(0.0_f32)
-    };
-
     let thread_rank = UNIT_POS_Y * BLOCK_X + UNIT_POS_X;
     let threads = BLOCK_X * BLOCK_Y;
     let tile_size = SHARED_Y * SHARED_X;
-    #[unroll]
-    for s in 0u32..3u32 {
-        let tid = s * threads + thread_rank;
-        if tid < tile_size {
-            let local_y = tid / SHARED_X;
-            let local_x = tid % SHARED_X;
-            let (gy, gx, oob) = coords(tile_y0, tile_x0, local_y, local_x, HALO, h, w);
-            let pv = read_pred::<F>(pred, c, gy, gx, oob, cn, w);
-            let (gt_c, gt_a) = read_gt::<F>(gt_packed, c, gy, gx, oob, w);
-            let gt_eff = if composite {
-                gt_c + (F::cast_from(1.0_f32) - gt_a) * bg_c
+    let mut err = F::cast_from(0.0_f32);
+    // No barrier is needed between two colours: s_tile is last read before the second barrier,
+    // and x_conv only written after the next load's one.
+    for c in 0u32..3u32 {
+        let bg_c = if composite {
+            if c == 0u32 {
+                F::cast_from(bg_r)
+            } else if c == 1u32 {
+                F::cast_from(bg_g)
             } else {
-                gt_c
-            };
-            let base = ((local_y * SHARED_X + local_x) * 2u32) as usize;
-            s_tile[base] = pv;
-            s_tile[base + 1] = gt_eff;
-        }
-    }
-    sync_cube();
-
-    // Horizontal 11-tap blur over (pred, gt_eff_c) -> 5 sums per pixel.
-    let lx = UNIT_POS_X + HALO;
-    #[unroll]
-    for pass in 0u32..2u32 {
-        let ly = UNIT_POS_Y + pass * BLOCK_Y;
-        if ly < SHARED_Y {
-            let mut sum_x = F::cast_from(0.0_f32);
-            let mut sum_x2 = F::cast_from(0.0_f32);
-            let mut sum_y = F::cast_from(0.0_f32);
-            let mut sum_y2 = F::cast_from(0.0_f32);
-            let mut sum_xy = F::cast_from(0.0_f32);
-            #[unroll]
-            for d in 1u32..6u32 {
-                let w_d = gw::<F>(comptime![5u32 - d]);
-                let il = (ly * SHARED_X + (lx - d)) as usize;
-                let ir = (ly * SHARED_X + (lx + d)) as usize;
-                let xl = s_tile[il * 2];
-                let yl = s_tile[il * 2 + 1];
-                let xr = s_tile[ir * 2];
-                let yr = s_tile[ir * 2 + 1];
-                sum_x += (xl + xr) * w_d;
-                sum_x2 += (xl * xl + xr * xr) * w_d;
-                sum_y += (yl + yr) * w_d;
-                sum_y2 += (yl * yl + yr * yr) * w_d;
-                sum_xy += (xl * yl + xr * yr) * w_d;
+                F::cast_from(bg_b)
             }
-            let ic = (ly * SHARED_X + lx) as usize;
-            let xc = s_tile[ic * 2];
-            let yc = s_tile[ic * 2 + 1];
-            let wc = gw::<F>(5u32);
-            sum_x += xc * wc;
-            sum_x2 += xc * xc * wc;
-            sum_y += yc * wc;
-            sum_y2 += yc * yc * wc;
-            sum_xy += xc * yc * wc;
-            let base = ((ly * BLOCK_X + UNIT_POS_X) * 5) as usize;
-            x_conv[base] = sum_x;
-            x_conv[base + 1] = sum_x2;
-            x_conv[base + 2] = sum_y;
-            x_conv[base + 3] = sum_y2;
-            x_conv[base + 4] = sum_xy;
-        }
-    }
-    sync_cube();
+        } else {
+            F::cast_from(0.0_f32)
+        };
 
-    // Vertical 11-tap blur, then derive SSIM and emit L1 + SSIM loss.
-    let ly = UNIT_POS_Y + HALO;
-    let lx = UNIT_POS_X;
-    let mut out0 = F::cast_from(0.0_f32);
-    let mut out1 = F::cast_from(0.0_f32);
-    let mut out2 = F::cast_from(0.0_f32);
-    let mut out3 = F::cast_from(0.0_f32);
-    let mut out4 = F::cast_from(0.0_f32);
-    #[unroll]
-    for d in 1u32..6u32 {
-        let w_d = gw::<F>(comptime![5u32 - d]);
-        let bt = (((ly - d) * BLOCK_X + lx) * 5) as usize;
-        let bb = (((ly + d) * BLOCK_X + lx) * 5) as usize;
-        out0 += (x_conv[bt] + x_conv[bb]) * w_d;
-        out1 += (x_conv[bt + 1] + x_conv[bb + 1]) * w_d;
-        out2 += (x_conv[bt + 2] + x_conv[bb + 2]) * w_d;
-        out3 += (x_conv[bt + 3] + x_conv[bb + 3]) * w_d;
-        out4 += (x_conv[bt + 4] + x_conv[bb + 4]) * w_d;
-    }
-    let bc = ((ly * BLOCK_X + lx) * 5) as usize;
-    let wc = gw::<F>(5u32);
-    out0 += x_conv[bc] * wc;
-    out1 += x_conv[bc + 1] * wc;
-    out2 += x_conv[bc + 2] * wc;
-    out3 += x_conv[bc + 3] * wc;
-    out4 += x_conv[bc + 4] * wc;
-
-    let mut loss_out = F::cast_from(0.0_f32);
-    if in_bounds {
-        let zero = F::cast_from(0.0_f32);
-        let two = F::cast_from(2.0_f32);
-        let mu1 = out0;
-        let mu2 = out2;
-        let mu1_sq = mu1 * mu1;
-        let mu2_sq = mu2 * mu2;
-        let sigma1_sq = F::max(zero, out1 - mu1_sq);
-        let sigma2_sq = F::max(zero, out3 - mu2_sq);
-        let sigma12 = out4 - mu1 * mu2;
-        let a = mu1_sq + mu2_sq + F::new(C1);
-        let b = sigma1_sq + sigma2_sq + F::new(C2);
-        let c_top = two * mu1 * mu2 + F::new(C1);
-        let d_top = two * sigma12 + F::new(C2);
-        let raw = (c_top * d_top) / (a * b);
-        let val = clamp(raw, F::cast_from(-1.0_f32), F::cast_from(1.0_f32));
-        if write_stash {
-            // SSIM partials w.r.t. (mu1, sigma1^2, sigma12) for the fused
-            // backward, in exactly the backward kernel's arithmetic order.
-            // The SSIM-window mask is folded in here; the backward applies
-            // only the per-tile chain.
-            let inv_ab = F::cast_from(1.0_f32) / (a * b);
-            let cd = c_top * d_top * inv_ab;
-            let clamped = cd < F::cast_from(-1.0_f32) || cd > F::cast_from(1.0_f32);
-            let mut dmu1 = if clamped {
-                zero
-            } else {
-                two * mu2 * inv_ab * (d_top - c_top)
-                    - two * mu1 * cd * (F::cast_from(1.0_f32) / a - F::cast_from(1.0_f32) / b)
-            };
-            let mut dsigma1 = if clamped { zero } else { -cd / b };
-            let mut dsigma12 = if clamped { zero } else { two * c_top * inv_ab };
-            if mask {
-                let (_, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
-                let m = if window_mask {
-                    select(gt_a > F::cast_from(0.99_f32), F::cast_from(1.0_f32), zero)
+        #[unroll]
+        for s in 0u32..3u32 {
+            let tid = s * threads + thread_rank;
+            if tid < tile_size {
+                let local_y = tid / SHARED_X;
+                let local_x = tid % SHARED_X;
+                let (gy, gx, oob) = coords(tile_y0, tile_x0, local_y, local_x, HALO, h, w);
+                let pv = read_pred::<F>(pred, c, gy, gx, oob, cn, w);
+                let (gt_c, gt_a) = read_gt::<F>(gt_packed, c, gy, gx, oob, w);
+                let gt_eff = if composite {
+                    gt_c + (F::cast_from(1.0_f32) - gt_a) * bg_c
                 } else {
-                    gt_a
+                    gt_c
                 };
-                dmu1 = dmu1 * m;
-                dsigma1 = dsigma1 * m;
-                dsigma12 = dsigma12 * m;
+                let base = ((local_y * SHARED_X + local_x) * 2u32) as usize;
+                s_tile[base] = pv;
+                s_tile[base + 1] = gt_eff;
             }
-            let plane = h * w;
-            let p = pix_y * w + pix_x;
-            partials[(stash_offset + (c * 3u32) * plane + p) as usize] = dmu1;
-            partials[(stash_offset + (c * 3u32 + 1u32) * plane + p) as usize] = dsigma1;
-            partials[(stash_offset + (c * 3u32 + 2u32) * plane + p) as usize] = dsigma12;
         }
+        sync_cube();
 
         let centre = ((UNIT_POS_Y + HALO) * SHARED_X + (UNIT_POS_X + HALO)) as usize;
         let p1 = s_tile[centre * 2];
         let p2 = s_tile[centre * 2 + 1];
-        let l1 = F::abs(p1 - p2);
-        let mut loss_v = F::cast_from(l1_weight) * l1 + F::cast_from(ssim_weight) * val;
-        if mask {
-            let (_, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
-            if window_mask {
-                // Keep pixels are 128 (~0.502) or 255 (1.0); both 0 (ignore) and 64 (~0.251, sky)
-                // receive zero RGB loss.
-                let keep = select(
-                    gt_a > F::cast_from(0.4_f32),
-                    F::cast_from(1.0_f32),
-                    F::cast_from(0.0_f32),
-                );
-                let valid = select(
-                    gt_a > F::cast_from(0.99_f32),
-                    F::cast_from(1.0_f32),
-                    F::cast_from(0.0_f32),
-                );
-                loss_v =
-                    F::cast_from(l1_weight) * l1 * keep + F::cast_from(ssim_weight) * val * valid;
-            } else {
-                loss_v = loss_v * gt_a;
+
+        // Horizontal 11-tap blur over (pred, gt_eff_c) -> 5 sums per pixel.
+        let lx = UNIT_POS_X + HALO;
+        #[unroll]
+        for pass in 0u32..2u32 {
+            let ly = UNIT_POS_Y + pass * BLOCK_Y;
+            if ly < SHARED_Y {
+                let mut sum_x = F::cast_from(0.0_f32);
+                let mut sum_x2 = F::cast_from(0.0_f32);
+                let mut sum_y = F::cast_from(0.0_f32);
+                let mut sum_y2 = F::cast_from(0.0_f32);
+                let mut sum_xy = F::cast_from(0.0_f32);
+                #[unroll]
+                for d in 1u32..6u32 {
+                    let w_d = gw::<F>(comptime![5u32 - d]);
+                    let il = (ly * SHARED_X + (lx - d)) as usize;
+                    let ir = (ly * SHARED_X + (lx + d)) as usize;
+                    let xl = s_tile[il * 2];
+                    let yl = s_tile[il * 2 + 1];
+                    let xr = s_tile[ir * 2];
+                    let yr = s_tile[ir * 2 + 1];
+                    sum_x += (xl + xr) * w_d;
+                    sum_x2 += (xl * xl + xr * xr) * w_d;
+                    sum_y += (yl + yr) * w_d;
+                    sum_y2 += (yl * yl + yr * yr) * w_d;
+                    sum_xy += (xl * yl + xr * yr) * w_d;
+                }
+                let ic = (ly * SHARED_X + lx) as usize;
+                let xc = s_tile[ic * 2];
+                let yc = s_tile[ic * 2 + 1];
+                let wc = gw::<F>(5u32);
+                sum_x += xc * wc;
+                sum_x2 += xc * xc * wc;
+                sum_y += yc * wc;
+                sum_y2 += yc * yc * wc;
+                sum_xy += xc * yc * wc;
+                let base = ((ly * BLOCK_X + UNIT_POS_X) * 5) as usize;
+                x_conv[base] = sum_x;
+                x_conv[base + 1] = sum_x2;
+                x_conv[base + 2] = sum_y;
+                x_conv[base + 3] = sum_y2;
+                x_conv[base + 4] = sum_xy;
             }
         }
-        loss_out = loss_v;
-    }
-    if reduce {
-        // Weighted per-tile sum; the host adds up the tiles. Keeps the
-        // per-pixel map off memory entirely.
-        let total = tile_sum::<F>(loss_out);
-        if UNIT_POS == 0u32 {
-            partials[(c * num_tiles(h, w) + tile_id) as usize] = total * F::cast_from(rgb_weight);
+        sync_cube();
+
+        // Vertical 11-tap blur, then derive SSIM and emit L1 + SSIM loss.
+        let ly = UNIT_POS_Y + HALO;
+        let lx = UNIT_POS_X;
+        let mut out0 = F::cast_from(0.0_f32);
+        let mut out1 = F::cast_from(0.0_f32);
+        let mut out2 = F::cast_from(0.0_f32);
+        let mut out3 = F::cast_from(0.0_f32);
+        let mut out4 = F::cast_from(0.0_f32);
+        #[unroll]
+        for d in 1u32..6u32 {
+            let w_d = gw::<F>(comptime![5u32 - d]);
+            let bt = (((ly - d) * BLOCK_X + lx) * 5) as usize;
+            let bb = (((ly + d) * BLOCK_X + lx) * 5) as usize;
+            out0 += (x_conv[bt] + x_conv[bb]) * w_d;
+            out1 += (x_conv[bt + 1] + x_conv[bb + 1]) * w_d;
+            out2 += (x_conv[bt + 2] + x_conv[bb + 2]) * w_d;
+            out3 += (x_conv[bt + 3] + x_conv[bb + 3]) * w_d;
+            out4 += (x_conv[bt + 4] + x_conv[bb + 4]) * w_d;
         }
-    } else if in_bounds {
-        loss_map[((pix_y * w + pix_x) * cn + c) as usize] = loss_out;
+        let bc = ((ly * BLOCK_X + lx) * 5) as usize;
+        let wc = gw::<F>(5u32);
+        out0 += x_conv[bc] * wc;
+        out1 += x_conv[bc + 1] * wc;
+        out2 += x_conv[bc + 2] * wc;
+        out3 += x_conv[bc + 3] * wc;
+        out4 += x_conv[bc + 4] * wc;
+
+        let mut loss_out = F::cast_from(0.0_f32);
+        if in_bounds {
+            let zero = F::cast_from(0.0_f32);
+            let two = F::cast_from(2.0_f32);
+            let mu1 = out0;
+            let mu2 = out2;
+            let mu1_sq = mu1 * mu1;
+            let mu2_sq = mu2 * mu2;
+            let sigma1_sq = F::max(zero, out1 - mu1_sq);
+            let sigma2_sq = F::max(zero, out3 - mu2_sq);
+            let sigma12 = out4 - mu1 * mu2;
+            let a = mu1_sq + mu2_sq + F::new(C1);
+            let b = sigma1_sq + sigma2_sq + F::new(C2);
+            let c_top = two * mu1 * mu2 + F::new(C1);
+            let d_top = two * sigma12 + F::new(C2);
+            let raw = (c_top * d_top) / (a * b);
+            let val = clamp(raw, F::cast_from(-1.0_f32), F::cast_from(1.0_f32));
+            if growth {
+                err += F::max(zero, F::cast_from(1.0_f32) - d_top / b);
+            }
+            if write_stash {
+                // SSIM partials w.r.t. (mu1, sigma1^2, sigma12) for the fused
+                // backward, in exactly the backward kernel's arithmetic order.
+                // The SSIM-window mask is folded in here; the backward applies
+                // only the per-tile chain.
+                let inv_ab = F::cast_from(1.0_f32) / (a * b);
+                let cd = c_top * d_top * inv_ab;
+                let clamped = cd < F::cast_from(-1.0_f32) || cd > F::cast_from(1.0_f32);
+                let mut dmu1 = if clamped {
+                    zero
+                } else {
+                    two * mu2 * inv_ab * (d_top - c_top)
+                        - two * mu1 * cd * (F::cast_from(1.0_f32) / a - F::cast_from(1.0_f32) / b)
+                };
+                let mut dsigma1 = if clamped { zero } else { -cd / b };
+                let mut dsigma12 = if clamped { zero } else { two * c_top * inv_ab };
+                if mask {
+                    let (_, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
+                    let m = if window_mask {
+                        select(gt_a > F::cast_from(0.99_f32), F::cast_from(1.0_f32), zero)
+                    } else {
+                        gt_a
+                    };
+                    dmu1 = dmu1 * m;
+                    dsigma1 = dsigma1 * m;
+                    dsigma12 = dsigma12 * m;
+                }
+                let plane = h * w;
+                let p = pix_y * w + pix_x;
+                partials[(stash_offset + (c * 3u32) * plane + p) as usize] = dmu1;
+                partials[(stash_offset + (c * 3u32 + 1u32) * plane + p) as usize] = dsigma1;
+                partials[(stash_offset + (c * 3u32 + 2u32) * plane + p) as usize] = dsigma12;
+            }
+
+            let l1 = F::abs(p1 - p2);
+            let mut loss_v = F::cast_from(l1_weight) * l1 + F::cast_from(ssim_weight) * val;
+            if mask {
+                let (_, gt_a) = read_gt::<F>(gt_packed, c, pix_y, pix_x, false, w);
+                if window_mask {
+                    // Keep pixels are 128 (~0.502) or 255 (1.0); both 0 (ignore) and 64 (~0.251, sky)
+                    // receive zero RGB loss.
+                    let keep = select(
+                        gt_a > F::cast_from(0.4_f32),
+                        F::cast_from(1.0_f32),
+                        F::cast_from(0.0_f32),
+                    );
+                    let valid = select(
+                        gt_a > F::cast_from(0.99_f32),
+                        F::cast_from(1.0_f32),
+                        F::cast_from(0.0_f32),
+                    );
+                    loss_v =
+                        F::cast_from(l1_weight) * l1 * keep + F::cast_from(ssim_weight) * val * valid;
+                } else {
+                    loss_v = loss_v * gt_a;
+                }
+            }
+            loss_out = loss_v;
+        }
+        if reduce {
+            // Weighted per-tile sum; the host adds up the tiles. Keeps the
+            // per-pixel map off memory entirely.
+            let total = tile_sum::<F>(&mut sums, loss_out);
+            if UNIT_POS == 0u32 {
+                partials[(c * num_tiles(h, w) + tile_id) as usize] = total * F::cast_from(rgb_weight);
+            }
+        } else if in_bounds {
+            loss_map[((pix_y * w + pix_x) * cn + c) as usize] = loss_out;
+        }
     }
+    if growth {
+        if in_bounds {
+            error_map[(pix_y * w + pix_x) as usize] =
+                growth_error::<F>(gt_packed, err, pix_y, pix_x, h, w, edge_weight, mask, window_mask);
+        }
+    }
+}
+
+/// The growth error of a pixel from the sum of `max(0, 1 - cs)` over its colours: their mean,
+/// raised by the target's edges, or -1 where the SSIM term has no valid window.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn growth_error<F: Float>(
+    gt_packed: &Tensor<u32>,
+    err: F,
+    pix_y: u32,
+    pix_x: u32,
+    h: u32,
+    w: u32,
+    edge_weight: f32,
+    #[comptime] mask: bool,
+    #[comptime] window_mask: bool,
+) -> F {
+    let zero = F::cast_from(0.0_f32);
+    let mut v = err * F::cast_from(1.0_f32 / 3.0_f32);
+    if edge_weight > 0.0f32 {
+        let mut gx = 0.0f32;
+        let mut gy = 0.0f32;
+        let mut all_valid = true;
+        for ky in 0u32..3u32 {
+            for kx in 0u32..3u32 {
+                let y = clamp(pix_y as i32 + ky as i32 - 1i32, 0i32, h as i32 - 1i32) as u32;
+                let x = clamp(pix_x as i32 + kx as i32 - 1i32, 0i32, w as i32 - 1i32) as u32;
+                let p = gt_packed[(y*w+x) as usize];
+                let luminance = (0.2126f32*(p&255u32) as f32 + 0.7152f32*((p>>8u32)&255u32) as f32
+                    + 0.0722f32*((p>>16u32)&255u32) as f32) / 255.0f32;
+                let wx = select(ky == 1u32, 2.0f32, 1.0f32) * (kx as f32 - 1.0f32);
+                let wy = select(kx == 1u32, 2.0f32, 1.0f32) * (ky as f32 - 1.0f32);
+                gx += wx*luminance; gy += wy*luminance;
+                if mask { all_valid = all_valid && (p >> 24u32) == 255u32; }
+            }
+        }
+        let edge = select(all_valid, min(f32::sqrt(gx*gx+gy*gy)*0.25f32, 1.0f32), 0.0f32);
+        v *= F::cast_from(1.0f32 + edge_weight*edge);
+    }
+    if mask {
+        let (_, gt_a) = read_gt::<F>(gt_packed, 0u32, pix_y, pix_x, false, w);
+        let ignored = F::cast_from(-1.0_f32);
+        if window_mask {
+            v = select(gt_a > F::cast_from(0.99_f32), v, ignored);
+        } else {
+            v = select(gt_a > zero, v * gt_a, ignored);
+        }
+    }
+    v
 }
 
 /// Growth error map `[H, W]`: per pixel, the RGB mean of `max(0, 1 - cs)`,
@@ -447,7 +655,7 @@ pub fn image_loss_forward_kernel<F: Float>(
 /// One cube per 16x16 tile walks the three channels in turn, reusing the
 /// forward kernel's shared layout, so the map is the only output.
 #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn growth_error_map_kernel<F: Float>(
     pred: &Tensor<F>,
     gt_packed: &Tensor<u32>,
@@ -591,37 +799,8 @@ pub fn growth_error_map_kernel<F: Float>(
     }
 
     if in_bounds {
-        let mut v = err * F::cast_from(1.0_f32 / 3.0_f32);
-        if edge_weight > 0.0f32 {
-            let mut gx = 0.0f32;
-            let mut gy = 0.0f32;
-            let mut all_valid = true;
-            for ky in 0u32..3u32 {
-                for kx in 0u32..3u32 {
-                    let y = clamp(pix_y as i32 + ky as i32 - 1i32, 0i32, h as i32 - 1i32) as u32;
-                    let x = clamp(pix_x as i32 + kx as i32 - 1i32, 0i32, w as i32 - 1i32) as u32;
-                    let p = gt_packed[(y*w+x) as usize];
-                    let luminance = (0.2126f32*(p&255u32) as f32 + 0.7152f32*((p>>8u32)&255u32) as f32
-                        + 0.0722f32*((p>>16u32)&255u32) as f32) / 255.0f32;
-                    let wx = select(ky == 1u32, 2.0f32, 1.0f32) * (kx as f32 - 1.0f32);
-                    let wy = select(kx == 1u32, 2.0f32, 1.0f32) * (ky as f32 - 1.0f32);
-                    gx += wx*luminance; gy += wy*luminance;
-                    if mask { all_valid = all_valid && (p >> 24u32) == 255u32; }
-                }
-            }
-            let edge = select(all_valid, min(f32::sqrt(gx*gx+gy*gy)*0.25f32, 1.0f32), 0.0f32);
-            v *= F::cast_from(1.0f32 + edge_weight*edge);
-        }
-        if mask {
-            let (_, gt_a) = read_gt::<F>(gt_packed, 0u32, pix_y, pix_x, false, w);
-            let ignored = F::cast_from(-1.0_f32);
-            if window_mask {
-                v = select(gt_a > F::cast_from(0.99_f32), v, ignored);
-            } else {
-                v = select(gt_a > zero, v * gt_a, ignored);
-            }
-        }
-        error_map[(pix_y * w + pix_x) as usize] = v;
+        error_map[(pix_y * w + pix_x) as usize] =
+            growth_error::<F>(gt_packed, err, pix_y, pix_x, h, w, edge_weight, mask, window_mask);
     }
 }
 
@@ -634,7 +813,7 @@ pub fn growth_error_map_kernel<F: Float>(
 /// layout's ~28 KiB would trip Apple's 32 KiB threadgroup limit under
 /// that doubled accounting.
 #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn image_loss_backward_kernel<F: Float>(
     pred: &Tensor<F>,
     gt_packed: &Tensor<u32>,
@@ -654,6 +833,8 @@ pub fn image_loss_backward_kernel<F: Float>(
     #[comptime] mask: bool,
     #[comptime] window_mask: bool,
     #[comptime] alpha_match: bool,
+    detail_weight: f32,
+    #[comptime] detail_row: u32,
 ) {
     let c = CUBE_POS_Z;
     let tile_y0 = CUBE_POS_Y * BLOCK_Y_BWD;
@@ -1045,8 +1226,25 @@ pub fn image_loss_backward_kernel<F: Float>(
                 chain_centre = chain_centre * gt_a;
             }
         }
-        dl_dpred[pix_idx] = F::cast_from(ssim_weight) * ssim_grad
+        let mut g = F::cast_from(ssim_weight) * ssim_grad
             + F::cast_from(l1_weight) * l1_sign * chain_centre;
+        if detail_row > 0u32 {
+            g += detail_gradient_at::<F>(
+                pred,
+                gt_packed,
+                dl_dpartials,
+                c,
+                pix_y,
+                pix_x,
+                h,
+                w,
+                cn,
+                F::cast_from(detail_weight),
+                detail_row,
+                mask,
+            );
+        }
+        dl_dpred[pix_idx] = g;
     }
 }
 
@@ -1055,7 +1253,7 @@ pub fn image_loss_backward_kernel<F: Float>(
 /// `chain * partials` remains. Same arithmetic order as
 /// `image_loss_backward_kernel`'s second stage.
 #[allow(clippy::assign_op_pattern, clippy::fn_params_excessive_bools)]
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn image_loss_backward_stash_kernel<F: Float>(
     pred: &Tensor<F>,
     gt_packed: &Tensor<u32>,
@@ -1077,6 +1275,8 @@ pub fn image_loss_backward_stash_kernel<F: Float>(
     #[comptime] window_mask: bool,
     #[comptime] alpha_match: bool,
     stash_offset: u32,
+    detail_weight: f32,
+    #[comptime] detail_row: u32,
 ) {
     let c = CUBE_POS_Z;
     let tile_y0 = CUBE_POS_Y * BLOCK_Y;
@@ -1305,15 +1505,32 @@ pub fn image_loss_backward_stash_kernel<F: Float>(
                 chain_centre = chain_centre * gt_a;
             }
         }
-        dl_dpred[pix_idx] = F::cast_from(ssim_weight) * ssim_grad
+        let mut g = F::cast_from(ssim_weight) * ssim_grad
             + F::cast_from(l1_weight) * l1_sign * chain_centre;
+        if detail_row > 0u32 {
+            g += detail_gradient_at::<F>(
+                pred,
+                gt_packed,
+                dl_dpartials,
+                c,
+                pix_y,
+                pix_x,
+                h,
+                w,
+                cn,
+                F::cast_from(detail_weight),
+                detail_row,
+                mask,
+            );
+        }
+        dl_dpred[pix_idx] = g;
     }
 }
 
 /// Decode `gt_packed` to `[H, W, 3]` f32 RGB. Comptime `composite` gates
 /// the `gt + (1 - gt.a) * bg` math; callers pass false when the source
 /// has no real alpha or when `bg == 0`. Used by the LPIPS path.
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn unpack_gt_rgb_kernel<F: Float>(
     gt_packed: &Tensor<u32>,
     out: &mut Tensor<F>,
@@ -1343,4 +1560,15 @@ pub fn unpack_gt_rgb_kernel<F: Float>(
     out[base] = F::cast_from(r);
     out[base + 1] = F::cast_from(g);
     out[base + 2] = F::cast_from(b);
+}
+
+/// `[H, W]`: `weight` on kept pixels (packed alpha 128 or more), 0 on ignored and sky pixels.
+#[cube(launch, launch_unchecked)]
+pub fn kept_weights_kernel<F: Float>(gt_packed: &Tensor<u32>, out: &mut Tensor<F>, pixels: u32, weight: f32) {
+    let i = ABSOLUTE_POS as u32;
+    if i >= pixels {
+        terminate!();
+    }
+    let kept = (gt_packed[i as usize] >> 31u32) == 1u32;
+    out[i as usize] = F::cast_from(select(kept, weight, 0.0f32));
 }

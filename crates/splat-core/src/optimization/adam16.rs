@@ -352,7 +352,7 @@ mod kernels {
             rounded | ((bits >> 16u32) & 0x8000u32)
         }
     }
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn pack(input: &Tensor<f32>, output: &mut Tensor<u32>, elements: u32) {
         let pair = ABSOLUTE_POS as u32;
         if pair * 2u32 >= elements {
@@ -368,14 +368,14 @@ mod kernels {
         }
         output[pair as usize] = word;
     }
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     pub fn unpack(input: &Tensor<u32>, output: &mut Tensor<f32>, elements: u32) {
         let i = ABSOLUTE_POS as u32;
         if i < elements {
             output[i as usize] = decode(input[(i / 2u32) as usize], i % 2u32);
         }
     }
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn row_moment(
         v: &mut Tensor<u32>,
@@ -462,7 +462,7 @@ mod kernels {
     /// Selective 1-thread-per-splat SH Adam kernel: skips invisible splats before
     /// touching `param`, `m`, or `means`, and evaluates each SH basis once for all
     /// 3 RGB channels with a single normalized view direction per visible splat.
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn sh_step_selective(
         param: &mut Tensor<f32>,
@@ -583,7 +583,7 @@ mod kernels {
         }
     }
 
-    #[cube(launch)]
+    #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         param: &mut Tensor<f32>,
@@ -696,7 +696,7 @@ impl Adam16Ops for CubeBackend {
         let n = input.shape().num_elements();
         let out = crate::gpu::create_tensor([n.div_ceil(2)], &input.device, DType::U32);
         let dim = CubeDim::new_1d(256);
-        kernels::pack::launch(
+        crate::gpu::launch_kernel!(kernels::pack, [],
             &input.client,
             calculate_cube_count_elemwise(&input.client, n.div_ceil(2), dim),
             dim,
@@ -712,7 +712,7 @@ impl Adam16Ops for CubeBackend {
         let input = into_contiguous(input);
         let out = crate::gpu::create_tensor([elements], &input.device, DType::F32);
         let dim = CubeDim::new_1d(256);
-        kernels::unpack::launch(
+        crate::gpu::launch_kernel!(kernels::unpack, [],
             &input.client,
             calculate_cube_count_elemwise(&input.client, elements, dim),
             dim,
@@ -837,7 +837,7 @@ fn launch(
     let client = &param.client;
     let dim = CubeDim::new_1d(256);
     if reduced {
-        kernels::row_moment::launch(
+        crate::gpu::launch_kernel!(kernels::row_moment, [],
             client,
             calculate_cube_count_elemwise(client, rows.div_ceil(2), dim),
             dim,
@@ -862,7 +862,7 @@ fn launch(
     let bias1 = 1. / (1. - beta1.powi(time as i32));
     let bias2 = 1. / (1. - beta2.powi(time as i32));
     if selective && color && reduced && width == 48 && scale_div == 3 {
-        kernels::sh_step_selective::launch(
+        crate::gpu::launch_kernel!(kernels::sh_step_selective, [],
             client,
             calculate_cube_count_elemwise(client, rows, dim),
             dim,
@@ -889,7 +889,7 @@ fn launch(
         );
         return;
     }
-    kernels::step::launch(
+    crate::gpu::launch_kernel!(kernels::step, [],
         client,
         calculate_cube_count_elemwise(client, n.div_ceil(2), dim),
         dim,

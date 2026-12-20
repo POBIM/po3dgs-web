@@ -14,7 +14,7 @@ use super::helpers::{
 
 pub const WG_SIZE: u32 = 256;
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 pub fn map_gaussians_to_intersect_kernel(
     active_tiles: &Tensor<u32>,
     projected: &Tensor<f32>,

@@ -129,7 +129,7 @@ impl AtomicAddF32 for CasAtomicAdd {
     }
 }
 
-#[cube(launch)]
+#[cube(launch, launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
     compact_gid_from_isect: &Tensor<u32>,
@@ -436,8 +436,7 @@ fn accumulate_grads_for_batch(
 
     let mut grad = zero_grad();
 
-    let mut i = 0u32;
-    while i < total_iters {
+    for i in 0u32..total_iters {
         let mut active_iter = splat_active && i >= UNIT_POS && (i - UNIT_POS) < active_pixels;
         if active_iter {
             let pixel_rank = i - UNIT_POS;
@@ -588,7 +587,6 @@ fn accumulate_grads_for_batch(
         }
 
         sync_cube();
-        i += 1u32;
     }
     grad
 }
