@@ -5,24 +5,18 @@ export interface ModelFile {
   bytes: number;
   sha256: string;
 }
-/** What the shaders of net.ts need to find their weights. */
-export interface WeightIndex {
-  /** Patches of the vision transformer along each side. */
-  grid: number;
-  /** Part, offset and length in bytes of every tensor. */
-  index: Record<string, [number, number, number]>;
+/** Part, offset and length in bytes of every tensor of a network. */
+export type WeightIndex = Record<string, [number, number, number]>;
+/** The weights of a network: as files in the manifest, as bytes once they are loaded. */
+export interface Stored<Part> {
+  index: WeightIndex;
+  parts: Part[];
 }
 /** `manifest.json`, as tools/loma-bench/convert.py writes it beside the model files. */
-export interface ModelManifest {
-  /** Weights of the detector and the descriptor, in parts small enough for GitHub. */
-  network: WeightIndex & { parts: ModelFile[] };
-  /** An ONNX graph. */
-  matcher: ModelFile;
-}
-
-export interface Models {
-  network: WeightIndex & { parts: Uint8Array<ArrayBuffer>[] };
-  matcher: Uint8Array<ArrayBuffer>;
+export interface Models<Part = Uint8Array<ArrayBuffer>> {
+  /** The detector and the descriptor. `grid`: patches of its vision transformer along each side. */
+  network: Stored<Part> & { grid: number };
+  matcher: Stored<Part>;
 }
 
 /** Times a file is asked for again without getting any further. */
@@ -142,7 +136,8 @@ export async function loadModels(
   onProgress?: (loadedBytes: number, totalBytes: number) => void,
   signal?: AbortSignal
 ): Promise<Models> {
-  const { manifest, data } = await loadFiles<ModelManifest>(base, ({ matcher, network }) => [matcher, ...network.parts], onProgress, signal);
-  const [matcher, ...parts] = data;
-  return { network: { ...manifest.network, parts }, matcher };
+  const { manifest, data } = await loadFiles<Models<ModelFile>>(base, ({ matcher, network }) => [...matcher.parts, ...network.parts], onProgress, signal);
+  const { matcher, network } = manifest;
+  const split = matcher.parts.length;
+  return { matcher: { ...matcher, parts: data.slice(0, split) }, network: { ...network, parts: data.slice(split) } };
 }

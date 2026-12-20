@@ -98,13 +98,17 @@ async function matchPairs(
 ): Promise<void> {
   const total = pairs.length / 2;
   events?.progress(0, total);
-  const start = (k: number) => frontend.match(features[pairs[2 * k]], features[pairs[2 * k + 1]]);
-  // The GPU works on the next pair while this thread checks the geometry of the last one.
-  let next = total > 0 ? start(0) : null;
+  // The GPU works on the next pairs while this thread checks the geometry of the last one. It only
+  // gets their work when this thread is free again, so they have to be started a pair earlier.
+  const ahead: Promise<LomaMatches>[] = [];
   for (let k = 0; k < total; k++) {
-    const found = await next!;
-    next = k + 1 < total ? start(k + 1) : null;
-    next?.catch(() => undefined);
+    while (ahead.length < 3 && k + ahead.length < total) {
+      const at = 2 * (k + ahead.length);
+      const task = frontend.match(features[pairs[at]], features[pairs[at + 1]]);
+      task.catch(() => undefined);
+      ahead.push(task);
+    }
+    const found = await ahead.shift()!;
     session.addMatches(pairs[2 * k], pairs[2 * k + 1], found.matches, found.confidence);
     events?.pair(session, pairs[2 * k], pairs[2 * k + 1], pass);
     report(k + 1, total);

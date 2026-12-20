@@ -1,20 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from POMap (POMap/scripts/prepare_loma_coreml.py and build_loma_coreml_program.py).
-"""Write the LoMa-B networks for WebGPU: weights for our own shaders, and an ONNX graph.
+"""Write the weights of the LoMa-B networks for our own WebGPU shaders.
 
 The weights are the ones their authors trained on commercially licensed data only. They publish
 them as a PyTorch checkpoint, which is a ZIP file of plain arrays: numpy reads it, PyTorch is not
 needed. The detector's weights come from its ONNX file.
 
-* detector (DaD) and descriptor (DeDoDe-G: DINOv2 ViT-L/14 beside a VGG-19, and a decoder) run in
-  the shaders of packages/sdk/src/loma/net.ts. They get their weights here as 4x4 blocks, in the
-  order the shaders read them. Batch norms are folded into their convolutions. The linear layers of
-  the ViT, 93% of all weights, are stored with 4 bits a weight (blocks of 32 weights with a scale
-  and an offset each); everything else is FP16. The ViT sees the image at 448 x 448 instead of
-  784 x 784, so its position embedding is resized here.
-* matcher: an ONNX graph written from the checkpoint, for onnxruntime-web. It has fused
-  MultiHeadAttention and RotaryEmbedding, and q/k/v as separate blocks. It returns the two arg-max
-  rows and the best score; the mutual check runs in TypeScript. The assignment head computes in FP32.
+Every weight goes into the order in which the shaders read it: 4x4 blocks for most layers.
+
+* detector (DaD) and descriptor (DeDoDe-G: DINOv2 ViT-L/14 beside a VGG-19, and a decoder), for
+  packages/sdk/src/loma/net.ts. Batch norms are folded into their convolutions. The linear layers
+  of the ViT, 93% of all weights, are stored with 4 bits a weight (blocks of 32 weights with a
+  scale and an offset each); everything else is FP16. The ViT sees the image at 448 x 448 instead
+  of 784 x 784, so its position embedding is resized here.
+* matcher, for packages/sdk/src/loma/matcher.ts: FP16, with q/k/v as separate blocks.
 
 usage: convert.py MODELS_DIR OUT_DIR    (needs numpy and onnx; 2 GB of memory, no GPU)
 """
@@ -30,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 import onnx
-from onnx import TensorProto as T, helper as H, numpy_helper as N
+from onnx import numpy_helper as N
 
 SOURCES = {  # assets of github.com/davnords/storage, release `loma`
     'loma_detector.onnx': 'b6af99c5e730034ac9b675d1ebe05d0679af4569a3c26f10a6a50f91e02dc512',
@@ -95,41 +94,6 @@ def checkpoint(path):
             return tensors[name]()
 
     return Tensors()
-
-
-class Graph:
-    """Collects nodes and initializers; floating-point initializers are stored as FP16."""
-
-    def __init__(self):
-        self.nodes, self.inits, self.names, self.n = [], {}, {}, 0
-
-    def const(self, value, name=None):
-        value = np.asarray(value)
-        if name is None:  # both images use the same weights: store them once
-            key = (value.dtype.str, value.shape, hashlib.sha256(value.tobytes()).digest())
-            name = self.names.setdefault(key, f'c{len(self.inits)}')
-        if name not in self.inits:
-            self.inits[name] = N.from_array(value, name)
-        return name
-
-    def op(self, kind, *inputs, out=None, outputs=1, domain=None, **attrs):
-        self.n += 1
-        outs = [out] if out else [f'{kind.lower()}_{self.n}' + (f'_{i}' if outputs > 1 else '') for i in range(outputs)]
-        inputs = [self.const(i) if isinstance(i, np.ndarray) else i for i in inputs]
-        self.nodes.append(H.make_node(kind, inputs, outs, name=f'n{self.n}', domain=domain, **attrs))
-        return outs if outputs > 1 else outs[0]
-
-    def cast(self, x, to, out=None):
-        return self.op('Cast', x, to=to, out=out)
-
-    def model(self, name, inputs, outputs):
-        used = {i for n in self.nodes for i in n.input}
-        info = lambda items: [H.make_tensor_value_info(n, t, s) for n, t, s in items]
-        g = H.make_graph(self.nodes, name, info(inputs), info(outputs), [v for k, v in self.inits.items() if k in used])
-        m = H.make_model(g, opset_imports=[H.make_opsetid('', 18), H.make_opsetid('com.microsoft', 1)], producer_name='po3dgs-web')
-        m.ir_version = 10
-        onnx.checker.check_model(m)
-        return m
 
 
 def half(value):
@@ -292,70 +256,38 @@ def descriptor(s, w):
     s.vector('desc.shift', shift)
 
 
-def matcher(w):
-    g = Graph()
-    kind = T.FLOAT16
-
-    def stored(value):
-        return g.const(half(value))
-
-    def linear(x, weight, bias):
-        return g.op('Add', g.op('MatMul', x, stored(weight.T)), stored(bias))
-
-    def lin(x, name):
-        return linear(x, w[name + '.weight'], w[name + '.bias'])
-
-    def qkv_rows(t):  # the checkpoint interleaves q, k and v in the last axis of (heads, dim, 3)
+def matcher(s, w):
+    def rows(t):  # the checkpoint interleaves q, k and v in the last axis of (heads, dim, 3)
         order = PERM if t < 2 else np.arange(DIM)
         return np.array([h * DIM * 3 + d * 3 + t for h in range(HEADS) for d in order])
 
-    def attend(q, k, v):
-        return g.op('MultiHeadAttention', q, k, v, domain='com.microsoft', num_heads=HEADS)
-
-    def rope(x, position, cos, sin):
-        return g.op('RotaryEmbedding', x, position, cos, sin, domain='com.microsoft', num_heads=HEADS, rotary_embedding_dim=DIM)
-
-    def ffn(x, message, name):
-        y = lin(g.op('Concat', x, message, axis=-1), name + 'ffn.0')
-        y = g.op('LayerNormalization', y, stored(w[name + 'ffn.1.weight']), stored(w[name + 'ffn.1.bias']), axis=-1, epsilon=1e-5)
-        y = g.op('Gelu', y, domain='com.microsoft')
-        return g.op('Add', x, lin(y, name + 'ffn.3'))
-
-    x, rotary = [], []
-    for i in '01':
-        # Keypoints stay FP32: the rotary phases reach tens of radians.
-        phase = g.op('MatMul', f'kpts{i}', g.const(np.ascontiguousarray(w['posenc.Wr.weight'].T)))
-        flat = np.array([-1, DIM // 2], np.int64)
-        rotary.append([f'position{i}'] + [g.cast(g.op('Reshape', g.op(f, phase), flat), kind) for f in ('Cos', 'Sin')])
-        x.append(g.cast(f'desc{i}', kind))
+    # In FP32: the rotary phases reach tens of radians.
+    s.add('frequencies', np.ascontiguousarray(w['posenc.Wr.weight'].T, np.float32))
     for layer in range(LAYERS):
-        name = f'transformers.{layer}.self_attn.'
-        for i in range(2):
-            q, k, v = [linear(x[i], w[name + 'Wqkv.weight'][qkv_rows(t)], w[name + 'Wqkv.bias'][qkv_rows(t)]) for t in range(3)]
-            out = attend(rope(q, *rotary[i]), rope(k, *rotary[i]), v)
-            x[i] = ffn(x[i], lin(out, name + 'out_proj'), name)
-        name = f'transformers.{layer}.cross_attn.'
-        qk, v = [[lin(x[i], name + n) for i in range(2)] for n in ('to_qk', 'to_v')]
-        messages = [lin(attend(qk[i], qk[1 - i], v[1 - i]), name + 'to_out') for i in range(2)]
-        x = [ffn(x[i], messages[i], name) for i in range(2)]
-    f = f'log_assignment.{LAYERS - 1}.final_proj'
-    a, b = [g.cast(g.op('Mul', lin(x[i], f), stored(np.float32(0.25))), T.FLOAT) for i in range(2)]
-    similarity = g.op('MatMul', a, g.op('Transpose', b, perm=[0, 2, 1]))
-    p = g.op('Mul', g.op('Softmax', similarity, axis=2), g.op('Softmax', similarity, axis=1))
-    g.cast(g.op('ReduceMax', p, np.array([2], np.int64), keepdims=0), T.FLOAT, out='score0')
-    g.cast(g.op('ArgMax', p, axis=2, keepdims=0), T.INT32, out='best0')
-    g.cast(g.op('ArgMax', p, axis=1, keepdims=0), T.INT32, out='best1')
-    inputs = []
-    for i in '01':
-        inputs += [(f'kpts{i}', T.FLOAT, ['batch', f'n{i}', 2]), (f'desc{i}', T.FLOAT, ['batch', f'n{i}', DESCRIPTOR]),
-                   (f'position{i}', T.INT64, ['batch', f'n{i}'])]
-    return g.model('loma_matcher', inputs, [('score0', T.FLOAT, ['batch', 'n0']), ('best0', T.INT32, ['batch', 'n0']), ('best1', T.INT32, ['batch', 'n1'])])
+        for kind in ('self', 'cross'):
+            name, to = f'transformers.{layer}.{kind}_attn.', f'{layer}.{kind}.'
+            if kind == 'self':
+                order = np.concatenate([rows(t) for t in range(3)])
+                s.dense(to + 'heads', w[name + 'Wqkv.weight'][order], w[name + 'Wqkv.bias'][order])
+            else:  # queries and keys are the same
+                s.dense(to + 'heads', *[np.concatenate([w[f'{name}{n}.{k}'] for n in ('to_qk', 'to_v')]) for k in ('weight', 'bias')])
+            # The output layer of the attention is folded into the next one, which takes the token as well.
+            out = name + ('out_proj' if kind == 'self' else 'to_out')
+            weight, bias = w[name + 'ffn.0.weight'], w[name + 'ffn.0.bias']
+            message = weight[:, WIDTH:]
+            s.dense(to + 'in0', weight[:, :WIDTH])
+            s.dense(to + 'in1', message @ w[out + '.weight'], message @ w[out + '.bias'] + bias)
+            s.vector(to + 'norm.s', w[name + 'ffn.1.weight'])
+            s.vector(to + 'norm.b', w[name + 'ffn.1.bias'])
+            s.dense(to + 'out', w[name + 'ffn.3.weight'], w[name + 'ffn.3.bias'])
+    final = f'log_assignment.{LAYERS - 1}.final_proj.'
+    s.dense('final', w[final + 'weight'], w[final + 'bias'])
 
 
-def write(out, name, suffix, data):
+def write(out, name, data):
     """A file named by its hash, and its entry in the manifest."""
     digest = hashlib.sha256(data).hexdigest()
-    file = f'{name}.{digest[:12]}.{suffix}'
+    file = f'{name}.{digest[:12]}.bin'
     (out / file).write_bytes(data)
     print(f'{file}: {len(data) / 1e6:.1f} MB', flush=True)
     return {'file': file, 'bytes': len(data), 'sha256': digest}
@@ -370,17 +302,12 @@ def main():
     for old in a.out.glob('loma_*'):
         old.unlink()
     tensors = checkpoint(checked(a.models, 'commercial_loma_B.pt'))
-    weights = Weights()
-    detector(weights, onnx.load(checked(a.models, 'loma_detector.onnx')))
-    descriptor(weights, tensors)
-    manifest = {
-        'network': {
-            'grid': VIT_GRID,
-            'parts': [write(a.out, 'loma_network', 'bin', part) for part in weights.parts],
-            'index': weights.index,
-        },
-        'matcher': write(a.out, 'loma_matcher', 'onnx', matcher(tensors).SerializeToString(deterministic=True)),
-    }
+    extractor, pairs = Weights(), Weights()
+    detector(extractor, onnx.load(checked(a.models, 'loma_detector.onnx')))
+    descriptor(extractor, tensors)
+    matcher(pairs, tensors)
+    stored = lambda name, weights: {'index': weights.index, 'parts': [write(a.out, name, part) for part in weights.parts]}
+    manifest = {'network': {'grid': VIT_GRID, **stored('loma_network', extractor)}, 'matcher': stored('loma_matcher', pairs)}
     (a.out / 'manifest.json').write_text(json.dumps(manifest) + '\n')
 
 

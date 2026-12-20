@@ -2,8 +2,8 @@
 // Runs the SDK's LoMa frontend in headless Chrome on WebGPU and compares it with desktop POMap.
 //
 //   node tools/loma-bench/run.mjs --models <folder from convert.py> --job <desktop job folder>
-//                                 [--frames all | 12,11,6] [--no-matcher-only] [--batch 1] [--repeat 1] [--json out.json] [--timeout s]
-//                                 [--provider '{"preferredLayout":"NHWC"}'] [--profile] [--save <folder for the raw results>]
+//                                 [--frames all | 12,11,6] [--no-matcher-only] [--repeat 1] [--json out.json] [--timeout s]
+//                                 [--save <folder for the raw results>]
 //
 // The job folder is only read: source_images, masks, pomap/coarse/features and pomap/coarse/matches.
 // All pairs that desktop matched among the chosen frames are compared.
@@ -34,14 +34,12 @@ const saved = new Map();
 /** The SDK's TypeScript as a browser module. Workers have no import maps, so paths are rewritten. */
 const compile = (file) =>
   ts.transpileModule(readFileSync(file, "utf8"), { compilerOptions: { target: "ES2022", module: "ESNext" } }).outputText
-    .replace(/from "onnxruntime-web\/webgpu"/g, 'from "/ort/ort.webgpu.bundle.min.mjs"')
     .replace(/from "(\.\.?\/[^"]+)"/g, 'from "$1.ts"');
 
 function answer(path) {
   const [, kind, name = ""] = path.match(/^\/([^/]*)\/?(.*)$/);
   if (path === "/") return ["text/html", "<!doctype html><title>LoMa</title><link rel=\"icon\" href=\"data:,\">"];
   if (path.endsWith(".ts")) return ["text/javascript", compile(join(root, path))];
-  if (kind === "ort") return [name.endsWith(".wasm") ? "application/wasm" : "text/javascript", readFileSync(join(root, "node_modules/onnxruntime-web/dist", basename(name)))];
   if (kind === "models") return ["application/octet-stream", readFileSync(join(models, basename(name)))];
   if (kind === "images") return ["image/jpeg", readFileSync(join(folder, "source_images", `frame_${name.padStart(6, "0")}.jpg`))];
   if (kind === "masks") return ["image/png", readFileSync(join(folder, "masks", `frame_${name.padStart(6, "0")}.jpg.png`))];
@@ -102,7 +100,7 @@ try {
   await call("Runtime.enable");
   await call("Log.enable");
   await call("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
-  const job = { ...set, batch: Number(opt("batch", 1)), repeat: Number(opt("repeat", 1)), provider: JSON.parse(opt("provider", "{}")), profile: args.includes("--profile"), matcherOnly: !args.includes("--no-matcher-only") };
+  const job = { ...set, repeat: Number(opt("repeat", 1)), matcherOnly: !args.includes("--no-matcher-only") };
   const expression = `new Promise((ok) => {
     const start = () => {
       const worker = new Worker("/tools/loma-bench/worker.ts", { type: "module" });

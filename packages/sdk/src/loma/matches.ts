@@ -6,7 +6,7 @@ import type { LomaFeatures, LomaMatches } from "./types";
 const NETWORK_THRESHOLD = Math.fround(0.1);
 
 /** Keypoints in [-1, 1], as the matcher takes them, in FP32 arithmetic like desktop. */
-export function normalizedKeypoints({ count, keypoints, width, height }: LomaFeatures): Float32Array {
+export function normalizedKeypoints({ count, keypoints, width, height }: Pick<LomaFeatures, "count" | "keypoints" | "width" | "height">) {
   const out = new Float32Array(count * 2);
   for (let i = 0; i < count; i++) {
     out[2 * i] = Math.fround(Math.fround(2 * keypoints[2 * i]) / width) - 1;

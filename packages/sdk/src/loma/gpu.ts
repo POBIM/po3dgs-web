@@ -2,7 +2,7 @@
 /// <reference types="@webgpu/types" />
 import { LomaUnsupportedError } from "./types";
 
-/** Limits ONNX Runtime makes use of when the adapter offers more than the WebGPU minimum. */
+/** Limits the networks make use of when the adapter offers more than the WebGPU minimum. */
 const LIMITS = [
   "maxBufferSize",
   "maxStorageBufferBindingSize",
