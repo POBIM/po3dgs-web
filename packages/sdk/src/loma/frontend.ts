@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// Adapted from POMap (POMap/src/loma.rs: extract_impl, write_body, CoremlMatcher).
-import * as ort from "onnxruntime-web/webgpu";
+// Adapted from POMap (POMap/src/loma.rs: extract_impl, write_body).
 import { LomaGpu } from "./gpu";
 import { decodeKeypoints, type Detections } from "./keypoints";
 import { mutualMatches, normalizedKeypoints } from "./matches";
+import { MatcherNet } from "./matcher";
 import { loadModels } from "./models";
 import { DescriptorNet, DetectorNet, uploadWeights, type Weights } from "./net";
 import { detectorSize, resizeRgba } from "./preprocess";
@@ -13,8 +13,6 @@ import { DESCRIPTOR_LENGTH, type LomaFeatures, type LomaMatches, type RgbaImage 
 export interface LomaOptions {
   /** Folder that serves `manifest.json` and the model files (tools/loma-bench/convert.py). */
   modelUrl: string | URL;
-  /** Folder that serves onnxruntime-web's .wasm file; by default the bundler's copy is used. */
-  wasmUrl?: string;
   /** Most features per photo (desktop: 2048). */
   cap?: number;
   /** Long side of the detector's input in pixels (desktop: 1600). */
@@ -28,23 +26,25 @@ export interface LomaOptions {
 
 /** Photos in two sizes, such as upright and wide, take turns; each size needs 700 MB on the GPU. */
 const KEPT_SIZES = 2;
+/** Keypoints of a photo that the matcher has room for from the start, as many as the mapper uses. */
+const MATCHED = 2048;
 
 /**
- * LoMa-B on WebGPU: DaD detector and DeDoDe-G descriptor (DINOv2 with 4-bit weights) in our own
- * shaders, LoMa matcher in ONNX Runtime.
+ * LoMa-B on WebGPU, in our own shaders: DaD detector, DeDoDe-G descriptor (DINOv2 with 4-bit
+ * weights), LoMa matcher. The GPU takes their work in the order it comes, so calls may overlap.
  * Use it in a dedicated worker. Every method throws `LomaUnsupportedError` when the GPU cannot do it.
  */
 export class LomaFrontend {
   /** One for each size of photos: their shaders are made for it. */
   private readonly detectors = new Map<string, Promise<DetectorNet>>();
   private descriptor: Promise<DescriptorNet> | null = null;
-  private matcher: ort.InferenceSession | null = null;
-  private queue: Promise<unknown> = Promise.resolve();
+  private matcher: { room: number; net: Promise<MatcherNet> } | null = null;
 
   private constructor(
     private readonly gpu: LomaGpu,
-    private weights: Weights | null,
-    private graph: Uint8Array<ArrayBuffer> | null,
+    /** Null once the extractor is released. */
+    private weights: (Weights & { grid: number }) | null,
+    private readonly matcherWeights: Weights,
     private readonly cap: number,
     private readonly maxImageSize: number,
     private readonly minScore: number
@@ -54,14 +54,11 @@ export class LomaFrontend {
   static async create(options: LomaOptions): Promise<LomaFrontend> {
     const gpu = await LomaGpu.open();
     try {
-      ort.env.wasm.numThreads = 1; // threads need cross-origin isolation, which GitHub Pages cannot send
-      ort.env.logLevel = "error";
-      if (options.wasmUrl) ort.env.wasm.wasmPaths = options.wasmUrl;
       const base = new URL(options.modelUrl, globalThis.location?.href);
       if (!base.pathname.endsWith("/")) base.pathname += "/";
-      const models = await loadModels(base, options.onProgress, options.signal);
-      const weights = await gpu.run("load the LoMa networks", async () => uploadWeights(gpu.device, models.network));
-      return new LomaFrontend(gpu, weights, models.matcher, options.cap ?? 2048, options.maxImageSize ?? 1600, options.minScore ?? 0.2);
+      const { network, matcher } = await loadModels(base, options.onProgress, options.signal);
+      const weights = await gpu.run("load the LoMa networks", async () => [network, matcher].map((stored) => uploadWeights(gpu.device, stored)));
+      return new LomaFrontend(gpu, { ...weights[0], grid: network.grid }, weights[1], options.cap ?? 2048, options.maxImageSize ?? 1600, options.minScore ?? 0.2);
     } catch (error) {
       gpu.device.destroy();
       throw error;
@@ -82,7 +79,7 @@ export class LomaFrontend {
     const resized = resizeRgba(photo, w, h);
     // Desktop resizes the detector's image again, not the photo.
     const small = resizeRgba(resized, DESCRIPTOR_SIDE, DESCRIPTOR_SIDE);
-    // The GPU takes the work in the order it comes; while it has some, this thread is free.
+    // While the GPU has work, this thread is free.
     const logits = await this.gpu.run("detect keypoints", async () => (await this.detectorFor(w, h)).run(resized.data));
     const detections = decodeKeypoints(logits, w, h, this.cap);
     if (detections.count === 0) return collect(photo, mask, detections, new Float32Array(0));
@@ -103,57 +100,19 @@ export class LomaFrontend {
   }
 
   async match(a: LomaFeatures, b: LomaFeatures): Promise<LomaMatches> {
-    return (await this.matchBatch([[a, b]]))[0];
-  }
-
-  /** Matches several pairs; those with equal feature counts run as one batch on the GPU. */
-  async matchBatch(pairs: readonly (readonly [LomaFeatures, LomaFeatures])[]): Promise<LomaMatches[]> {
-    const results = pairs.map((): LomaMatches => ({ matches: new Uint32Array(0), confidence: new Float32Array(0) }));
-    const groups = new Map<string, number[]>();
-    pairs.forEach(([a, b], k) => {
-      if (a.count === 0 || b.count === 0) return;
-      const key = `${a.count}x${b.count}`;
-      groups.set(key, [...(groups.get(key) ?? []), k]);
-    });
-    await this.exclusive(async () => {
-      this.matcher ??= await this.matcherSession();
-      for (const group of groups.values()) {
-        const sides = [0, 1].map((side) => group.map((k) => pairs[k][side]));
-        const inputs = { ...matcherInputs("0", sides[0]), ...matcherInputs("1", sides[1]) };
-        const { best0, best1, score0 } = await this.gpu.run("match features", () => this.matcher!.run(inputs));
-        const [n0, n1] = [sides[0][0].count, sides[1][0].count];
-        group.forEach((k, i) => {
-          results[k] = mutualMatches(
-            (best0.data as Int32Array).subarray(i * n0, (i + 1) * n0),
-            (best1.data as Int32Array).subarray(i * n1, (i + 1) * n1),
-            (score0.data as Float32Array).subarray(i * n0, (i + 1) * n0),
-            this.minScore
-          );
-        });
-      }
-    });
-    return results;
+    if (a.count === 0 || b.count === 0) return { matches: new Uint32Array(0), confidence: new Float32Array(0) };
+    const [first, second] = [a, b].map(({ descriptors, ...photo }) => ({ count: photo.count, descriptors, keypoints: normalizedKeypoints(photo) }));
+    const { best0, best1, score0 } = await this.gpu.run("match features", async () => (await this.matcherFor(Math.max(a.count, b.count))).run(first, second));
+    return mutualMatches(best0, best1, score0, this.minScore);
   }
 
   /** Frees everything, the GPU device included. The object cannot be used afterwards. */
   async dispose(): Promise<void> {
     await this.releaseExtractor();
-    await this.exclusive(async () => {
-      await this.matcher?.release();
-      this.matcher = null;
-      this.graph = null;
-      this.gpu.device.destroy();
-    });
+    this.gpu.device.destroy();
   }
 
-  /** ONNX Runtime runs one thing at a time. */
-  private exclusive<T>(work: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(work);
-    this.queue = result.catch(() => undefined);
-    return result;
-  }
-
-  private held(): Weights {
+  private held() {
     if (!this.weights) throw new Error("The LoMa networks were released.");
     return this.weights;
   }
@@ -172,20 +131,17 @@ export class LomaFrontend {
   }
 
   private descriptorNet(): Promise<DescriptorNet> {
-    return (this.descriptor ??= DescriptorNet.create(this.gpu.device, this.held(), this.cap));
+    return (this.descriptor ??= DescriptorNet.create(this.gpu.device, this.held(), this.held().grid, this.cap));
   }
 
-  private matcherSession(): Promise<ort.InferenceSession> {
-    const { graph } = this;
-    if (!graph) throw new Error("The LoMa matcher was released.");
-    return this.gpu.run("load the LoMa matcher", () =>
-      ort.InferenceSession.create(graph, {
-        // Keeping no spare buffers between runs halves the peak memory and costs about 5% time.
-        executionProviders: [{ name: "webgpu", device: this.gpu.device as never, storageBufferCacheMode: "lazyRelease" }],
-        graphOptimizationLevel: "all",
-        logSeverityLevel: 3, // errors; it warns about shape arithmetic on the CPU, which is meant to be there
-      })
-    );
+  /** Its memory grows with the square of the keypoints, so it only has room for as many as came so far. */
+  private matcherFor(count: number): Promise<MatcherNet> {
+    if (!this.matcher || this.matcher.room < count) {
+      void this.matcher?.net.then((old) => old.destroy(), () => undefined);
+      const room = Math.max(count, MATCHED);
+      this.matcher = { room, net: MatcherNet.create(this.gpu.device, this.matcherWeights, room) };
+    }
+    return this.matcher.net;
   }
 }
 
@@ -228,22 +184,4 @@ function collect(photo: RgbaImage, mask: Uint8Array | undefined, found: Detectio
     features.rgb.set(data.subarray(pixels[i] * 4, pixels[i] * 4 + 3), i * 3);
   });
   return features;
-}
-
-/** One side of a batch of pairs; every photo has the same number of features. */
-function matcherInputs(side: "0" | "1", photos: LomaFeatures[]): Record<string, ort.Tensor> {
-  const { count } = photos[0];
-  const batch = photos.length;
-  const keypoints = new Float32Array(batch * count * 2);
-  const descriptors = new Float32Array(batch * count * DESCRIPTOR_LENGTH);
-  photos.forEach((photo, i) => {
-    keypoints.set(normalizedKeypoints(photo), i * count * 2);
-    descriptors.set(photo.descriptors, i * count * DESCRIPTOR_LENGTH);
-  });
-  const positions = BigInt64Array.from({ length: batch * count }, (_, i) => BigInt(i));
-  return {
-    [`kpts${side}`]: new ort.Tensor("float32", keypoints, [batch, count, 2]),
-    [`desc${side}`]: new ort.Tensor("float32", descriptors, [batch, count, DESCRIPTOR_LENGTH]),
-    [`position${side}`]: new ort.Tensor("int64", positions, [batch, count]),
-  };
 }

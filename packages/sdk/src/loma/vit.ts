@@ -3,7 +3,9 @@
 export const TOKEN_WIDTH = 1024;
 export const VIT_HEADS = 16;
 export const VIT_LAYERS = 24;
-const DIM4 = TOKEN_WIDTH / VIT_HEADS / 4;
+/** Groups of four channels of a head: 64 channels in both transformers. */
+export const HEAD_GROUPS = 16;
+const DIM4 = HEAD_GROUPS;
 const range = (n: number) => [...Array(n).keys()];
 
 /**
@@ -58,30 +60,80 @@ export const layerNorm = (N: number) => `enable f16;
   for (var i = 0u; i < ${TOKEN_WIDTH / 4}u; i++) { y[at + i] = vec4<f16>((vec4f(x[at + i]) - mean) * f) * scale[i] + shift[i]; }
 }`;
 
+export interface Attention {
+  /** Tokens there is room for. */
+  tokens: number;
+  heads: number;
+  /** Where the keys and the values are in the input, in sets of all heads. Queries come first. */
+  keys?: number;
+  values?: number;
+  /** Declarations, and what gives the `ATTENTION_ROWS` tokens from `first` their keys `begin`..`stop`; tokens end at `end`. */
+  extra?: string;
+  span?: string;
+}
+
+/** Tokens that a workgroup of the attention makes; all of them see the same keys. */
+export const ATTENTION_ROWS = 64;
+/** The factor that makes products of queries and keys fit in 16 bits. */
+const SCALE = 1024;
+
 /**
- * Softmax attention without keeping the scores: the sums are relative to the largest score so far.
- * Each invocation makes one head of `R` tokens. `qkv` holds queries, keys and values, each as head,
- * token, 16 groups of four.
+ * Softmax attention of one head. A workgroup takes 32 keys at a time: first each invocation makes
+ * the scores of 8 tokens and 4 keys, then the exponentials of one token, then it adds the values to
+ * 8 tokens and 8 channels. The sums are relative to a token's largest score so far.
+ * `qkv` holds queries, keys and values, each as head, token, 16 groups of four. The matcher's scores
+ * pass four million, so their sums are 32-bit numbers.
  */
-export const attention = (N: number, R: number) => `enable f16;
+export const attention = ({ tokens: N, heads, keys = 1, values = 2, extra = "", span = "let begin = 0u; let stop = N; let end = N;" }: Attention) => {
+  const rows = range(8);
+  const quads = range(8); // of keys
+  const block = (at: string) => `mat4x4<f16>(${range(4).map((i) => `qkv[${at} + ${i * DIM4}u]`).join(", ")})`;
+  return `enable f16;
 @group(0) @binding(0) var<storage, read> qkv: array<vec4<f16>>;
 @group(0) @binding(1) var<storage, read_write> y: array<vec4<f16>>;
+${extra}
 const N = ${N}u; const J = ${DIM4}u;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
-  let first = id.x * ${R}u; let head = id.y;
-  if (first >= N) { return; }
-  let keys = (${VIT_HEADS}u + head) * N * J; let values = (${2 * VIT_HEADS}u + head) * N * J;
-  ${range(R).map((r) => `let t${r} = min(first + ${r}u, N - 1u); let q${r} = (head * N + t${r}) * J; var top${r} = -1e9f; var all${r} = 0f;
-  ${range(DIM4).map((j) => `let q${r}_${j} = qkv[q${r} + ${j}u] * 0.125h; var o${r}_${j} = vec4<f16>();`).join(" ")}`).join("\n  ")}
-  for (var t = 0u; t < N; t += 4u) {
-    let k0 = keys + t * J; let k1 = k0 + J; let k2 = k1 + J; let k3 = k2 + J;
-    ${range(R).map((r) => `var s${r} = vec4<f16>();`).join(" ")}
-    ${range(DIM4).map((j) => `{ let m = mat4x4<f16>(qkv[k0 + ${j}u], qkv[k1 + ${j}u], qkv[k2 + ${j}u], qkv[k3 + ${j}u]); ${range(R).map((r) => `s${r} += q${r}_${j} * m;`).join(" ")} }`).join("\n    ")}
-    let there = vec4u(t, t + 1u, t + 2u, t + 3u) < vec4u(N);
-    ${range(R).map((r) => `let f${r} = select(vec4f(-1e9), vec4f(s${r}), there); let n${r} = max(top${r}, max(max(f${r}.x, f${r}.y), max(f${r}.z, f${r}.w)));
-    let fade${r} = exp(top${r} - n${r}); let e${r} = exp(f${r} - n${r}); top${r} = n${r}; all${r} = all${r} * fade${r} + dot(e${r}, vec4f(1)); let d${r} = f16(fade${r}); let p${r} = vec4<f16>(e${r});`).join("\n    ")}
-    let v0 = values + t * J; let v1 = v0 + J; let v2 = v1 + J; let v3 = v2 + J;
-    ${range(DIM4).map((j) => `{ let m = mat4x4<f16>(${range(4).map((k) => `qkv[v${k} + ${j}u]`).join(", ")}); ${range(R).map((r) => `o${r}_${j} = o${r}_${j} * d${r} + m * p${r};`).join(" ")} }`).join("\n    ")}
+var<workgroup> shares: array<vec4f, ${ATTENTION_ROWS * 8}>;
+var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
+@compute @workgroup_size(${ATTENTION_ROWS}) fn main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) me: u32) {
+  let first = id.x * ${ATTENTION_ROWS}u; let head = id.y;
+  ${span}
+  if (first >= end) { return; }
+  let down = me >> 3u; let over = me & 7u; let mine = down * 64u;
+  let queries = (head * N + first + 8u * down) * J; let keys = ((${keys * heads}u + head) * N + 4u * over) * J; let values = (${values * heads}u + head) * N * J + 2u * over;
+  ${rows.map((r) => `var o${r} = vec4<f16>(); var u${r} = vec4<f16>();`).join(" ")}
+  var top = -1e9f; var sum = 0f;
+  for (var t = begin; t < stop; t += 32u) {
+    {
+      ${rows.map((r) => `var s${r} = vec4f();`).join(" ")}
+      for (var g = 0u; g < J; g++) {
+        let k = keys + t * J + g; let q = queries + g; let m = ${block("k")};
+        ${rows.map((r) => `s${r} += vec4f(qkv[q + ${r * DIM4}u] * ${1 / SCALE}h * m);`).join(" ")}
+      }
+      ${rows.map((r) => `shares[mine + ${8 * r}u + over] = s${r};`).join(" ")}
+    }
+    workgroupBarrier();
+    {
+      let at = me * 8u;
+      ${quads.map((c) => `let f${c} = select(vec4f(-1e9), ${SCALE / 8} * vec4f(shares[at + ${c}u]), vec4u(t) + vec4u(${range(4).map((i) => 4 * c + i).join(", ")}) < vec4u(stop));`).join("\n      ")}
+      let best = ${quads.reduce((a, c) => (c ? `max(${a}, f${c})` : "f0"), "")};
+      let n = max(top, max(max(best.x, best.y), max(best.z, best.w)));
+      let fade = exp(top - n); row[me] = fade; sum *= fade; top = n;
+      ${quads.map((c) => `{ let e = exp(f${c} - n); sum += dot(e, vec4f(1)); shares[at + ${c}u] = e; }`).join("\n      ")}
+    }
+    workgroupBarrier();
+    {
+      ${rows.map((r) => `{ let fade = f16(row[8u * down + ${r}u]); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      for (var c = 0u; c < 8u; c++) {
+        let v = values + (t + 4u * c) * J; let p = mine + c;
+        let a = ${block("v")}; let b = ${block("v + 1u")};
+        ${rows.map((r) => `{ let w = vec4<f16>(shares[p + ${8 * r}u]); o${r} += a * w; u${r} += b * w; }`).join(" ")}
+      }
+    }
+    workgroupBarrier();
   }
-  ${range(R).map((r) => `if (first + ${r}u < N) { let at = t${r} * ${TOKEN_WIDTH / 4}u + head * J; ${range(DIM4).map((j) => `y[at + ${j}u] = vec4<f16>(vec4f(o${r}_${j}) / all${r});`).join(" ")} }`).join("\n  ")}
+  row[me] = 1 / sum;
+  workgroupBarrier();
+  ${rows.map((r) => `{ let t = first + 8u * down + ${r}u; if (t < N) { let at = t * ${heads * DIM4}u + head * J + 2u * over; let f = row[8u * down + ${r}u]; y[at] = vec4<f16>(vec4f(o${r}) * f); y[at + 1u] = vec4<f16>(vec4f(u${r}) * f); } }`).join("\n  ")}
 }`;
+};

@@ -4,7 +4,7 @@ Converted by tools/loma-bench/convert.py of https://github.com/POBIM/po3dgs-web 
 loma_detector.onnx and commercial_loma_B.pt at https://github.com/davnords/storage/releases/tag/loma.
 The weights are the authors', stored with 4 bits (the linear layers of DINOv2) or half precision
 (the rest). The networks around them were changed: packages/sdk/src/loma/net.ts of that repository
-runs the detector and the descriptor, that script changes the graph of the matcher. Among other
+runs the detector and the descriptor, packages/sdk/src/loma/matcher.ts the matcher. Among other
 things DINOv2 sees the photo at 448 x 448 pixels instead of 784 x 784.
 
 - LoMa, https://github.com/davnords/LoMa: MIT License, Copyright (c) 2026 Johan Edstedt

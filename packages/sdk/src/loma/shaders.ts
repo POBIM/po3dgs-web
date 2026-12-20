@@ -34,11 +34,13 @@ export interface Dense {
   scale?: number;
   /** Independent products, one after the other in each buffer. */
   batch?: number;
+  /** Stores the outputs in sets of this many groups: first all pixels of the first set, and so on. */
+  set?: number;
   rows?: number;
 }
 
 /** y = relu((a W + b W' + bias + add) * scale): 1x1 convolutions and matrix products. */
-export function dense({ count, inputs, outputs, bias, relu, add, scale = 1, batch = 1, rows = ROWS }: Dense): string {
+export function dense({ count, inputs, outputs, bias, relu, add, scale = 1, batch = 1, set, rows = ROWS }: Dense): string {
   const pixels = padded(count);
   const extra = inputs.length * 2 + 1;
   const wide = Math.min(outputs, 8);
@@ -68,8 +70,8 @@ ${add ? storage(extra + (bias ? 1 : 0), "r", VEC, pixels * outputs) : ""}
   }`
     )
     .join("\n  ")}
-  let at = (id.z * ${pixels}u + row) * ${outputs}u + id.x;
-  ${lines(rows, (r) => `y[at + ${r * outputs}u] = ${result(r)};`, " ")}
+  let at = ${set ? `((id.x / ${set}u) * ${pixels}u + row) * ${set}u + id.x % ${set}u` : `(id.z * ${pixels}u + row) * ${outputs}u + id.x`};
+  ${lines(rows, (r) => `y[at + ${r * (set ?? outputs)}u] = ${result(r)};`, " ")}
 }`;
 }
 

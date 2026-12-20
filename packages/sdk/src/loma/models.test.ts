@@ -62,16 +62,18 @@ test("a download ends when it gets no further, is refused or is too large", asyn
 
 test("the weights come in parts, with one progress for all", async () => {
   const entry = (name: string, data: Uint8Array) => ({ file: name, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") });
-  const files: Record<string, Uint8Array> = { "a.bin": file.slice(0, 500), "b.bin": file.slice(300, 900), "c.onnx": file.slice(0, 100) };
-  const index = { grid: 32, index: { "vit.class": [1, 256, 64] } };
-  const manifest = { network: { ...index, parts: [entry("a.bin", files["a.bin"]), entry("b.bin", files["b.bin"])] }, matcher: entry("c.onnx", files["c.onnx"]) };
+  const files: Record<string, Uint8Array> = { "a.bin": file.slice(0, 500), "b.bin": file.slice(300, 900), "c.bin": file.slice(0, 100) };
+  const network = { grid: 32, index: { "vit.class": [1, 256, 64] } };
+  const matcher = { index: { final: [0, 0, 64] } };
+  const parts = (...names: string[]) => names.map((name) => entry(name, files[name]));
+  const manifest = { network: { ...network, parts: parts("a.bin", "b.bin") }, matcher: { ...matcher, parts: parts("c.bin") } };
   globalThis.fetch = async (at) => {
     const name = String(at).split("/").pop()!;
     return new Response(name === "manifest.json" ? JSON.stringify(manifest) : body(files[name]));
   };
   const progress: [number, number][] = [];
   const models = await loadModels(new URL("https://example.test/models/"), (loaded, total) => progress.push([loaded, total]));
-  assert.deepEqual(models, { network: { ...index, parts: [files["a.bin"], files["b.bin"]] }, matcher: files["c.onnx"] });
+  assert.deepEqual(models, { network: { ...network, parts: [files["a.bin"], files["b.bin"]] }, matcher: { ...matcher, parts: [files["c.bin"]] } });
   assert.deepEqual(progress.at(-1), [1200, 1200]);
   assert.ok(progress.every(([loaded], k) => k === 0 || loaded >= progress[k - 1][0]));
 

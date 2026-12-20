@@ -2,27 +2,25 @@
 // Adapted from POMap (POMap/scripts/build_loma_coreml_program.py).
 /// <reference types="@webgpu/types" />
 import * as wgsl from "./shaders";
-import type { WeightIndex } from "./models";
+import type { Stored } from "./models";
 import { DESCRIPTOR_NORMALIZATION, DETECTOR_NORMALIZATION, type Normalization } from "./preprocess";
 import { DESCRIPTOR_SIDE, type DescriptorTaps } from "./taps";
-import { attention, GELU, layerNorm, linear, TOKEN_WIDTH, VIT_HEADS, VIT_LAYERS } from "./vit";
+import { attention, ATTENTION_ROWS, GELU, layerNorm, linear, TOKEN_WIDTH, VIT_HEADS, VIT_LAYERS } from "./vit";
 
-/** The weights of both networks on the GPU. */
-export interface Weights extends WeightIndex {
-  parts: GPUBuffer[];
-}
+/** The weights of a network on the GPU. */
+export type Weights = Stored<GPUBuffer>;
 
-export function uploadWeights(device: GPUDevice, { grid, index, parts }: WeightIndex & { parts: Uint8Array<ArrayBuffer>[] }): Weights {
+export function uploadWeights(device: GPUDevice, { index, parts }: Stored<Uint8Array<ArrayBuffer>>): Weights {
   const buffers = parts.map((data) => {
     const buffer = device.createBuffer({ size: data.length, usage: USAGE.STORAGE | USAGE.COPY_DST });
     device.queue.writeBuffer(buffer, 0, data);
     return buffer;
   });
-  return { grid, index, parts: buffers };
+  return { index, parts: buffers };
 }
 
 /** A feature map: `c` groups of four channels. */
-interface Map2 {
+export interface Map2 {
   buffer: GPUBuffer;
   offset?: number;
   w: number;
@@ -30,20 +28,29 @@ interface Map2 {
   c: number;
 }
 
+/** What a run brings along that decides how much there is to do. */
+export interface Extent {
+  rows: number;
+  first: number;
+  second: number;
+}
+type Size = [x: number, y: number, z?: number];
+/** Workgroups along each axis: always the same, or depending on the run. */
+type Groups = Size | [(extent: Extent) => Size];
 interface Pass {
   kind: string;
   code: string;
   bindings: GPUBindingResource[];
-  groups: [number, number, number];
+  groups: Groups;
 }
 
-const USAGE = { STORAGE: 0x80, UNIFORM: 0x40, COPY_SRC: 4, COPY_DST: 8, MAP_READ: 1, QUERY_RESOLVE: 0x200 };
+export const USAGE = { STORAGE: 0x80, UNIFORM: 0x40, COPY_SRC: 4, COPY_DST: 8, MAP_READ: 1, QUERY_RESOLVE: 0x200 };
 /** Memory for one half of the numbers between the steps of a Winograd convolution. */
 const STRIP_BYTES = 48e6;
 const { ceil, floor, max, min } = Math;
 
 /** A fixed sequence of compute passes; buffers are shared by maps that are not needed at the same time. */
-class Program {
+export class Program {
   readonly passes: Pass[] = [];
   private readonly made: GPUBuffer[] = [];
   private readonly idle: GPUBuffer[] = [];
@@ -85,8 +92,8 @@ class Program {
     return name in this.weights.index;
   }
 
-  add(kind: string, code: string, bindings: (GPUBindingResource | Map2)[], ...groups: [number, number, number?]) {
-    this.passes.push({ kind, code, bindings: bindings.map(binding), groups: [ceil(groups[0]), ceil(groups[1]), ceil(groups[2] ?? 1)] });
+  add(kind: string, code: string, bindings: (GPUBindingResource | Map2)[], ...groups: Groups) {
+    this.passes.push({ kind, code, bindings: bindings.map(binding), groups });
   }
 
   /** 1x1 convolution of one or more maps, summed up. */
@@ -216,20 +223,20 @@ class Program {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  private encode(encoder: GPUCommandEncoder, groups: Program["groups"]) {
+  private encode(encoder: GPUCommandEncoder, groups: Program["groups"], extent?: Extent) {
     const pass = encoder.beginComputePass();
     for (const { pipeline, group, groups: size } of groups) {
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(...size);
+      pass.dispatchWorkgroups(...workgroups(size, extent));
     }
     pass.end();
   }
 
   /** Runs everything and reads `result`. */
-  async run(result: GPUBuffer, bytes: number): Promise<ArrayBuffer> {
+  async run(result: GPUBuffer, bytes: number, extent?: Extent): Promise<ArrayBuffer> {
     const encoder = this.device.createCommandEncoder();
-    this.encode(encoder, this.groups);
+    this.encode(encoder, this.groups, extent);
     const copy = this.device.createBuffer({ size: bytes, usage: USAGE.MAP_READ | USAGE.COPY_DST });
     encoder.copyBufferToBuffer(result, 0, copy, 0, bytes);
     this.device.queue.submit([encoder.finish()]);
@@ -240,7 +247,7 @@ class Program {
   }
 
   /** Milliseconds of every kind of pass, each pass on its own. Needs `timestamp-query`. */
-  async clock(): Promise<Record<string, number>> {
+  async clock(extent?: Extent): Promise<Record<string, number>> {
     const count = this.groups.length * 2;
     const querySet = this.device.createQuerySet({ type: "timestamp", count });
     const resolved = this.device.createBuffer({ size: count * 8, usage: USAGE.QUERY_RESOLVE | USAGE.COPY_SRC });
@@ -250,7 +257,7 @@ class Program {
       const pass = encoder.beginComputePass({ timestampWrites: { querySet, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } });
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(...groups);
+      pass.dispatchWorkgroups(...workgroups(groups, extent));
       pass.end();
     });
     encoder.resolveQuerySet(querySet, 0, count, resolved, 0);
@@ -271,6 +278,11 @@ class Program {
   destroy() {
     for (const buffer of this.made) buffer.destroy();
   }
+}
+
+function workgroups(groups: Groups, extent?: Extent): [number, number, number] {
+  const [x, y, z = 1] = typeof groups[0] === "function" ? groups[0](extent!) : (groups as Size);
+  return [ceil(x), ceil(y), ceil(z)];
 }
 
 const binding = (resource: GPUBindingResource | Map2): GPUBindingResource =>
@@ -337,6 +349,7 @@ export class DescriptorNet {
   private constructor(
     device: GPUDevice,
     weights: Weights,
+    grid: number,
     private readonly most: number
   ) {
     const p = (this.program = new Program(device, weights));
@@ -346,7 +359,7 @@ export class DescriptorNet {
     this.taps = p.buffer(most * 23 * 8, USAGE.COPY_DST);
     this.descriptors = p.buffer(most * D * 16, USAGE.COPY_SRC);
 
-    let y = p.stage("desc.14", [this.transformer(p, weights.grid)], 768, 5);
+    let y = p.stage("desc.14", [this.transformer(p, grid)], 768, 5);
     const layers = (names: number[], channels: number) => names.map((k): [string, number] => [`desc.enc${k}`, channels]);
     const below = p.encoder(this.image, side, side, [layers([0, 3], 64), layers([7, 10], 128), layers([14, 17, 20, 23], 256), layers([27, 30, 33, 36], 512)], DESCRIPTOR_NORMALIZATION);
     let total = p.dense("desc.14.found", y, D);
@@ -369,8 +382,9 @@ export class DescriptorNet {
     p.add("sample", wgsl.sample(most, D, maps), [total, middle!, y, p.weight("desc.2.found.w"), p.weight("desc.1.found.w"), p.weight("desc.shift"), { buffer: this.taps }, { buffer: this.descriptors }], most / 32, 1);
   }
 
-  static async create(device: GPUDevice, weights: Weights, most: number): Promise<DescriptorNet> {
-    const net = new DescriptorNet(device, weights, most);
+  /** `grid`: patches along each side of the photo; `most`: keypoints at once. */
+  static async create(device: GPUDevice, weights: Weights, grid: number, most: number): Promise<DescriptorNet> {
+    const net = new DescriptorNet(device, weights, grid, most);
     await net.program.build();
     return net;
   }
@@ -405,7 +419,7 @@ export class DescriptorNet {
       const name = `vit.${k}`;
       p.add("norm", layerNorm(count), [x, p.weight(`${name}.norm1.s`), p.weight(`${name}.norm1.b`), h], count / 64, 1);
       p.add("qkv", linear(count, TOKEN_WIDTH, rows, `y[((col / ${part}u) * N + row) * ${part}u + col % ${part}u] = v;`), [h, ...matrix(`${name}.qkv`), qkv], (3 * half) / 8, down);
-      p.add("attention", attention(count, 2), [qkv, a], count / 2 / 64, VIT_HEADS);
+      p.add("attention", attention({ tokens: count, heads: VIT_HEADS }), [qkv, a], count / ATTENTION_ROWS, VIT_HEADS);
       p.add("proj", linear(count, TOKEN_WIDTH, rows, residual, gamma), [a, ...matrix(`${name}.proj`), x, p.weight(`${name}.ls1`)], half / 8, down);
       p.add("norm", layerNorm(count), [x, p.weight(`${name}.norm2.s`), p.weight(`${name}.norm2.b`), h], count / 64, 1);
       p.add("fc1", linear(count, TOKEN_WIDTH, rows, `y[row * ${4 * half}u + col] = gelu(v);`, "", GELU), [h, ...matrix(`${name}.fc1`), up], (4 * half) / 8, down);
