@@ -216,6 +216,7 @@ fn full_pipeline_raw_photos_to_sfm_to_3dgs_training() {
             image_files: &image_map,
             mask_files: &HashMap::new(),
             max_dim: 160,
+            store: Default::default(),
         },
         50_000,
     )

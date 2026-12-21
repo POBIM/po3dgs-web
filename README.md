@@ -46,7 +46,7 @@ po3dgs-web/
 
 `splat-core` runs the trainer of the PO3DGS desktop app (POSplats, policy v8): the same growth and refinement, learned exposure, camera pose refinement, fisheye ray response, saturation stop and Compact Sharp. `TrainConfig` takes the desktop's settings and plans a run the same way.
 
-Training needs 10 storage buffers per shader, which Chrome and Edge offer on desktop GPUs; `initWebGpu()` explains it when a browser has fewer. Subgroups are used when the browser has them and make training faster. Not in the browser version yet: checkpoints, and reading photos on demand, so every photo has to fit in memory.
+Training needs 10 storage buffers per shader, which Chrome and Edge offer on desktop GPUs; `initWebGpu()` explains it when a browser has fewer. Subgroups are used when the browser has them and make training faster. As on the desktop, decoded photos beyond 2 GB (0.8 GB on small devices) wait in a temporary file, here in the browser's own storage, so memory does not limit their number; the file is deleted after the job. Not in the browser version yet: checkpoints.
 
 `node tools/browser-bench/run.mjs --scene <COLMAP folder>` trains a scene in headless Chrome and prints speed, splat count and held-out scores; `cargo run --release --example bench_train` does the same natively.
 

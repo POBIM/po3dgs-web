@@ -4,7 +4,7 @@
  * pictures as two video tracks with one clock; nothing is stitched.
  */
 import "../resources/probe";
-import { ANALYSIS_WIDTH, SlotPicker, keepSharp, planSampling, type Picked } from "../video/select";
+import { ANALYSIS_WIDTH, SlotPicker, keepSharp, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
 import { readContainer } from "./container";
 import { decodeTrack, decoderFor, trackDuration } from "./decode";
 import { CameraInputError, lensTracks, type CameraProblem } from "./detect";
@@ -34,6 +34,7 @@ export interface LensResult {
 }
 
 export type LensResponse =
+  | { type: "sampling"; sampling: Sampling }
   | { type: "progress"; done: number; total: number }
   | { type: "result"; result: LensResult }
   | { type: "error"; message: string; code?: CameraProblem };
@@ -70,6 +71,7 @@ async function takeMoments({ file, ...req }: LensRequest): Promise<LensResult> {
   const wanted = planSampling(durationSec, req.fps, req.candidates, req.maxMoments).slots;
   const { size, moments } = planLenses(lensSize, wanted, req.budget);
   const sampling = planSampling(durationSec, req.fps, req.candidates, moments);
+  post({ type: "sampling", sampling: samplingOf(durationSec, req.fps, wanted, moments, 2) });
 
   const analysis = new OffscreenCanvas(ANALYSIS_WIDTH, ANALYSIS_WIDTH).getContext("2d", { willReadFrequently: true, alpha: false });
   if (!analysis) throw new Error("2D canvas context unavailable");
@@ -96,7 +98,7 @@ async function takeMoments({ file, ...req }: LensRequest): Promise<LensResult> {
       const [front, back] = await Promise.all(picked.item.map(draw));
       made.push({ ...picked, item: [front, back] });
       waiting--;
-      post({ type: "progress", done: made.length, total: sampling.slots });
+      post({ type: "progress", done: 2 * made.length, total: 2 * sampling.slots });
     });
     task.catch(() => undefined);
     writing = task;

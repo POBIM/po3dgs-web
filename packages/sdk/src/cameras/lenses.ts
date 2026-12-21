@@ -73,6 +73,9 @@ export function planLenses(lens: number, wanted: number, { maxSize, bytes }: Len
   return { size, moments: Math.min(wanted, Math.max(3, Math.floor(bytes / (8 * size * size)))) };
 }
 
+/** Moments that stay within the most photos allowed, which count those of both lenses. */
+export const momentsOf = (photos: number) => Math.max(3, Math.floor(photos / 2));
+
 /** Name of a frame in the model. `pomap-core` finds the two lenses of a moment by it. */
 export const lensName = (lens: 0 | 1, moment: number) => `${lens ? "back" : "front"}_${String(moment + 1).padStart(6, "0")}.jpg`;
 

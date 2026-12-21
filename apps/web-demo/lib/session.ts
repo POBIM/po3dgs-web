@@ -25,6 +25,7 @@ import {
   type PipelineEvent,
   type ProjectMeta,
   type Recognized,
+  type Sampling,
   type SfmReconstruction,
   type SfmStats,
   type SplatFormat,
@@ -480,7 +481,7 @@ class StudioSession {
       await this.prepare(staged.label, "COLMAP load", async (signal) => {
         this.set({ source: "colmap" });
         this.log(`Parsing COLMAP folder (${staged.files.length} files)…`);
-        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig, signal });
+        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal });
       });
       return;
     }
@@ -491,6 +492,10 @@ class StudioSession {
       const options = {
         maxDim,
         trainConfig,
+        photoMemory: pictureBytes,
+        onSampling: (sampling: Sampling) => {
+          if (!signal.aborted) this.sampled(sampling);
+        },
         sfm: {
           lomaModelUrl: new URL("models/loma/", document.baseURI).href,
           denseFeatures: DEVICE_PROFILES[this.state.profile].denseFeatures,
@@ -508,14 +513,13 @@ class StudioSession {
         },
       };
       this.log(`Placing the cameras of ${staged.label}…`);
-      const capture = { fps: videoFps, memoryBytes: pictureBytes };
       const { trainer, sfm } =
         camera === "osv"
-          ? await GaussianTrainer.createFromLenses(files[0], { ...options, capture: { ...capture, maxMoments: videoFrames } })
+          ? await GaussianTrainer.createFromLenses(files[0], { ...options, capture: { fps: videoFps, maxPhotos: videoFrames } })
           : camera === "equirect"
             ? await GaussianTrainer.createFromPanoramas(source === "video" ? files[0] : files, {
                 ...options,
-                capture: { ...capture, maxPanoramas: videoFrames, views },
+                capture: { fps: videoFps, maxPanoramas: videoFrames, views },
               })
             : source === "video"
               ? await GaussianTrainer.createFromVideo(files[0], { ...options, video: { fps: videoFps, maxFrames: videoFrames } })
@@ -527,6 +531,16 @@ class StudioSession {
       return trainer;
     });
   };
+
+  /** Says how many photos a video gives, and why when they are fewer than the settings ask for. */
+  private sampled({ durationSec, askedFps, fps, photos, limit }: Sampling): void {
+    const seconds = Math.round(durationSec);
+    this.log(`Taking ${photos} photos from ${seconds} s of video (${+fps.toFixed(2)} moments a second).`);
+    if (!limit) return;
+    const note = this.t(`media.fps_lowered_${limit}`, askedFps, +fps.toFixed(2), seconds, photos);
+    this.log(note);
+    this.toast(note);
+  }
 
   buildSynthetic = async (): Promise<void> => {
     this.set({ busy: "synthetic" });
@@ -550,7 +564,7 @@ class StudioSession {
       const saved = await this.openSaved(id);
       const sfm = await this.projects.openSfm(id);
       if (!sfm) throw new ProjectStorageError("missing", "The project has no cameras");
-      const { maxDim, trainConfig } = this.options;
+      const { maxDim, pictureBytes, trainConfig } = this.options;
       await this.prepare(saved.meta.name, "Training", async (signal) => {
         this.setSfm(sfm);
         this.set({ source: saved.meta.source, project: id });
@@ -560,7 +574,7 @@ class StudioSession {
           training: [],
           refines: [],
         });
-        return GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, signal });
+        return GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal });
       });
     } catch (err) {
       this.fail(this.t("error.open"), err);

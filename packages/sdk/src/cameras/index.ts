@@ -3,41 +3,45 @@ import type { CameraProblem } from "./detect";
 import type { LensRequest, LensResult } from "./lenses.worker";
 import type { PanoramaRequest, PanoramaResult } from "./panoramas.worker";
 import { workerName } from "../resources/names";
+import { PHOTO_MEMORY } from "../resources/room";
+import type { Sampling } from "../video/select";
 import { CameraInputError } from "./detect";
 import { DEFAULT_VIEWS, type ViewPlan, type ViewSettings } from "./layout";
-import { lensName } from "./lenses";
+import { lensName, momentsOf } from "./lenses";
 
 export { CameraInputError, recognizePhotos, recognizeVideo, type CameraKind, type CameraProblem, type Recognized } from "./detect";
 export { DEFAULT_VIEWS, planPanoramas, planViews, viewCount, viewName, type PanoramaBudget, type ViewAspect, type ViewLayout, type ViewPlan, type ViewSettings } from "./layout";
 
-/** Decoded pictures may take this much of the trainer's memory, which ends at 4 GB. */
-const PICTURE_BYTES = 2_000_000_000;
-
 interface CaptureOptions {
   /** Longest edge of a training picture in pixels (default 1920). */
   maxDim?: number;
-  /** Memory the decoded pictures may take in training (default 2 GB). Sets their size and number. */
-  memoryBytes?: number;
+  /**
+   * Room for the decoded pictures in training (default 2 GB); with too little of it there are
+   * smaller and fewer pictures. `GaussianTrainer` counts the free storage in.
+   */
+  roomBytes?: number;
   /** Moments compared for sharpness per one that is taken (default 10). */
   candidates?: number;
   /** JPEG quality 0..1 (default 0.95). */
   jpegQuality?: number;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
+  /** Tells, before the pictures are taken from a video, how many there will be. */
+  onSampling?: (sampling: Sampling) => void;
 }
 
 export interface PanoramaOptions extends CaptureOptions {
   /** How each panorama is cut into training views; the desktop's six by default. */
   views?: Partial<ViewSettings>;
-  /** Most panoramas; long videos are sampled more sparsely (default 300). */
+  /** Most panoramas; long videos are sampled more sparsely (default 600). */
   maxPanoramas?: number;
   /** Panoramas per second of video (default 3). */
   fps?: number;
 }
 
 export interface LensOptions extends CaptureOptions {
-  /** Most moments, with one frame of each lens; long videos are sampled more sparsely (default 300). */
-  maxMoments?: number;
+  /** Most photos, those of both lenses together; long videos are sampled more sparsely (default 600). */
+  maxPhotos?: number;
   /** Moments per second of video (default 1, as in the desktop app). */
   fps?: number;
 }
@@ -56,6 +60,8 @@ export interface PanoramaCapture {
   height: number;
   /** Of a video. */
   durationSec: number | null;
+  /** Blurred panoramas that were left out. */
+  dropped: number;
 }
 
 /** A capture of a DJI Osmo 360, ready for `reconstructFromLenses`. */
@@ -70,11 +76,13 @@ export interface LensCapture {
   size: number;
   lensSize: number;
   durationSec: number;
+  /** Blurred photos that were left out, of both lenses together. */
+  dropped: number;
 }
 
-type WorkerAnswer<T> = { type: "progress"; done: number; total: number } | { type: "result"; result: T } | { type: "error"; message: string; code?: CameraProblem };
+type WorkerAnswer<T> = { type: "sampling"; sampling: Sampling } | { type: "progress"; done: number; total: number } | { type: "result"; result: T } | { type: "error"; message: string; code?: CameraProblem };
 
-function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, stage: string, { signal, onProgress }: CaptureOptions): Promise<T> {
+function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, stage: string, { signal, onProgress, onSampling }: CaptureOptions): Promise<T> {
   return new Promise((resolve, reject) => {
     const settle = (act: () => void) => {
       signal?.removeEventListener("abort", abort);
@@ -86,6 +94,7 @@ function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, st
     worker.onerror = (err) => settle(() => reject(new Error(err.message || "The video worker stopped")));
     worker.onmessage = ({ data }: MessageEvent<WorkerAnswer<T>>) => {
       if (data.type === "progress") onProgress?.(`${stage} ${data.done}/${data.total}…`, data.done / data.total);
+      else if (data.type === "sampling") onSampling?.(data.sampling);
       else if (data.type === "result") settle(() => resolve(data.result));
       else settle(() => reject(data.code ? new CameraInputError(data.code, data.message) : new Error(data.message)));
     };
@@ -94,7 +103,7 @@ function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, st
 }
 
 const settings = (options: CaptureOptions & { fps?: number }, fps: number) => ({
-  budget: { maxSize: options.maxDim ?? 1920, bytes: options.memoryBytes ?? PICTURE_BYTES },
+  budget: { maxSize: options.maxDim ?? 1920, bytes: options.roomBytes ?? PHOTO_MEMORY },
   fps: Math.min(Math.max(options.fps ?? fps, 0.1), 30),
   candidates: Math.min(Math.max(Math.round(options.candidates ?? 10), 1), 50),
   jpegQuality: Math.min(Math.max(options.jpegQuality ?? 0.95, 0.5), 1),
@@ -111,13 +120,13 @@ export async function preparePanoramas(source: File | File[], options: PanoramaO
   const files = video ? [source] : [...source].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   if (!video && files.length < 3) throw new Error("Choose at least 3 panoramas that overlap.");
   onProgress?.(video ? "Reading the video…" : "Reading the photos…", 0);
-  const { panoramas, plan, width, height, durationSec } = await runWorker<PanoramaResult>(
+  const { panoramas, plan, width, height, durationSec, dropped } = await runWorker<PanoramaResult>(
     new Worker(new URL("./panoramas.worker.ts", import.meta.url), { type: "module", name: workerName("video") }),
     {
       files,
       video,
       views: { ...DEFAULT_VIEWS, ...options.views },
-      maxPanoramas: Math.max(3, Math.round(options.maxPanoramas ?? 300)),
+      maxPanoramas: Math.max(3, Math.round(options.maxPanoramas ?? 600)),
       ...settings(options, 3),
     },
     "Cutting panoramas into views",
@@ -133,6 +142,7 @@ export async function preparePanoramas(source: File | File[], options: PanoramaO
     width,
     height,
     durationSec,
+    dropped,
   };
 }
 
@@ -145,7 +155,7 @@ export async function prepareLenses(file: File, options: LensOptions = {}): Prom
   options.onProgress?.("Reading the video…", 0);
   const { moments, ...about } = await runWorker<LensResult>(
     new Worker(new URL("./lenses.worker.ts", import.meta.url), { type: "module", name: workerName("video") }),
-    { file, maxMoments: Math.max(3, Math.round(options.maxMoments ?? 300)), ...settings(options, 1) },
+    { file, maxMoments: momentsOf(options.maxPhotos ?? 600), ...settings(options, 1) },
     "Taking pictures of both lenses",
     options
   );
@@ -157,5 +167,6 @@ export async function prepareLenses(file: File, options: LensOptions = {}): Prom
     size: about.size,
     lensSize: about.lensSize,
     durationSec: about.durationSec,
+    dropped: 2 * about.dropped,
   };
 }

@@ -234,6 +234,14 @@ const STRINGS = {
   "settings.train_dim": ["ขนาดภาพที่ใช้เทรน (px)", "Training image size (px)"],
   "settings.video_fps": ["ภาพต่อวินาทีจากวิดีโอ", "Photos per second of video"],
   "settings.video_frames": ["จำนวนภาพสูงสุดจากวิดีโอ", "Most photos from a video"],
+  "media.fps_lowered_photos": [
+    "ลดจาก {0} เป็น {1} ภาพต่อวินาที เพื่อให้วิดีโอ {2} วินาทีได้ไม่เกินจำนวนภาพสูงสุดที่ตั้งไว้ ({3} ภาพ) เพิ่มจำนวนได้ที่หน้าตั้งค่า",
+    "Lowered from {0} to {1} a second, so that {2} s of video stay within the most photos set ({3}). You can raise it in the settings.",
+  ],
+  "media.fps_lowered_room": [
+    "ลดจาก {0} เป็น {1} ภาพต่อวินาที เพราะพื้นที่ว่างในเครื่องพอสำหรับ {3} ภาพ ล้างพื้นที่หรือลดขนาดภาพเทรนเพื่อให้ได้ครบ",
+    "Lowered from {0} to {1} a second, because this device has room for {3} photos. Free some storage or train with smaller photos to get all of them.",
+  ],
   "settings.reset_profile": ["คืนค่าเริ่มต้นของโปรไฟล์นี้", "Reset profile defaults"],
   "leave_out.title": ["สิ่งที่ไม่ต้องการในโมเดล", "Leave out of the model"],
   "leave_out.hint": [

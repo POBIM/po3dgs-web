@@ -3,6 +3,7 @@
 use super::{
     manifest::{Dataset, Observations, View},
     mask::window_mask,
+    packed_store::PhotoStore,
     seeds::{SeedPoint, filter_seeds},
 };
 use crate::rendering::{
@@ -14,6 +15,7 @@ use crate::rendering::{
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Quat, Vec2, Vec3};
 use image::imageops::FilterType;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 
@@ -25,11 +27,25 @@ pub struct ColmapBytes<'a> {
     pub points3d: &'a [u8],
     pub points3d_is_text: bool,
     /// Map of image filename (or basename) -> raw encoded image bytes (JPEG/PNG/WebP).
-    pub image_files: &'a HashMap<String, Vec<u8>>,
+    pub image_files: &'a dyn ImageFiles,
     /// Optional masks by the same names: 255 trains, 64 is sky, anything else is ignored.
-    pub mask_files: &'a HashMap<String, Vec<u8>>,
+    pub mask_files: &'a dyn ImageFiles,
     /// Downscale longest edge to at most `max_dim` (0 keeps original size).
     pub max_dim: u32,
+    /// What becomes of the decoded photos.
+    pub store: PhotoStore,
+}
+
+/// Encoded photos or masks by name. They are asked for one at a time, so that not all of them have
+/// to be in the trainer's memory at once.
+pub trait ImageFiles {
+    fn read(&self, name: &str) -> Option<Cow<'_, [u8]>>;
+}
+
+impl ImageFiles for HashMap<String, Vec<u8>> {
+    fn read(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        self.get(name).map(|bytes| bytes.as_slice().into())
+    }
 }
 
 pub fn pack_rgba8_to_i32(rgba: &[u8]) -> Vec<i32> {
@@ -382,14 +398,13 @@ fn parse_points3d_txt(data: &[u8]) -> Result<Vec<SeedPoint>> {
 }
 
 /// `name`, or the same file without its folders.
-fn find<'a>(files: &'a HashMap<String, Vec<u8>>, name: &str) -> Option<&'a [u8]> {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    files.get(name).or_else(|| files.get(base)).map(Vec::as_slice)
+fn find<'a>(files: &'a dyn ImageFiles, name: &str) -> Option<Cow<'a, [u8]>> {
+    files.read(name).or_else(|| files.read(name.rsplit('/').next()?))
 }
 
 /// Views, filtered seeds and observations of an in-memory COLMAP model. `max_seeds` thins
 /// the sparse cloud the way the desktop does; 0 keeps every point.
-pub fn parse_colmap_memory(input: ColmapBytes<'_>, max_seeds: usize) -> Result<Dataset> {
+pub fn parse_colmap_memory(mut input: ColmapBytes<'_>, max_seeds: usize) -> Result<Dataset> {
     let cams = if input.cameras_is_text {
         parse_cameras_txt(input.cameras)?
     } else {
@@ -415,7 +430,7 @@ pub fn parse_colmap_memory(input: ColmapBytes<'_>, max_seeds: usize) -> Result<D
         let Some(bytes) = find(input.image_files, &name) else {
             continue;
         };
-        let img = image::load_from_memory(bytes)
+        let img = image::load_from_memory(&bytes)
             .with_context(|| format!("Failed to decode image {name}"))?;
         let resized = if input.max_dim > 0 && (img.width() > input.max_dim || img.height() > input.max_dim)
         {
@@ -427,7 +442,7 @@ pub fn parse_colmap_memory(input: ColmapBytes<'_>, max_seeds: usize) -> Result<D
         let (w, h) = rgba.dimensions();
         let mask = find(input.mask_files, &name)
             .map(|bytes| -> Result<Vec<u8>> {
-                let mask = image::load_from_memory(bytes).with_context(|| format!("Failed to decode the mask of {name}"))?.to_luma8();
+                let mask = image::load_from_memory(&bytes).with_context(|| format!("Failed to decode the mask of {name}"))?.to_luma8();
                 // Nearest keeps the mask's codes; blending would invent new ones.
                 let mask = if mask.dimensions() == (w, h) { mask } else { image::imageops::resize(&mask, w, h, FilterType::Nearest) };
                 window_mask(mask.as_raw(), w as usize, h as usize)
@@ -438,7 +453,7 @@ pub fn parse_colmap_memory(input: ColmapBytes<'_>, max_seeds: usize) -> Result<D
         }
         let scale = w as f32 / full_width.max(1) as f32;
         observations.insert(name.clone(), seen.into_iter().map(|(x, y, id)| (x * scale, y * scale, id)).collect());
-        views.push(View::new(name, camera, w, h, pack_rgba8_to_i32(rgba.as_raw()), mask.is_some())?);
+        views.push(input.store.keep(View::new(name, camera, w, h, pack_rgba8_to_i32(rgba.as_raw()), mask.is_some())?)?);
     }
     ensure!(
         !views.is_empty(),

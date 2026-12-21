@@ -23,9 +23,12 @@ export interface DeviceProfile {
   label: string;
   description: string;
   trainMaxDim: number;
-  /** Most photos taken from a video; short clips give `VIDEO_FPS` a second. */
+  /**
+   * Most photos taken from a video, those of two lenses together; shorter clips give as many a second
+   * as was asked for. Finding the cameras takes about 6 MB of memory and a second for each.
+   */
   videoFrames: number;
-  /** Memory for the decoded pictures of a 360 degree capture; decides their size and number. */
+  /** Memory for the decoded training photos; the rest waits in the browser's storage. */
   pictureBytes: number;
   /** Features per photo for the points added after the cameras are placed; they take memory. */
   denseFeatures: number;
@@ -38,7 +41,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     label: "Lite",
     description: "Integrated and mobile GPUs",
     trainMaxDim: 960,
-    videoFrames: 80,
+    videoFrames: 480,
     pictureBytes: 800_000_000,
     denseFeatures: 8192,
     trainConfig: { iterations: QUALITY_STEPS.fast, max_splats: 400_000 },
@@ -48,7 +51,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     label: "Balanced",
     description: "Laptops and Apple Silicon",
     trainMaxDim: 1280,
-    videoFrames: 200,
+    videoFrames: 600,
     pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 1_500_000 },
@@ -58,8 +61,8 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     label: "High",
     description: "Discrete GPUs and Apple Pro/Max chips, at the desktop app's settings",
     trainMaxDim: 1920,
-    // Decoded photos stay in WebAssembly memory (4 GB at most): 240 at 1920 px take 2 GB.
-    videoFrames: 240,
+    videoFrames: 1000,
+    // WebAssembly has 4 GB for everything.
     pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 6_000_000 },

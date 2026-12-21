@@ -19,7 +19,9 @@ pub struct View {
     pub camera: Camera,
     pub width: u32,
     pub height: u32,
+    /// Empty for a photo on the disk: [`View::packed_data`] has the pixels of both.
     pub packed: TensorData,
+    pub(crate) disk: Option<super::packed_store::DiskImage>,
     pub masked: bool,
     pub has_sky: bool,
     pub l1_norm: f32,
@@ -83,6 +85,7 @@ impl View {
             height,
             // Shared bytes: cloning a view or uploading it copies no pixels on the host.
             packed: TensorData::from_bytes(data.bytes.shared(), data.shape, data.dtype),
+            disk: None,
             masked: masked && valid_l1 < area as u64,
             has_sky: masked && has_sky,
             l1_norm: area as f32 / valid_l1 as f32,
@@ -117,7 +120,8 @@ impl View {
             width > 0 && height > 0 && x + width <= self.width && y + height <= self.height,
             "patch {width}x{height} at ({x}, {y}) is outside {}x{}", self.width, self.height
         );
-        let words = self.packed.as_slice::<i32>().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let packed = self.packed_data()?;
+        let words = packed.as_slice::<i32>().map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let (full_w, (x, y, w, h)) = (self.width as usize, (x as usize, y as usize, width as usize, height as usize));
         let mut pixels = Vec::with_capacity(w * h);
         let (mut valid_l1, mut valid_ssim, mut has_sky) = (0u64, 0u64, false);
@@ -145,6 +149,7 @@ impl View {
             height,
             pairs: kept_pairs(&pixels, w),
             packed: TensorData::new(pixels, [h, w]),
+            disk: None,
             // SSIM-border pixels (kept, alpha 128..254) can lie in a patch whose ignored
             // pixels lie just outside it: still masked.
             masked: self.masked && valid_ssim < (w * h) as u64,
@@ -162,6 +167,9 @@ impl View {
     }
 
     pub fn packed_data(&self) -> anyhow::Result<TensorData> {
-        Ok(self.packed.clone())
+        match &self.disk {
+            Some(photo) => photo.read(self.width, self.height),
+            None => Ok(self.packed.clone()),
+        }
     }
 }

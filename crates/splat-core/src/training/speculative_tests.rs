@@ -30,6 +30,7 @@ fn view(w: u32, h: u32, yaw: f32, seed: u64) -> View {
         width: w,
         height: h,
         packed: TensorData::new(px, [h as usize, w as usize]),
+        disk: None,
         masked: false,
         has_sky: false,
         l1_norm: 1.,
