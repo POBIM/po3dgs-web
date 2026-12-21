@@ -39,7 +39,7 @@ fn main() {
     let data = parse_colmap_memory(ColmapBytes {
         cameras: &cameras, cameras_is_text: false, images: &images, images_is_text: false,
         points3d: &points3d, points3d_is_text: false,
-        image_files: &files(&root.join("images")), mask_files: &files(&root.join("masks")), max_dim,
+        image_files: &files(&root.join("images")), mask_files: &files(&root.join("masks")), max_dim, store: Default::default(),
     }, cfg.seed_limit()).unwrap();
     if let Some(s) = settings {
         let divisible = data.views.iter().all(|v| v.width % 4 == 0 && v.height % 4 == 0);

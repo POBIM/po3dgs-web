@@ -6,7 +6,10 @@ import "./resolve-ts.ts";
 const { readContainer, videoFocal35mm } = await import("../src/cameras/container.ts");
 const { checkPanoramas, looksEquirect, recognizePhotos, recognizeVideo } = await import("../src/cameras/detect.ts");
 const { DEFAULT_VIEWS, planPanoramas, planViews, viewCameras, viewCount, viewName } = await import("../src/cameras/layout.ts");
-const { joinMasks, lensDisc, lensName, lensSharpness, Pairing, planLenses } = await import("../src/cameras/lenses.ts");
+const { joinMasks, lensDisc, lensName, lensSharpness, momentsOf, Pairing, planLenses } = await import("../src/cameras/lenses.ts");
+const { DEVICE_PROFILES } = await import("../src/profile.ts");
+const { pictureRoom } = await import("../src/resources/room.ts");
+const { planSampling, samplingOf } = await import("../src/video/select.ts");
 
 const bytes = (...parts: (string | number[] | Uint8Array)[]) =>
   Uint8Array.from(parts.flatMap((p) => (typeof p === "string" ? Array.from(p, (c) => c.charCodeAt(0)) : Array.from(p))));
@@ -190,6 +193,24 @@ test("frames of lenses get smaller before moments are left out, down to a limit"
     assert.ok(size * size * 8 * moments <= gigabytes * 1e9);
   }
   assert.deepEqual([lensName(0, 0), lensName(1, 41)], ["front_000001.jpg", "back_000042.jpg"]);
+});
+
+test("a long recording gives every photo that was asked for, whatever the device", () => {
+  // 3 min 25 s at one moment a second, as a user recorded it: 205 moments with two photos each.
+  for (const id of ["lite", "balanced", "high"] as const) {
+    const { trainMaxDim, videoFrames, pictureBytes } = DEVICE_PROFILES[id];
+    const most = momentsOf(videoFrames);
+    const { slots } = planSampling(205, 1, 10, most);
+    const { size, moments } = planLenses(3840, slots, { maxSize: Math.max(1280, trainMaxDim), bytes: pictureRoom(pictureBytes, 10e9) });
+    assert.deepEqual([moments, size], [205, Math.max(1280, trainMaxDim)], id);
+  }
+});
+
+test("a video says how many photos it gives, and why when there are fewer", () => {
+  assert.deepEqual(samplingOf(205.2, 1, 206, 206, 2), { durationSec: 205.2, askedFps: 1, fps: 1, photos: 412, limit: null });
+  assert.deepEqual(samplingOf(200, 3, 400, 400), { durationSec: 200, askedFps: 3, fps: 2, photos: 400, limit: "photos" });
+  assert.deepEqual(samplingOf(200, 1, 200, 50, 2), { durationSec: 200, askedFps: 1, fps: 0.25, photos: 100, limit: "room" });
+  assert.deepEqual([momentsOf(480), momentsOf(7), momentsOf(1)], [240, 3, 3]);
 });
 
 test("the frames of two lenses meet by their time", async () => {

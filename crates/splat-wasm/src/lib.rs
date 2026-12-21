@@ -1,11 +1,12 @@
 //! WebAssembly / TypeScript bindings for `splat-core` on browser WebGPU.
 
 use js_sys::{Array, Uint8Array};
-use splat_core::dataset::{ColmapBytes, parse_colmap_memory};
+use splat_core::dataset::{ColmapBytes, ImageFiles, PhotoStore, parse_colmap_memory};
 use splat_core::WebTrainerCore;
 use splat_core::training::{Plan, TrainSettings};
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use wasm_bindgen::prelude::*;
 
 #[cfg(target_family = "wasm")]
@@ -47,6 +48,9 @@ extern "C" {
     fn enable_subgroups_in_shaders();
 }
 
+mod file;
+use file::SyncAccessHandle;
+
 static INIT_HOOKS: Once = Once::new();
 
 fn install_hooks() {
@@ -69,15 +73,26 @@ fn parse_settings(config_json: Option<String>) -> Result<TrainSettings, JsValue>
     }
 }
 
-/// `names[i]` -> `blobs[i]` as owned bytes.
-fn named_files(names: &Array, blobs: &Array) -> Result<HashMap<String, Vec<u8>>, JsValue> {
-    let count = names.length().min(blobs.length());
-    (0..count)
-        .map(|i| {
-            let name = names.get(i).as_string().ok_or_else(|| JsValue::from_str("File names must be strings"))?;
-            Ok((name, Uint8Array::new(&blobs.get(i)).to_vec()))
-        })
-        .collect()
+/// Files by name that stay outside this module's memory until they are read.
+struct NamedFiles(HashMap<String, Uint8Array>);
+
+impl NamedFiles {
+    fn new(names: &Array, blobs: &Array) -> Result<Self, JsValue> {
+        let count = names.length().min(blobs.length());
+        (0..count)
+            .map(|i| {
+                let name = names.get(i).as_string().ok_or_else(|| JsValue::from_str("File names must be strings"))?;
+                Ok((name, Uint8Array::new(&blobs.get(i))))
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
+impl ImageFiles for NamedFiles {
+    fn read(&self, name: &str) -> Option<Cow<'_, [u8]>> {
+        self.0.get(name).map(|bytes| bytes.to_vec().into())
+    }
 }
 
 /// Plain JS objects, also for JSON maps.
@@ -130,6 +145,8 @@ impl WebTrainer {
 
     /// Create a trainer from in-memory COLMAP files (`cameras`, `images`, `points3D`) and raw image
     /// bytes. Masks share their image's name: 255 trains, 64 is sky, anything else is ignored.
+    /// Decoded photos beyond `photo_memory` bytes go to `photo_file`, an empty file of this trainer alone;
+    /// without it all of them stay in memory.
     #[wasm_bindgen(js_name = createFromColmap)]
     #[allow(clippy::too_many_arguments)]
     pub async fn create_from_colmap(
@@ -145,13 +162,16 @@ impl WebTrainer {
         config_json: Option<String>,
         mask_names: Option<Array>,
         mask_blobs: Option<Array>,
+        photo_file: Option<SyncAccessHandle>,
+        photo_memory: f64,
     ) -> Result<WebTrainer, JsValue> {
         install_hooks();
         let ctx = splat_core::initialize().await.map_err(to_js_err)?;
         let settings = parse_settings(config_json)?;
         let max_binding = ctx.adapter.max_storage_buffer_binding_size;
-        let image_files = named_files(&image_names, &image_blobs)?;
-        let mask_files = named_files(&mask_names.unwrap_or_default(), &mask_blobs.unwrap_or_default())?;
+        let image_files = NamedFiles::new(&image_names, &image_blobs)?;
+        let mask_files = NamedFiles::new(&mask_names.unwrap_or_default(), &mask_blobs.unwrap_or_default())?;
+        let store = photo_file.map_or_else(PhotoStore::default, |file| PhotoStore::new(Arc::new(file::BrowserFile::new(file)), photo_memory as u64));
         let dataset = parse_colmap_memory(
             ColmapBytes {
                 cameras,
@@ -163,6 +183,7 @@ impl WebTrainer {
                 image_files: &image_files,
                 mask_files: &mask_files,
                 max_dim,
+                store,
             },
             settings.seed_limit(max_binding).map_err(to_js_err)?,
         )

@@ -4,7 +4,7 @@
  * picture lives on the GPU only.
  */
 import "../resources/probe";
-import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, type Picked } from "../video/select";
+import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
 import { readContainer } from "./container";
 import { decodeTrack, decoderFor, trackDuration } from "./decode";
 import { CameraInputError, checkPanoramas, type CameraProblem } from "./detect";
@@ -36,6 +36,7 @@ export interface PanoramaResult {
 }
 
 export type PanoramaResponse =
+  | { type: "sampling"; sampling: Sampling }
   | { type: "progress"; done: number; total: number }
   | { type: "result"; result: PanoramaResult }
   | { type: "error"; message: string; code?: CameraProblem };
@@ -55,6 +56,7 @@ async function fromVideo(req: PanoramaRequest): Promise<PanoramaResult> {
   const wanted = planSampling(durationSec, req.fps, req.candidates, req.maxPanoramas).slots;
   const { views: plan, panoramas } = planPanoramas(width, wanted, req.views, req.budget);
   const sampling = planSampling(durationSec, req.fps, req.candidates, panoramas);
+  post({ type: "sampling", sampling: samplingOf(durationSec, req.fps, wanted, panoramas) });
   const projector = await PanoramaProjector.open(width, height, plan);
   const analysis = new OffscreenCanvas(ANALYSIS_WIDTH, ANALYSIS_WIDTH / 2).getContext("2d", { willReadFrequently: true, alpha: false });
   if (!analysis) throw new Error("2D canvas context unavailable");

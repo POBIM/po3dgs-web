@@ -222,6 +222,8 @@ test("photos reach the trainer while the caller keeps its own", async () => {
   assert.deepEqual(loaded!.photos.map((p) => [p.length, p.buffer.byteLength]), [[4, 4], [5, 5]]);
   assert.deepEqual(loaded!.masks, ["b.jpg"]);
   assert.equal(loaded!.args[8], 640);
+  // No storage here, so there is no file and all photos stay in memory.
+  assert.deepEqual(loaded!.args.slice(12), [undefined, 2_000_000_000]);
   assert.equal(all.length, 1000, "the caller's photos are still there");
   trainer.dispose();
 
@@ -232,6 +234,43 @@ test("photos reach the trainer while the caller keeps its own", async () => {
   assert.deepEqual([loaded!.names, loaded!.masks], [["left/1.jpg"], ["left/1.png"]]);
   assert.deepEqual([loaded!.args[1], loaded!.args[3], loaded!.args[5]], [false, true, false]);
   await assert.rejects(GaussianTrainer.createFromColmapFiles(folder.slice(1)), /Missing COLMAP files/);
+});
+
+test("photos beyond the memory get a file of their own, and old files go", async () => {
+  // Storage like a browser's: a file that is open cannot be deleted.
+  const files = new Map<string, { open: boolean }>([["of a closed tab", { open: false }], ["of another tab", { open: true }]]);
+  const folder = {
+    keys: async function* () {
+      yield* [...files.keys()];
+    },
+    removeEntry: async (name: string) => {
+      if (files.get(name)?.open) throw new DOMException("in use", "NoModificationAllowedError");
+      files.delete(name);
+    },
+    getFileHandle: async (name: string) => {
+      const file = { open: false };
+      files.set(name, file);
+      return { createSyncAccessHandle: async () => ((file.open = true), { name }) };
+    },
+  };
+  const storage = { getDirectory: async () => ({ getDirectoryHandle: async () => folder }), estimate: async () => ({ usage: 1e9, quota: 11e9 }) };
+  const before = Object.getOwnPropertyDescriptor(navigator, "storage");
+  Object.defineProperty(navigator, "storage", { value: storage, configurable: true });
+  try {
+    const { TrainerEngine } = await import("../src/trainer/engine.ts");
+    const engine = new TrainerEngine(() => undefined);
+    assert.equal(await engine.photoStorage(), 10e9);
+    assert.equal(await engine.photoStorage(), 10e9);
+    assert.equal(files.size, 2, "one new file, and the one that another tab uses");
+    assert.ok(files.has("of another tab") && !files.has("of a closed tab"));
+    const file = { data: new Uint8Array(1), isText: false };
+    await engine.createFromColmap(file, file, file, 640, 5);
+    assert.ok(files.has((loaded!.args[12] as { name: string }).name));
+    assert.equal(loaded!.args[13], 5);
+  } finally {
+    if (before) Object.defineProperty(navigator, "storage", before);
+    else delete (navigator as { storage?: unknown }).storage;
+  }
 });
 
 test("cancelling while the photos load ends the worker", async () => {

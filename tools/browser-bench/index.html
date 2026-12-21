@@ -44,7 +44,7 @@
     const blobs = await Promise.all(names.map((n) => bytes(`/scene/images/${n}`)));
     const maskNames = await (await fetch("/scene/masks")).json();
     const masks = await Promise.all(maskNames.map((n) => bytes(`/scene/masks/${n}`)));
-    const trainer = await m.WebTrainer.createFromColmap(cams, false, imgs, false, pts, false, names, blobs, Number(q.get("dim") ?? 0), config, maskNames, masks);
+    const trainer = await m.WebTrainer.createFromColmap(cams, false, imgs, false, pts, false, names, blobs, Number(q.get("dim") ?? 0), config, maskNames, masks, undefined, 0);
     say({ event: "loaded", views: trainer.numViews(), splats: trainer.numSplats(), size: [trainer.viewWidth(0), trainer.viewHeight(0)], ms: Math.round(performance.now() - t0) });
     const plan = trainer.plan();
     say({ event: "plan", steps: plan.options.total_steps, max_splats: plan.options.max_splats, target_splats: plan.options.target_splats, notes: plan.notes });

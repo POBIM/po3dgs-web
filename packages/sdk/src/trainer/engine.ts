@@ -6,6 +6,7 @@
  */
 import initSplatWasm, { initWebGpu, runSmokeTest, WebTrainer } from "../../pkg/splat_wasm.js";
 import type { AdapterSummary, Evaluation, StepStats, TrainPlan } from "../types";
+import { freeStorage, openPhotoFile, type PhotoFile } from "../resources/room";
 import type { SplatCloud } from "../viewer/types";
 
 /** A file of a COLMAP model. Files of the user are read here, not on the page. */
@@ -47,6 +48,8 @@ export class TrainerEngine {
     photo: { names: [], data: [] },
     mask: { names: [], data: [] },
   };
+  /** For the photos that memory has no room for. */
+  private photoFile: Promise<PhotoFile | null> | null = null;
   /** The call that was made last: the WASM trainer can only do one thing at a time. */
   private last: Promise<unknown> = Promise.resolve();
   private stopped = false;
@@ -70,6 +73,12 @@ export class TrainerEngine {
     return runSmokeTest();
   }
 
+  /** Bytes of photos that can wait outside of memory; 0 when this thread has no file for them. */
+  async photoStorage(): Promise<number> {
+    this.photoFile ??= openPhotoFile();
+    return (await this.photoFile) ? freeStorage() : 0;
+  }
+
   async createSynthetic(views: number, width: number, height: number, config?: string): Promise<Model> {
     return this.opened(await WebTrainer.createSynthetic(views, width, height, config));
   }
@@ -85,8 +94,11 @@ export class TrainerEngine {
     images: ModelFile,
     points: ModelFile,
     maxDim: number,
+    photoMemory: number,
     config?: string
   ): Promise<Model> {
+    this.photoFile ??= openPhotoFile();
+    const photoFile = await this.photoFile;
     const { photo, mask } = this.files;
     const read = (data: Array<Blob | Uint8Array>) => Promise.all(data.map(bytesOf));
     const [model, photos, masks] = await Promise.all([
@@ -108,7 +120,9 @@ export class TrainerEngine {
         maxDim,
         config,
         mask.names,
-        masks
+        masks,
+        photoFile ?? undefined,
+        photoMemory
       )
     );
   }

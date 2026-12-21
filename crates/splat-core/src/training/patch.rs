@@ -120,6 +120,7 @@ mod tests {
             width,
             height,
             packed: TensorData::new(pixels, [height as usize, width as usize]),
+            disk: None,
             masked: true,
             has_sky: false,
             l1_norm: 1.,

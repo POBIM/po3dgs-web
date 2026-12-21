@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /** How the page reaches a trainer: in a worker, or on the page where workers have no WebGPU. */
 import { workerName } from "../resources/names";
+import { sweepAfterTrainer } from "../resources/room";
 import type { StepStats } from "../types";
 import type { CallArgs, CallMessage, CallResult, TrainerCall, TrainerMessage } from "./engine";
 
@@ -63,6 +64,7 @@ class WorkerLink implements TrainerLink {
     this.worker.terminate();
     this.closed ??= { reason };
     this.fail(reason);
+    void sweepAfterTrainer();
   }
 }
 

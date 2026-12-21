@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /** Frame sampling through a <video> element, for files WebCodecs cannot take (WebM, MKV). */
-import { ANALYSIS_WIDTH, keepSharp, laplacianVariance, planSampling, type Picked } from "./select";
+import { ANALYSIS_WIDTH, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "./select";
 import type { ExtractRequest } from "./extract.worker";
 
 /** Each candidate costs a seek, so far fewer are tried than when decoding straight through. */
@@ -23,8 +23,9 @@ function once(video: HTMLVideoElement, event: "loadedmetadata" | "seeked", what:
 export async function extractBySeeking(
   req: ExtractRequest,
   onPhoto: (done: number, total: number) => void,
-  signal?: AbortSignal
-): Promise<{ photos: Blob[]; durationSec: number; width: number; height: number }> {
+  signal?: AbortSignal,
+  onSampling?: (sampling: Sampling) => void
+): Promise<{ photos: Blob[]; durationSec: number; width: number; height: number; dropped: number }> {
   const video = document.createElement("video");
   const url = URL.createObjectURL(req.file);
   video.muted = true;
@@ -55,6 +56,7 @@ export async function extractBySeeking(
     };
 
     const plan = planSampling(duration, req.fps, SEEK_CANDIDATES, req.maxFrames);
+    onSampling?.(samplingOf(duration, req.fps, plan.slots, plan.slots));
     const picked: Picked<Blob>[] = [];
     for (let slot = 0; slot < plan.slots; slot++) {
       signal?.throwIfAborted();
@@ -75,7 +77,8 @@ export async function extractBySeeking(
       onPhoto(slot + 1, plan.slots);
     }
     const { width, height } = out.canvas;
-    return { photos: keepSharp(picked).map((p) => p.item), durationSec: duration, width, height };
+    const photos = keepSharp(picked).map((p) => p.item);
+    return { photos, durationSec: duration, width, height, dropped: picked.length - photos.length };
   } finally {
     video.removeAttribute("src");
     URL.revokeObjectURL(url);

@@ -6,7 +6,7 @@
 import "../resources/probe";
 import type { Mp4Video } from "./mp4";
 import { readMp4Video } from "./mp4";
-import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, type Picked } from "./select";
+import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "./select";
 
 export interface ExtractRequest {
   file: File;
@@ -18,6 +18,7 @@ export interface ExtractRequest {
 }
 
 export type ExtractResponse =
+  | { type: "sampling"; sampling: Sampling }
   | { type: "progress"; photos: number; slots: number }
   | { type: "unsupported"; reason: string }
   | { type: "result"; photos: Blob[]; durationSec: number; width: number; height: number; dropped: number }
@@ -54,6 +55,7 @@ async function extract(req: ExtractRequest, video: Mp4Video, config: VideoDecode
   const frameStep = times.length > 1 ? times[times.length - 1] / (times.length - 1) : 1 / 30;
   const durationSec = times[times.length - 1] + frameStep;
   const plan = planSampling(durationSec, req.fps, req.candidates, req.maxFrames);
+  post({ type: "sampling", sampling: samplingOf(durationSec, req.fps, plan.slots, plan.slots) });
 
   const sideways = video.rotation % 180 !== 0;
   const upright = sideways ? [video.height, video.width] : [video.width, video.height];

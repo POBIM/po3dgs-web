@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn split_takes_the_middle_of_each_block() {
         let view = |i: usize| View { name: i.to_string(), camera: Default::default(), width: 1, height: 1,
-            packed: burn::tensor::TensorData::new(vec![0i32], [1, 1]), masked: false, has_sky: false, l1_norm: 0., ssim_norm: 0., pairs: 0., patch: None };
+            packed: burn::tensor::TensorData::new(vec![0i32], [1, 1]), disk: None, masked: false, has_sky: false, l1_norm: 0., ssim_norm: 0., pairs: 0., patch: None };
         let mut views: Vec<View> = (0..20).map(view).collect();
         let held = split(&mut views, 8);
         assert_eq!(held.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["4", "12"]);

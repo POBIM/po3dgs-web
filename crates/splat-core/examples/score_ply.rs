@@ -40,7 +40,7 @@ fn main() {
     let (image_files, mask_files) = (files("images"), files("masks"));
     let data = parse_colmap_memory(ColmapBytes {
         cameras: &read("cameras.bin"), cameras_is_text: false, images: &read("images.bin"), images_is_text: false,
-        points3d: &read("points3D.bin"), points3d_is_text: false, image_files: &image_files, mask_files: &mask_files, max_dim,
+        points3d: &read("points3D.bin"), points3d_is_text: false, image_files: &image_files, mask_files: &mask_files, max_dim, store: Default::default(),
     }, 0).unwrap();
     println!("{} held-out views at {}x{}, {} masks", data.views.len(), data.views[0].width, data.views[0].height, mask_files.len());
     futures_lite::future::block_on(async {

@@ -52,6 +52,24 @@ export function planSampling(duration: number, fps: number, candidates: number, 
   return { fps: rate, poolStep: 1 / (rate * Math.max(1, candidates)), slots };
 }
 
+/** How a video is turned into photos, told before the work starts. */
+export interface Sampling {
+  durationSec: number;
+  /** Moments a second that were asked for, and those that are taken. */
+  askedFps: number;
+  fps: number;
+  /** Photos that will be taken, before blurred ones are left out. */
+  photos: number;
+  /** Why there are fewer moments than asked for: the most photos allowed, or no room for more. */
+  limit: "photos" | "room" | null;
+}
+
+/** `allowed` moments are within the limit set for photos, and `taken` of them have room too. */
+export function samplingOf(durationSec: number, askedFps: number, allowed: number, taken: number, photosEach = 1): Sampling {
+  const limit = taken < allowed ? "room" : allowed < Math.ceil(durationSec * askedFps) ? "photos" : null;
+  return { durationSec, askedFps, fps: limit ? taken / durationSec : askedFps, photos: taken * photosEach, limit };
+}
+
 export interface Picked<T> {
   slot: number;
   time: number;
