@@ -32,7 +32,7 @@ function* sources(path) {
 
 function keyOf(crates, dev) {
   const hash = createHash("sha256").update(dev ? "dev" : "release");
-  const inputs = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "scripts/build-wasm.mjs", "scripts/crate-licenses.mjs", ...crates.map((c) => `crates/${c}`)];
+  const inputs = ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "scripts/build-wasm.mjs", "scripts/crate-licenses.mjs", "third_party", ...crates.map((c) => `crates/${c}`)];
   for (const path of inputs.flatMap((input) => [...sources(join(root, input))])) {
     hash.update(`\0${relative(root, path)}\0`).update(readFileSync(path));
   }
