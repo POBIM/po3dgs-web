@@ -690,6 +690,56 @@ pub(crate) fn refine_completed_scene(
 }
 
 /// Complete/merge native observations after camera optimization, keeping poses fixed.
+/// What a match does to the points as they are.
+struct Proposal {
+    /// The points that its two features belong to, and the observations of these.
+    ids: BTreeSet<u64>,
+    held: usize,
+    change: Change,
+}
+enum Change {
+    /// Both features belong to the same point already.
+    None,
+    /// One photo would see the point twice.
+    Conflict,
+    /// The joined point, `None` when its rays do not meet.
+    Point(Vec<Observation>, Option<Vector3<f64>>),
+}
+type Owners = BTreeMap<(u32, u32, u32), u64>;
+fn owner_key(o: &Observation) -> (u32, u32, u32) {
+    (o.body, o.sensor, o.feature)
+}
+/// The points that `oa` and `ob` belong to, whether both have one, and the observations of these.
+fn owned(points: &BTreeMap<u64, Point>, owner: &Owners, oa: &Observation, ob: &Observation) -> (BTreeSet<u64>, bool, usize) {
+    let owners = [owner.get(&owner_key(oa)), owner.get(&owner_key(ob))];
+    let ids: BTreeSet<_> = owners.into_iter().flatten().copied().collect();
+    let held = ids.iter().map(|id| points[id].observations.len()).sum();
+    (ids, owners.iter().all(Option::is_some), held)
+}
+fn propose(scene: &Scene, poses: &BTreeMap<u32, Pose>, points: &BTreeMap<u64, Point>, owner: &Owners, oa: &Observation, ob: &Observation) -> Proposal {
+    let (ids, both, held) = owned(points, owner, oa, ob);
+    if ids.len() == 1 && both {
+        return Proposal { ids, held, change: Change::None };
+    }
+    let mut obs = Vec::with_capacity(held + 2);
+    for id in &ids {
+        obs.extend(points[id].observations.iter().cloned());
+    }
+    obs.extend([oa.clone(), ob.clone()]);
+    obs.sort_by_key(owner_key);
+    obs.dedup_by_key(|o| owner_key(o));
+    // Sorted by photo, so one that is seen twice has its observations next to each other.
+    let change = if obs.windows(2).any(|w| w[0].body == w[1].body) {
+        Change::Conflict
+    } else {
+        let xyz = triangulate_observations_scene(scene, poses, &obs);
+        Change::Point(obs, xyz)
+    };
+    Proposal { ids, held, change }
+}
+/// Pairs whose proposals are computed ahead at a time. More would find more of them outdated.
+const PROPOSED_PAIRS: usize = 32;
+
 pub fn complete_points<F: FeatureView>(
     model: &mut Model,
     scene: &Scene,
@@ -699,10 +749,9 @@ pub fn complete_points<F: FeatureView>(
     let before = model.points.len();
     let seed_ids: BTreeSet<_> = model.points.iter().map(|p| p.id).collect();
     let mut points: BTreeMap<_, _> = model.points.iter().cloned().map(|p| (p.id, p)).collect();
-    let key = |o: &Observation| (o.body, o.sensor, o.feature);
-    let mut owner: BTreeMap<_, _> = points
+    let mut owner: Owners = points
         .values()
-        .flat_map(|p| p.observations.iter().map(move |o| (key(o), p.id)))
+        .flat_map(|p| p.observations.iter().map(move |o| (owner_key(o), p.id)))
         .collect();
     let mut next = (points.keys().next_back().copied().unwrap_or(0) + 1).max(1u64 << 63);
     let mut created = 0;
@@ -725,110 +774,121 @@ pub fn complete_points<F: FeatureView>(
             p.b,
         )
     });
-    for pair in ordered {
-        ensure!(
-            !crate::features::STOP.load(std::sync::atomic::Ordering::Relaxed),
-            "completion interrupted"
-        );
-        let pa = &model.poses[&pair.a];
-        let pb = &model.poses[&pair.b];
-        let rotation = pb.rotation * pa.rotation.inverse();
-        let relative = Pose {
-            rotation,
-            translation: pb.translation - rotation * pa.translation,
-        };
-        if relative.translation.norm() < 1e-8 {
-            continue;
-        }
-        let mut edges = pair.matches.clone();
-        // Bound expensive guided expansion to verified native pairs. Other selected
-        // pairs can still contribute existing raw matches once both poses are known.
-        if pair.verification.label == "valid_translation"
-            && !data[&pair.a].iter().chain(&data[&pair.b]).any(|f| f.is_loma())
-            && let (Some(fa), Some(fb)) = (
-                F::as_full_slice(&data[&pair.a]),
-                F::as_full_slice(&data[&pair.b]),
-            )
-        {
-            let expanded =
-                crate::guided::matches(scene, fa, fb, &relative, 0.8)?;
-            guided_count += expanded.len();
-            edges.extend(expanded);
-        }
-        edges.sort_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then(a.a.cmp(&b.a))
-                .then(a.b.cmp(&b.b))
-        });
-        let mut seen = BTreeSet::new();
-        for m in edges {
-            if !seen.insert((m.a, m.b)) {
-                continue;
-            }
-            let oa = observation(scene, data, pair.a, m.a)?;
-            let ob = observation(scene, data, pair.b, m.b)?;
-            let ids: BTreeSet<_> = [owner.get(&key(&oa)), owner.get(&key(&ob))]
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect();
-            if ids.len() == 1 && owner.contains_key(&key(&oa)) && owner.contains_key(&key(&ob)) {
-                continue;
-            }
-            let mut obs = Vec::new();
-            for id in &ids {
-                obs.extend(points[id].observations.iter().cloned());
-            }
-            obs.extend([oa.clone(), ob.clone()]);
-            obs.sort_by_key(key);
-            obs.dedup_by_key(|o| key(o));
-            if obs.iter().map(|o| o.body).collect::<BTreeSet<_>>().len() != obs.len() {
-                rejected += 1;
-                continue;
-            }
-            if ids.is_empty() && points.len() >= COMPLETION_POINT_BUDGET {
-                budget_skipped += 1;
-                continue;
-            }
-            let Some(xyz) = triangulate_observations_scene(scene, &model.poses, &obs) else {
-                rejected += 1;
-                continue;
-            };
-            let id = if let Some(&id) = ids.first() {
-                id
-            } else {
-                let id = next;
-                next += 1;
-                id
-            };
-            let rgb = ids
-                .first()
-                .map(|id| points[id].rgb)
-                .unwrap_or(data[&pair.a][m.a].rgb());
-            if ids.is_empty() {
-                created += 1;
-            } else if ids.len() == 2 {
-                merged += 1;
-            } else {
-                completed += 1;
-            }
-            for old in &ids {
-                points.remove(old);
-            }
-            for o in &obs {
-                owner.insert(key(o), id);
-            }
-            points.insert(
-                id,
-                Point {
-                    id,
-                    xyz,
-                    rgb,
-                    observations: obs,
-                },
+    // The matches change the points one after the other. What a match would do is computed ahead by
+    // all threads, from the points before its batch, and again here where these have changed since.
+    // Points only grow or merge, so the same points with as many observations are unchanged.
+    for batch in ordered.chunks(PROPOSED_PAIRS) {
+        type Edge = (usize, Observation, Observation, Proposal);
+        let ahead = |pair: &&Pair| -> Result<(usize, Vec<Edge>)> {
+            ensure!(
+                !crate::features::STOP.load(std::sync::atomic::Ordering::Relaxed),
+                "completion interrupted"
             );
-            debug_assert!(points.len() <= COMPLETION_POINT_BUDGET);
+            let pa = &model.poses[&pair.a];
+            let pb = &model.poses[&pair.b];
+            let rotation = pb.rotation * pa.rotation.inverse();
+            let relative = Pose {
+                rotation,
+                translation: pb.translation - rotation * pa.translation,
+            };
+            if relative.translation.norm() < 1e-8 {
+                return Ok((0, vec![]));
+            }
+            let mut edges = pair.matches.clone();
+            let mut guided = 0;
+            // Bound expensive guided expansion to verified native pairs. Other selected
+            // pairs can still contribute existing raw matches once both poses are known.
+            if pair.verification.label == "valid_translation"
+                && !data[&pair.a].iter().chain(&data[&pair.b]).any(|f| f.is_loma())
+                && let (Some(fa), Some(fb)) = (
+                    F::as_full_slice(&data[&pair.a]),
+                    F::as_full_slice(&data[&pair.b]),
+                )
+            {
+                let expanded =
+                    crate::guided::matches(scene, fa, fb, &relative, 0.8)?;
+                guided = expanded.len();
+                edges.extend(expanded);
+            }
+            edges.sort_by(|a, b| {
+                a.distance
+                    .total_cmp(&b.distance)
+                    .then(a.a.cmp(&b.a))
+                    .then(a.b.cmp(&b.b))
+            });
+            let mut seen = BTreeSet::new();
+            let edges = edges.iter().filter(|m| seen.insert((m.a, m.b))).map(|m| {
+                let oa = observation(scene, data, pair.a, m.a)?;
+                let ob = observation(scene, data, pair.b, m.b)?;
+                let proposal = propose(scene, &model.poses, &points, &owner, &oa, &ob);
+                Ok((m.a, oa, ob, proposal))
+            });
+            Ok((guided, edges.collect::<Result<_>>()?))
+        };
+        let proposals: Vec<Result<(usize, Vec<Edge>)>> = batch.par_iter().map(ahead).collect();
+        for (pair, proposal) in batch.iter().zip(proposals) {
+            let (guided, edges) = proposal?;
+            guided_count += guided;
+            for (feature, oa, ob, mut proposal) in edges {
+                if matches!(proposal.change, Change::None) {
+                    // They stay together, whatever else joins their point.
+                    continue;
+                }
+                let (ids, _, held) = owned(&points, &owner, &oa, &ob);
+                if ids != proposal.ids || held != proposal.held {
+                    proposal = propose(scene, &model.poses, &points, &owner, &oa, &ob);
+                }
+                let (obs, xyz) = match proposal.change {
+                    Change::None => continue,
+                    Change::Conflict => {
+                        rejected += 1;
+                        continue;
+                    }
+                    Change::Point(obs, xyz) => (obs, xyz),
+                };
+                if ids.is_empty() && points.len() >= COMPLETION_POINT_BUDGET {
+                    budget_skipped += 1;
+                    continue;
+                }
+                let Some(xyz) = xyz else {
+                    rejected += 1;
+                    continue;
+                };
+                let id = if let Some(&id) = ids.first() {
+                    id
+                } else {
+                    let id = next;
+                    next += 1;
+                    id
+                };
+                let rgb = ids
+                    .first()
+                    .map(|id| points[id].rgb)
+                    .unwrap_or(data[&pair.a][feature].rgb());
+                if ids.is_empty() {
+                    created += 1;
+                } else if ids.len() == 2 {
+                    merged += 1;
+                } else {
+                    completed += 1;
+                }
+                for old in &ids {
+                    points.remove(old);
+                }
+                for o in &obs {
+                    owner.insert(owner_key(o), id);
+                }
+                points.insert(
+                    id,
+                    Point {
+                        id,
+                        xyz,
+                        rgb,
+                        observations: obs,
+                    },
+                );
+                debug_assert!(points.len() <= COMPLETION_POINT_BUDGET);
+            }
         }
     }
     // Two-view completion proposals remain available for extension during this pass,

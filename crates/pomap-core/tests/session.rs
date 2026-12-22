@@ -430,6 +430,43 @@ fn features_and_matches_may_come_in_any_order_and_bad_ones_are_dropped() {
 }
 
 #[test]
+fn pairs_checked_by_other_threads_give_the_same_model() {
+    let _shared = STOPPING.read().unwrap_or_else(|e| e.into_inner());
+    let c = capture();
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut session = Session::new(Options::default()).unwrap();
+            for (i, view) in c.views.iter().enumerate() {
+                add(&mut session, i, view, Some(950.)).unwrap();
+            }
+            let queue = |session: &mut Session, pairs: Vec<[usize; 2]>| {
+                let mut told = Vec::new();
+                for &[a, b] in &pairs {
+                    let (m, s) = matches(&c.views[a], &c.views[b]);
+                    session.queue_matches(a, b, &m, &s).unwrap();
+                    assert!(session.queue_matches(a, b, &m, &s).is_err(), "asked twice");
+                    told.extend(session.verified(false).unwrap());
+                }
+                told.extend(session.verified(true).unwrap());
+                assert!(told.iter().all(|&[a, b]| session.pair_counts(a, b).is_ok()));
+                told.sort();
+                assert_eq!(told, pairs, "every pair is told once");
+            };
+            let pairs = session.plan_pairs().unwrap();
+            queue(&mut session, pairs);
+            session.reconstruct(quiet).unwrap();
+            let pairs = session.plan_fine_pairs().unwrap();
+            queue(&mut session, pairs);
+            session.refine(quiet).unwrap();
+            let b = session.export(Lens::Original).unwrap();
+            (b.cameras, b.images, b.points3d)
+        })
+    };
+    assert!(run(1) == run(4), "the same capture must give the same bytes");
+}
+
+#[test]
 fn a_failed_second_pass_leaves_the_first_result() {
     let _shared = STOPPING.read().unwrap_or_else(|e| e.into_inner());
     let c = capture();

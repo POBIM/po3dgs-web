@@ -6,9 +6,14 @@
 //! `accelerate` feature switches Apple builds back to LAPACK for runs that are compared with
 //! desktop models.
 use nalgebra::{DMatrix, DVector};
+use rayon::prelude::*;
 
 /// Columns factorized at a time: a 48 x 1200 panel of f64 stays inside a 512 KiB cache.
 const BLOCK: usize = 48;
+/// Finished entries below which an update of [`BLOCK`] columns is not worth waking other threads.
+const SHARED: usize = 1 << 14;
+/// Rows that one of them copies at a time.
+const ROWS: usize = 32;
 
 /// Solves `a x = rhs` for a symmetric positive definite `a`, reading only its lower triangle.
 /// `None` when `a` is not positive definite or the sizes do not fit.
@@ -83,16 +88,28 @@ fn factorize(a: &mut [f64], n: usize) -> Option<()> {
         if start > 0 {
             rows.clear();
             rows.resize((n - start) * start, 0.);
-            for k in 0..start {
-                for (row, value) in a[k * n + start..(k + 1) * n].iter().enumerate() {
-                    rows[row * start + k] = *value;
+            let shared = rows.len() >= SHARED;
+            let finished = &a[..start * n];
+            let copy = |(chunk, rows): (usize, &mut [f64])| {
+                let from = start + chunk * ROWS;
+                for (k, column) in finished.chunks_exact(n).enumerate() {
+                    for (row, value) in rows.chunks_exact_mut(start).zip(&column[from..]) {
+                        row[k] = *value;
+                    }
                 }
+            };
+            if shared {
+                rows.par_chunks_mut(ROWS * start).enumerate().for_each(copy);
+            } else {
+                rows.chunks_mut(ROWS * start).enumerate().for_each(copy);
             }
-            for j in start..end {
-                let right = &rows[(j - start) * start..(j - start + 1) * start];
-                let left = rows[(j - start) * start..].chunks_exact(4 * start);
+            let rows = &rows[..];
+            // Each column by itself, so the bits do not depend on who computes it.
+            let update = |(at, column): (usize, &mut [f64])| {
+                let right = &rows[at * start..(at + 1) * start];
+                let left = rows[at * start..].chunks_exact(4 * start);
                 let tail = left.remainder();
-                let mut target = a[j * n + j..(j + 1) * n].chunks_exact_mut(4);
+                let mut target = column[start + at..].chunks_exact_mut(4);
                 for (block, t) in left.zip(&mut target) {
                     let d = dot4(block, right);
                     for lane in 0..4 {
@@ -102,6 +119,12 @@ fn factorize(a: &mut [f64], n: usize) -> Option<()> {
                 for (row, t) in tail.chunks_exact(start).zip(target.into_remainder()) {
                     *t -= dot(row, right);
                 }
+            };
+            let block = &mut a[start * n..end * n];
+            if shared {
+                block.par_chunks_exact_mut(n).enumerate().for_each(update);
+            } else {
+                block.chunks_exact_mut(n).enumerate().for_each(update);
             }
         }
         for j in start..end {
