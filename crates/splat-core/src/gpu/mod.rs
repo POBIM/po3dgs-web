@@ -596,6 +596,7 @@ pub fn calc_sigma(px: f32, py: f32, conic: Sym2, xy_x: f32, xy_y: f32) -> f32 {
 pub(crate) mod capabilities;
 pub(crate) mod context;
 pub mod kernels;
+pub(crate) mod later;
 
 /// MSL allows barriers and SIMD reductions inside the data-dependent masked-tile branch of loss
 /// backward; WGSL's uniformity rules do not, so that shortcut stays macOS-only.

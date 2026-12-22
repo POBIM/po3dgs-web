@@ -30,6 +30,16 @@ impl Upcoming {
     }
 }
 
+/// The camera pose gradient of a step, the last thing it computes, and what it is applied with.
+/// The pose is not needed before its photo's next turn.
+pub(crate) struct PendingPose {
+    pub view: String,
+    pub camera: crate::dataset::camera::Camera,
+    pub lr_rot: f64,
+    pub lr_trans: f64,
+    pub grad: crate::gpu::later::Later<Option<[f32; 6]>>,
+}
+
 pub struct Trainer {
     // Derived per-view/per-resolution data, never serialized into checkpoints.
     pub(crate) tile_masks: std::collections::HashMap<(String, u32, u32), Option<Tensor<1, burn::tensor::Int>>>,
@@ -79,12 +89,16 @@ pub struct Trainer {
     pub(crate) morton_counter: u32,
     /// Counts active growth refinements to pace periodic in-loop coplanar merging.
     pub(crate) merge_counter: u32,
+    /// Under way when the next refinement merges.
+    pub(crate) merge_search: Option<crate::refinement::merge::MergeSearch>,
     /// Rig-aware SE(3) camera pose refiner (deltas persisted in checkpoint header).
     pub(crate) pose_refiner: super::pose::PoseRefiner,
     /// Camera pose refinement base learning rate in radians (`0.0` disables).
     pub(crate) pose_lr: f32,
     /// Step at which pose refinement begins (allows coarse geometry to form first).
     pub(crate) pose_start_step: u32,
+    /// Of the step before.
+    pub(crate) pending_pose: Option<PendingPose>,
     /// 16×16 adaptive spatial grid balancer for growth allocation and hard-view sampling.
     pub(crate) grid_balance: Option<super::grid_balance::GridBalance>,
     /// Pending `(view_idx, [cell_err(256), cell_valid(256)])` from the latest step for batched readback.
@@ -164,9 +178,11 @@ impl Trainer {
             morton_reorder: false,
             morton_counter: 0,
             merge_counter: 0,
+            merge_search: None,
             pose_refiner: super::pose::PoseRefiner::from_views(views, bounds.median_size().max(1e-6)),
             pose_lr: 0.0,
             pose_start_step: 500,
+            pending_pose: None,
             grid_balance: None,
             last_grid_sample: None,
             upcoming: None,

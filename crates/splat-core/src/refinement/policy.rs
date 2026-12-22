@@ -752,12 +752,11 @@ impl Trainer {
         let count = mask.iter().filter(|m| **m).count();
         if count == 0 { return (splats, 0); }
         let n = mask.len();
-        let mask = Tensor::<1, Bool>::from_data(burn::tensor::TensorData::new(mask, [n]), &device);
         let mut optim = self.optim.take().expect("Can only clean up after the optimizer is initialized");
         let refiner = self.refine_record.take()
             .unwrap_or_else(|| super::statistics::RefineRecord::new(splats.num_splats(), &device.clone().inner()));
         let (splats, refiner, pruned, kept_inds) =
-            prune_points_with_inds(splats, &mut optim, refiner, mask).await;
+            prune_points_with_inds(splats, &mut optim, refiner, &mask);
         if let Some(inds) = kept_inds {
             self.global_peak_weight = self.global_peak_weight.take().map(|peak| {
                 if peak.dims()[0] == n {
@@ -839,14 +838,13 @@ impl Trainer {
             return (splats, 0);
         }
         let device = splats.device();
-        let mask = Tensor::<1, Bool>::from_data(burn::tensor::TensorData::new(prune_vec, [n]), &device);
         let mut optim = self.optim.take().expect("Can only prune after optimizer is initialized");
         let refiner = self
             .refine_record
             .take()
             .unwrap_or_else(|| super::statistics::RefineRecord::new(splats.num_splats(), &device.clone().inner()));
         let (splats, refiner, pruned, kept_inds) =
-            prune_points_with_inds(splats, &mut optim, refiner, mask).await;
+            prune_points_with_inds(splats, &mut optim, refiner, &prune_vec);
         if let Some(inds) = kept_inds {
             self.global_peak_weight = self.global_peak_weight.take().map(|p| {
                 if p.dims()[0] == n {
@@ -923,14 +921,13 @@ impl Trainer {
             return (splats, 0);
         }
         let device = splats.device();
-        let mask = Tensor::<1, Bool>::from_data(burn::tensor::TensorData::new(prune_vec, [n]), &device);
         let mut optim = self.optim.take().expect("Can only distill after optimizer is initialized");
         let refiner = self
             .refine_record
             .take()
             .unwrap_or_else(|| super::statistics::RefineRecord::new(splats.num_splats(), &device.clone().inner()));
         let (splats, refiner, pruned, kept_inds) =
-            prune_points_with_inds(splats, &mut optim, refiner, mask).await;
+            prune_points_with_inds(splats, &mut optim, refiner, &prune_vec);
         if let Some(inds) = kept_inds {
             self.global_peak_weight = self.global_peak_weight.take().map(|p| {
                 if p.dims()[0] == n {
@@ -954,6 +951,19 @@ impl Trainer {
             })
         );
         (splats, pruned)
+    }
+
+    /// Whether the refinement at `iter` counts towards the next merge.
+    fn merge_counts(&self, iter: u32) -> bool {
+        self.config.merge_closer_than > 0. && crate::training::schedule::growth_due(iter, &self.config)
+            && !self.saturation.polishing(iter)
+    }
+
+    /// Whether the next refinement, at `iter`, merges.
+    pub(crate) fn merge_due(&self, iter: u32) -> bool {
+        let counter = self.merge_counter.wrapping_add(1);
+        let final_growth = iter.saturating_add(self.config.refine_every) >= self.config.growth_stop_iter;
+        self.merge_counts(iter) && counter >= 2 && (counter % self.config.merge_every.max(1) == 0 || final_growth)
     }
 
     pub async fn refine(&mut self, iter: u32, splats: Splats) -> (Splats, RefineStats) {
@@ -1011,24 +1021,7 @@ impl Trainer {
         let sh_bad = row_non_finite(&splats.sh_coeffs.val().flatten(1, 2));
         let opac_bad = row_non_finite(&splats.raw_opacities.val().unsqueeze_dim(1));
         let non_finite_mask = transforms_bad.bool_or(sh_bad).bool_or(opac_bad);
-        let num_pruned_non_finite = non_finite_mask
-            .clone()
-            .int()
-            .sum()
-            .into_scalar_async::<i32>()
-            .await
-            .expect("Failed to count non-finite splats") as u32;
-        if num_pruned_non_finite > before / 4 && before >= 1000 {
-            eprintln!(
-                "POSPLATS_WARNING step {iter}: {num_pruned_non_finite}/{before} non-finite splats detected during refinement"
-            );
-        }
-
         let weak_mask = refiner.weak_views.as_ref().map(|s| super::weak_views::prune(s, splats.opacities()));
-        let num_pruned_weak_views = if let Some(mask) = &weak_mask {
-            mask.clone().int().sum().into_scalar_async::<i32>().await
-                .expect("Failed to count weak-view splats") as u32
-        } else { 0 };
         let newborn_grace = self.newborn_grace.take();
         let active_growth = crate::training::schedule::growth_due(iter, &self.config);
         let low_weight_mask = (self.config.min_peak_weight > 0.0
@@ -1061,16 +1054,21 @@ impl Trainer {
                 }
                 lw
             });
-        let num_pruned_low_weight = if let Some(mask) = &low_weight_mask {
-            mask.clone().int().sum().into_scalar_async::<i32>().await
-                .expect("Failed to count low-weight splats") as u32
-        } else { 0 };
-        let mask = alpha_mask.bool_or(scale_big).bool_or(bound_mask).bool_or(non_finite_mask);
-        let prune_mask = weak_mask.map_or_else(|| mask.clone(), |weak| mask.clone().bool_or(weak));
-        let prune_mask = match low_weight_mask {
-            Some(lw) => prune_mask.bool_or(lw),
-            None => prune_mask,
-        };
+        // What the host has to know about every splat, one bit each, so that the GPU is waited for once.
+        const PRUNED: i32 = 1;
+        const NON_FINITE: i32 = 2;
+        const WEAK: i32 = 4;
+        const LOW_WEIGHT: i32 = 8;
+        let mask = alpha_mask.bool_or(scale_big).bool_or(bound_mask).bool_or(non_finite_mask.clone());
+        let mut flags = non_finite_mask.int() * NON_FINITE;
+        let mut prune_mask = mask;
+        for (extra, bit) in [(weak_mask, WEAK), (low_weight_mask, LOW_WEIGHT)] {
+            if let Some(extra) = extra {
+                flags = flags + extra.clone().int() * bit;
+                prune_mask = prune_mask.bool_or(extra);
+            }
+        }
+        let flags = flags + prune_mask.int() * PRUNED;
         // Seed guard maps, taken so splitting can borrow the trainer; restored below.
         let guard_maps = self.seed_guard.take();
         let guard = guard_maps.as_ref().filter(|_| self.config.seed_guard);
@@ -1078,40 +1076,42 @@ impl Trainer {
         // the ground go; `buried` is kept for the survivors' growth below.
         let near_cameras = self.near_cameras.take();
         let near = near_cameras.as_ref().filter(|_| self.config.near_prune > 0.);
-        let means = if guard.is_some() || near.is_some() {
-            Some(splats.means().into_data_async().await.expect("splat means").try_into_vec::<f32>().expect("f32 means"))
-        } else { None };
-        let verdict = guard.zip(means.as_ref()).map(|(g, means)| g.judge(means));
-        let num_pruned_hidden = verdict.as_ref().map_or(0, |v| v.hidden.iter().filter(|h| **h).count() as u32);
-        let prune_mask = match &verdict {
-            Some(v) => {
-                let n = v.hidden.len();
-                let hidden = Tensor::<1, Bool>::from_data(burn::tensor::TensorData::new(v.hidden.clone(), [n]), &device);
-                prune_mask.bool_or(hidden)
-            }
-            None => prune_mask,
+        let means = (guard.is_some() || near.is_some()).then(|| splats.means());
+        let (flags, means) = futures_lite::future::zip(
+            async { flags.into_data_async().await.expect("prune flags").convert::<i32>().try_into_vec::<i32>().expect("i32 flags") },
+            async {
+                match means {
+                    Some(means) => Some(means.into_data_async().await.expect("splat means").try_into_vec::<f32>().expect("f32 means")),
+                    None => None,
+                }
+            },
+        )
+        .await;
+        let count = |bit: i32| flags.iter().filter(|f| **f & bit != 0).count() as u32;
+        let (num_pruned_non_finite, num_pruned_weak_views, num_pruned_low_weight) = (count(NON_FINITE), count(WEAK), count(LOW_WEIGHT));
+        if num_pruned_non_finite > before / 4 && before >= 1000 {
+            eprintln!(
+                "POSPLATS_WARNING step {iter}: {num_pruned_non_finite}/{before} non-finite splats detected during refinement"
+            );
+        }
+        let mut pruned: Vec<bool> = flags.iter().map(|f| f & PRUNED != 0).collect();
+        let mut also = |marked: &[bool]| {
+            pruned.iter_mut().zip(marked).for_each(|(p, m)| *p |= *m);
+            marked.iter().filter(|m| **m).count() as u32
         };
+        let verdict = guard.zip(means.as_ref()).map(|(g, means)| g.judge(means));
+        let num_pruned_hidden = verdict.as_ref().map_or(0, |v| also(&v.hidden));
         // Experiment: splats in front of a lens, off every seeded surface.
         let near_lens = near.zip(means.as_ref()).map(|(n, means)| n.near_lens(means, &n.camera_distances(means), self.config.near_prune));
-        let num_pruned_near = near_lens.as_ref().map_or(0, |v| v.iter().filter(|h| **h).count() as u32);
-        let prune_mask = match near_lens {
-            Some(v) => {
-                let n = v.len();
-                prune_mask.bool_or(Tensor::<1, Bool>::from_data(burn::tensor::TensorData::new(v, [n]), &device))
-            }
-            None => prune_mask,
-        };
-        // Survivors' buried verdicts, in survivor order, read from the final prune mask.
-        let mut buried = if let Some(v) = verdict {
-            let pruned = prune_mask.clone().int().into_data_async().await.expect("prune mask")
-                .convert::<i32>().try_into_vec::<i32>().expect("i32 prune mask");
-            Some(v.buried.into_iter().zip(pruned).filter(|(_, p)| *p == 0).map(|(b, _)| b).collect::<Vec<bool>>())
-        } else { None };
+        let num_pruned_near = near_lens.as_ref().map_or(0, |v| also(v));
+        // Survivors' buried verdicts, in survivor order.
+        let mut buried: Option<Vec<bool>> = verdict
+            .map(|v| v.buried.into_iter().zip(&pruned).filter(|(_, p)| !**p).map(|(b, _)| b).collect());
 
         let t = mark(&device, "refine.prune_mask", t);
         let pre_prune_n = splats.num_splats() as usize;
         let (mut splats, mut refiner, pruned_count, kept_inds) =
-            prune_points_with_inds(splats, &mut optim, refiner, prune_mask).await;
+            prune_points_with_inds(splats, &mut optim, refiner, &pruned);
         if let Some(inds) = kept_inds {
             self.global_peak_weight = self.global_peak_weight.take().map(|peak| {
                 if peak.dims()[0] == pre_prune_n {
@@ -1183,80 +1183,65 @@ impl Trainer {
                 "strength":self.config.surface_relax,"seconds":started.elapsed().as_secs_f64()}));
         }
         let mut num_merged = 0u32;
-        if self.config.merge_closer_than > 0.
-            && active_growth
-            && !self.saturation.polishing(iter)
-            && splats.num_splats() as usize > super::neighbors::K
-        {
+        let merge_search = self.merge_search.take();
+        if self.merge_counts(iter) && splats.num_splats() as usize > super::neighbors::K {
+            let due = self.merge_due(iter);
             self.merge_counter = self.merge_counter.wrapping_add(1);
-            let every = self.config.merge_every.max(1);
-            let final_growth =
-                iter.saturating_add(self.config.refine_every) >= self.config.growth_stop_iter;
-            if self.merge_counter >= 2 && (self.merge_counter % every == 0 || final_growth) {
+            if due {
                 let started = web_time::Instant::now();
                 let n = splats.num_splats() as usize;
-                let transforms_host = splats
-                    .transforms
-                    .val()
-                    .into_data_async()
-                    .await
-                    .expect("merge transforms")
-                    .try_into_vec::<f32>()
-                    .expect("f32 transforms");
-                let raw_opac_host = splats
-                    .raw_opacities
-                    .val()
-                    .into_data_async()
-                    .await
-                    .expect("merge opacities")
-                    .try_into_vec::<f32>()
-                    .expect("f32 opacities");
-                // Only DC colour (3 floats/splat) is needed to screen merge candidates.
-                let dc_host = splats
-                    .sh_coeffs
-                    .val()
-                    .slice(burn::tensor::s![.., 0..1, 0..3])
-                    .into_data_async()
-                    .await
-                    .expect("merge dc sh")
-                    .try_into_vec::<f32>()
-                    .expect("f32 dc sh");
-                let mut means = Vec::with_capacity(n * 3);
-                let mut rotations = Vec::with_capacity(n * 4);
-                let mut log_scales = Vec::with_capacity(n * 3);
-                let mut scales = Vec::with_capacity(n * 3);
-                for row in transforms_host.chunks_exact(10) {
-                    means.extend_from_slice(&row[0..3]);
-                    rotations.extend_from_slice(&row[3..7]);
-                    log_scales.extend_from_slice(&row[7..10]);
-                    scales.extend([row[7].exp(), row[8].exp(), row[9].exp()]);
-                }
-                const SHAPE_LIMIT: f32 = 0.33;
-                const COLOUR_LIMIT: f32 = 0.1;
-                let pairs = super::merge::candidates(
-                    &means,
-                    &rotations,
-                    &scales,
-                    &dc_host,
-                    self.config.merge_closer_than,
-                    SHAPE_LIMIT,
-                    COLOUR_LIMIT,
-                );
-                let matched = super::merge::matching(&pairs, n);
+                let farthest = self.config.merge_closer_than;
+                // Found between the steps before, or else now. The search named the splats by their
+                // places before the pruning; with another number of them it is of no use.
+                let searched = match merge_search {
+                    Some(search) => Some(search.finish().await).filter(|(_, count)| *count == pruned.len()),
+                    None => None,
+                };
+                let near: Vec<(u32, u32)> = match searched {
+                    Some((pairs, _)) => {
+                        let mut at = 0;
+                        let place: Vec<u32> = pruned.iter().map(|p| if *p { u32::MAX } else { at += 1; at - 1 }).collect();
+                        pairs.into_iter().map(|(a, b)| (place[a as usize], place[b as usize]))
+                            .filter(|(a, b)| *a != u32::MAX && *b != u32::MAX).collect()
+                    }
+                    None => super::merge::MergeSearch::start(&splats, farthest).await.finish().await.0,
+                };
+                // From here on only the splats of these pairs matter; the pairs name their places in `rows`.
+                let mut rows: Vec<u32> = near.iter().flat_map(|(a, b)| [*a, *b]).collect();
+                rows.sort_unstable();
+                rows.dedup();
+                let near: Vec<(u32, u32)> = near.iter()
+                    .map(|(a, b)| (rows.binary_search(a).unwrap() as u32, rows.binary_search(b).unwrap() as u32)).collect();
+                let host = |t: Tensor<1>| async move {
+                    t.into_data_async().await.expect("merge candidates").try_into_vec::<f32>().expect("f32 splats")
+                };
+                let (transforms, opacity, dc) = if rows.is_empty() { Default::default() } else {
+                    let of = Tensor::<1, burn::tensor::Int>::from_data(
+                        burn::tensor::TensorData::new(rows.iter().map(|i| *i as i32).collect::<Vec<_>>(), [rows.len()]), &device);
+                    // Only DC colour (3 floats/splat) is needed to screen merge candidates.
+                    let dc = splats.sh_coeffs.val().slice(burn::tensor::s![.., 0..1, 0..3]).select(0, of.clone());
+                    let (transforms, (opacity, dc)) = futures_lite::future::zip(
+                        host(splats.transforms.val().select(0, of.clone()).flatten(0, 1)),
+                        futures_lite::future::zip(host(splats.raw_opacities.val().select(0, of)), host(dc.flatten(0, 2))),
+                    )
+                    .await;
+                    (transforms, opacity, dc)
+                };
+                let transforms: &[super::neighbors::Row] = transforms.as_chunks().0;
+                let alike = super::neighbors::Alike { farthest, shape: super::merge::SHAPE_LIMIT };
+                let pairs = super::merge::candidates(&near, transforms, &dc, alike);
+                let matched = super::merge::matching(&pairs, rows.len());
                 if !matched.is_empty() {
                     use rayon::prelude::*;
                     let fused_pairs: Vec<(u32, u32, super::merge::Fused)> = matched
                         .par_iter()
                         .filter_map(|&(a, b)| {
-                            let (ai, bi) = (a as usize, b as usize);
+                            let (ra, rb) = (&transforms[a as usize], &transforms[b as usize]);
                             let f = super::merge::fuse(
-                                [&means[ai * 3..ai * 3 + 3], &means[bi * 3..bi * 3 + 3]],
-                                [&rotations[ai * 4..ai * 4 + 4], &rotations[bi * 4..bi * 4 + 4]],
-                                [
-                                    &log_scales[ai * 3..ai * 3 + 3],
-                                    &log_scales[bi * 3..bi * 3 + 3],
-                                ],
-                                [raw_opac_host[ai], raw_opac_host[bi]],
+                                [&ra[..3], &rb[..3]],
+                                [&ra[3..7], &rb[3..7]],
+                                [&ra[7..], &rb[7..]],
+                                [opacity[a as usize], opacity[b as usize]],
                             );
                             let finite = f.mean.iter().all(|v| v.is_finite())
                                 && f.rotation.iter().all(|v| v.is_finite())
@@ -1270,7 +1255,7 @@ impl Trainer {
                             let mut ls = f.log_scale;
                             ls.sort_unstable_by(f32::total_cmp);
                             const MAX_MERGE_LOG_ELONG: f32 = 1.609_438; // ln(5.0)
-                            ((ls[2] - ls[1]) <= MAX_MERGE_LOG_ELONG).then_some((a, b, f))
+                            ((ls[2] - ls[1]) <= MAX_MERGE_LOG_ELONG).then_some((rows[a as usize], rows[b as usize], f))
                         })
                         .collect();
                     let k = fused_pairs.len();
@@ -1345,12 +1330,8 @@ impl Trainer {
                                 burn::tensor::IndexingUpdateOp::Assign,
                             )
                         });
-                        let drop_mask_t = Tensor::<1, Bool>::from_data(
-                            burn::tensor::TensorData::new(drop_mask.clone(), [n]),
-                            &device,
-                        );
                         let (next_splats, next_refiner, dropped_count, merge_kept) =
-                            prune_points_with_inds(splats, &mut optim, refiner, drop_mask_t).await;
+                            prune_points_with_inds(splats, &mut optim, refiner, &drop_mask);
                         splats = next_splats;
                         refiner = next_refiner;
                         num_merged = dropped_count;
@@ -1382,6 +1363,7 @@ impl Trainer {
                     serde_json::json!({
                         "step": iter,
                         "before": n,
+                        "candidates": near.len(),
                         "merged": num_merged,
                         "closer_than": self.config.merge_closer_than,
                         "seconds": started.elapsed().as_secs_f64()
@@ -1395,7 +1377,7 @@ impl Trainer {
         // leaving crisp opaque surfaces and small splats untouched.
         let bloat_screen_size: f32 = if self.config.mcmc_relocate { 0.035 } else { 0.05 };
         const BLOAT_MAX_OPACITY: f32 = 0.5;
-        let mut num_shrunk_bloat = 0u32;
+        let mut shrunk_bloat = None;
         if self.config.bloat_shrink_factor < 1.0
             && !self.saturation.polishing(iter)
             && crate::training::schedule::growth_due(iter, &self.config)
@@ -1405,41 +1387,32 @@ impl Trainer {
                 .clone()
                 .greater_elem(bloat_screen_size)
                 .bool_and(splats.opacities().lower_elem(BLOAT_MAX_OPACITY));
-            let shrunk = bloat_mask
-                .clone()
-                .int()
-                .sum()
-                .into_scalar_async::<i32>()
-                .await
-                .expect("Failed to count bloated splats") as u32;
-            num_shrunk_bloat = shrunk.min(splats.num_splats());
-            if num_shrunk_bloat > 0 {
-                let delta = crate::training::growth::effective_bloat_shrink_factor(&self.config).ln();
-                let transforms = splats.transforms.val();
-                let log_scales = transforms.clone().slice(burn::tensor::s![.., 7..10]);
-                let candidate = log_scales.clone() + delta;
-                let clamped = match &splats.min_scale {
-                    Some(floor) => {
-                        let log_floor = crate::rendering::burn_glue::match_backend(
-                            floor.clone().clamp_min(1e-7).log(),
-                            &log_scales,
-                        )
-                        .unsqueeze_dim::<2>(1)
-                        .expand(log_scales.dims());
-                        candidate.max_pair(log_floor).min_pair(log_scales.clone())
-                    }
-                    None => candidate.clamp_min(-10.0).min_pair(log_scales.clone()),
-                };
-                let mask_3 = bloat_mask
+            shrunk_bloat = Some(bloat_mask.clone().int().sum());
+            let delta = crate::training::growth::effective_bloat_shrink_factor(&self.config).ln();
+            let transforms = splats.transforms.val();
+            let log_scales = transforms.clone().slice(burn::tensor::s![.., 7..10]);
+            let candidate = log_scales.clone() + delta;
+            let clamped = match &splats.min_scale {
+                Some(floor) => {
+                    let log_floor = crate::rendering::burn_glue::match_backend(
+                        floor.clone().clamp_min(1e-7).log(),
+                        &log_scales,
+                    )
                     .unsqueeze_dim::<2>(1)
                     .expand(log_scales.dims());
-                let new_log_scales = log_scales.mask_where(mask_3, clamped);
-                let updated = Tensor::cat(
-                    vec![transforms.slice(burn::tensor::s![.., 0..7]), new_log_scales],
-                    1,
-                );
-                splats.transforms = splats.transforms.map(|_| updated);
-            }
+                    candidate.max_pair(log_floor).min_pair(log_scales.clone())
+                }
+                None => candidate.clamp_min(-10.0).min_pair(log_scales.clone()),
+            };
+            let mask_3 = bloat_mask
+                .unsqueeze_dim::<2>(1)
+                .expand(log_scales.dims());
+            let new_log_scales = log_scales.mask_where(mask_3, clamped);
+            let updated = Tensor::cat(
+                vec![transforms.slice(burn::tensor::s![.., 0..7]), new_log_scales],
+                1,
+            );
+            splats.transforms = splats.transforms.map(|_| updated);
         }
         let effective_split_cap = crate::training::growth::split_cap_fraction(&self.config, splats.num_splats());
         let mut split_budget = crate::training::growth::split_budget_at(&self.config, before, splats.num_splats(), iter);
@@ -1475,28 +1448,35 @@ impl Trainer {
             .bool_and(refiner.growth_supported())
             .bool_and(refiner.growth_ratio_supported(self.config.min_growth_view_ratio))
             .bool_and(splats.opacities().greater_equal_elem(super::weak_views::OPACITY));
+        // Scores of the splats that may split; every such score is above `consistent_growth`.
+        let (mut weights, num_shrunk_bloat) = futures_lite::future::zip(
+            async {
+                (eligible.float() * growth_score).into_data_async().await
+                    .expect("Failed to get growth scores").try_into_vec::<f32>()
+                    .expect("Failed to read growth scores")
+            },
+            async {
+                match shrunk_bloat {
+                    Some(count) => count.into_scalar_async::<i32>().await.expect("Failed to count bloated splats") as u32,
+                    None => 0,
+                }
+            },
+        )
+        .await;
         // Seed guard: no split for a splat seen through the ground and in front of it nowhere.
-        let buried = buried.filter(|b| b.len() == splats.num_splats() as usize)
-            .map(|b| Tensor::<1, Bool>::from_data(burn::tensor::TensorData::new(b, [splats.num_splats() as usize]), &device));
-        let num_buried = if let Some(b) = &buried {
-            b.clone().bool_and(eligible.clone()).int().sum().into_scalar_async::<i32>().await
-                .expect("Failed to count buried splats") as u32
-        } else { 0 };
-        let eligible = buried.map_or(eligible.clone(), |b| eligible.bool_and(b.bool_not()));
+        let mut num_buried = 0;
+        for (weight, _) in weights.iter_mut().zip(buried.unwrap_or_default()).filter(|(w, buried)| *buried && **w > 0.) {
+            *weight = 0.;
+            num_buried += 1;
+        }
         let mut split_inds = BTreeSet::new();
         let mut eligible_gradient_count = 0;
         if split_budget > 0 && crate::training::schedule::growth_due(iter, &self.config) {
-            eligible_gradient_count = eligible.clone().int().sum().into_scalar_async::<i32>().await
-                .expect("Failed to count growth candidates") as u32;
-            let count = eligible_gradient_count.min(split_budget);
-            if count > 0 {
-                let weights = (eligible.float() * growth_score).into_data_async().await
-                    .expect("Failed to get growth scores").try_into_vec::<f32>()
-                    .expect("Failed to read growth scores");
-                split_inds.extend(strongest_candidates(&weights, count));
-            }
+            eligible_gradient_count = weights.iter().filter(|w| **w > 0.).count() as u32;
+            split_inds.extend(strongest_candidates(&weights, eligible_gradient_count.min(split_budget)));
         }
-        let window_score = if crate::training::schedule::growth_due(iter, &self.config) {
+        // Only for the line printed below, which nobody reads in a browser.
+        let window_score = if !cfg!(target_family = "wasm") && crate::training::schedule::growth_due(iter, &self.config) {
             window_percentiles(&refiner).await
         } else { serde_json::Value::Null };
         let refine_count = split_inds.len();
@@ -1542,14 +1522,9 @@ impl Trainer {
             && splats.num_splats() <= MORTON_MAX_SPLATS
             && (self.morton_counter % 4 == 1
                 || iter.saturating_add(self.config.refine_every) >= self.config.growth_stop_iter);
+        let means = splats.means().into_data_async().await.expect("splat means").try_into_vec::<f32>().expect("f32 means");
+        self.bounds = crate::model::initialize::bounds_from_pos(BOUND_PERCENTILE, &means);
         if run_morton {
-            let means = splats
-                .means()
-                .into_data_async()
-                .await
-                .expect("morton means")
-                .try_into_vec::<f32>()
-                .expect("f32 means");
             let perm = super::morton::morton_order(&means);
             let n_m = perm.len();
             let perm_t = Tensor::<1, burn::tensor::Int>::from_data(
@@ -1594,7 +1569,6 @@ impl Trainer {
             self.refine_record = Some(next);
             self.newborn_grace = next_grace;
         }
-        self.bounds = get_splat_bounds(splats.clone(), BOUND_PERCENTILE).await;
         let t = mark(&device, "refine.bounds", t);
         if let Some(client) = &client {
             client.memory_cleanup();

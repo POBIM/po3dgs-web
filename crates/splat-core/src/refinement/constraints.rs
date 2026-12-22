@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified by POSplats; see NOTICE.
-use crate::rendering::{Splats, bounding_box::BoundingBox};
 use burn::tensor::Tensor;
 pub(super) const MIN_OPACITY: f32 = 1.0 / 255.0;
 pub(super) const MIN_SCALE_FREEZE_FRAC: f32 = 0.9;
@@ -10,17 +9,6 @@ pub(super) fn inv_sigmoid(x: Tensor<1>) -> Tensor<1> {
     // making `(x / (1 - x)).log()` produce `+inf` on high-opacity splats.
     let x = x.clamp(1e-6, 1.0 - 1e-6);
     (x.clone() / (1.0f32 - x)).log()
-}
-pub(super) async fn get_splat_bounds(s: Splats, p: f32) -> BoundingBox {
-    crate::model::initialize::bounds_from_pos(
-        p,
-        &s.means()
-            .into_data_async()
-            .await
-            .expect("means")
-            .try_into_vec::<f32>()
-            .expect("f32"),
-    )
 }
 /// Filter is a sampling footprint, not a learned scale. Only perspective views
 /// whose expanded image contains the point contribute camera-space depth.

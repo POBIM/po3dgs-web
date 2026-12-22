@@ -25,8 +25,13 @@ pub(super) async fn sample(splats: &Splats, step: u32) -> Option<CloudStats> {
     let k = n.min(MAX_SAMPLE);
     let idx: Vec<i32> = (0..k).map(|i| ((i as u64 * n as u64) / k as u64) as i32).collect();
     let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [k]), &splats.device());
-    let scales = splats.scales().select(0, idx.clone()).into_data_async().await.ok()?.try_into_vec::<f32>().ok()?;
-    let opacities = splats.opacities().select(0, idx).into_data_async().await.ok()?.try_into_vec::<f32>().ok()?;
+    let host = |t: Tensor<1>| async move { t.into_data_async().await.ok()?.try_into_vec::<f32>().ok() };
+    let (scales, opacities) = futures_lite::future::zip(
+        host(splats.scales().select(0, idx.clone()).flatten(0, 1)),
+        host(splats.opacities().select(0, idx)),
+    )
+    .await;
+    let (scales, opacities) = (scales?, opacities?);
     let (mut largest, mut opacity) = (Vec::with_capacity(k), Vec::with_capacity(k));
     let (mut solid, mut needles) = (0usize, 0usize);
     for (s, &op) in scales.chunks_exact(3).zip(&opacities) {

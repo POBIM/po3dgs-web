@@ -29,7 +29,7 @@ use cubecl_environment::sync::Mutex;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
     logging::ServerLogger,
-    memory_management::{ErrorGraph, FailureId, ManagedMemoryHandle, SharedMemoryBindings},
+    memory_management::{ErrorGraph, FailureId, ManagedMemoryBinding, ManagedMemoryHandle, SharedMemoryBindings},
     metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
     stream::{StreamCapture, StreamMemory},
     timestamp_profiler::TimestampProfiler,
@@ -101,6 +101,17 @@ impl StreamMemory for WgpuStream {
 
     fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph) {
         self.mem_manage.written(binding, failures)
+    }
+}
+
+/// Staging buffers of a read on its way; unmaps those it still holds when it is dropped.
+struct AbandonedReads(Vec<Option<(WgpuResource, ManagedMemoryBinding, usize)>>);
+
+impl Drop for AbandonedReads {
+    fn drop(&mut self) {
+        for (staging, ..) in self.0.iter().flatten() {
+            staging.buffer.unmap();
+        }
     }
 }
 
@@ -382,6 +393,10 @@ impl WgpuStream {
         }
 
         let poll = self.poll.start_polling();
+        // The staging pool takes a buffer back as soon as its binding is gone. A read that is
+        // dropped before it is done must hand back an unmapped one, or the next read copies into a
+        // mapped buffer and the whole submission is refused.
+        let mut staging_info = AbandonedReads(staging_info);
 
         Box::pin(async move {
             for receiver in callbacks.iter().flatten() {
@@ -396,7 +411,7 @@ impl WgpuStream {
             core::mem::drop(poll);
 
             let result = {
-                staging_info
+                core::mem::take(&mut staging_info.0)
                     .into_iter()
                     .map(|entry| {
                         if let Some((staging, binding, size)) = entry {
