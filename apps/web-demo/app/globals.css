@@ -289,12 +289,8 @@ select {
   inset: -4px;
   border-radius: 50%;
   border: 1.5px solid var(--accent);
-  animation: rail-pulse 1.4s ease-in-out infinite;
-}
-
-@keyframes rail-pulse {
-  0%, 100% { opacity: 0.35; transform: scale(0.96); }
-  50% { opacity: 1; transform: scale(1.04); }
+  /* It stands still: anything that moves has the browser wait for the screen 60 times a second, and
+     on Windows no GPU work of the training gets through while it waits. */
 }
 
 .rail-text {

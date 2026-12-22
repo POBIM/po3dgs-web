@@ -1,13 +1,14 @@
 //! WebAssembly / TypeScript bindings for `splat-core` on browser WebGPU.
 
-use js_sys::{Array, Uint8Array};
-use splat_core::dataset::{ColmapBytes, ImageFiles, PhotoStore, parse_colmap_memory};
+use js_sys::{Array, Function, Int32Array, Uint8Array};
+use splat_core::dataset::{ColmapBytes, ColmapModel, DecodedPhoto, ImageFiles, PhotoStore, decode_photo, parse_colmap_memory};
 use splat_core::WebTrainerCore;
 use splat_core::training::{Plan, TrainSettings};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Once};
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::{JsCast, prelude::*};
+use wasm_bindgen_futures::JsFuture;
 
 #[cfg(target_family = "wasm")]
 unsafe extern "C" {
@@ -116,6 +117,44 @@ pub async fn run_smoke_test() -> Result<(), JsValue> {
     splat_core::smoke(&ctx.device).await.map_err(to_js_err)
 }
 
+/// A photo that another thread has decoded with [`decode_photo_for_training`].
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "TrainingPhoto")]
+    pub type TrainingPhoto;
+    #[wasm_bindgen(method, getter)]
+    fn width(this: &TrainingPhoto) -> u32;
+    #[wasm_bindgen(method, getter)]
+    fn height(this: &TrainingPhoto) -> u32;
+    #[wasm_bindgen(method, getter)]
+    fn masked(this: &TrainingPhoto) -> bool;
+    #[wasm_bindgen(method, getter)]
+    fn pixels(this: &TrainingPhoto) -> Int32Array;
+}
+
+#[wasm_bindgen(typescript_custom_section)]
+const TRAINING_PHOTO: &str = r#"
+/** A photo as it is trained on, with its mask in the alpha bytes. */
+export interface TrainingPhoto {
+  width: number;
+  height: number;
+  masked: boolean;
+  pixels: Int32Array<ArrayBuffer>;
+}
+"#;
+
+/// Decodes a photo and its mask the way the trainer does. It needs no GPU, so that other threads can
+/// do it for `createFromColmap`.
+#[wasm_bindgen(js_name = decodePhoto)]
+pub fn decode_photo_for_training(name: &str, photo: &[u8], mask: Option<Vec<u8>>, max_dim: u32) -> Result<TrainingPhoto, JsValue> {
+    let DecodedPhoto { width, height, pixels, masked } = decode_photo(name, photo, mask.as_deref(), max_dim).map_err(to_js_err)?;
+    let photo = js_sys::Object::new();
+    for (key, value) in [("width", width.into()), ("height", height.into()), ("masked", masked.into()), ("pixels", Int32Array::from(&pixels[..]).into())] {
+        js_sys::Reflect::set(&photo, &key.into(), &value)?;
+    }
+    Ok(photo.unchecked_into())
+}
+
 #[wasm_bindgen]
 pub struct WebTrainer {
     inner: WebTrainerCore,
@@ -147,6 +186,9 @@ impl WebTrainer {
     /// bytes. Masks share their image's name: 255 trains, 64 is sky, anything else is ignored.
     /// Decoded photos beyond `photo_memory` bytes go to `photo_file`, an empty file of this trainer alone;
     /// without it all of them stay in memory.
+    /// `decoder` may decode the photos elsewhere: it is called with their names in the order they are
+    /// needed, and returns a function that gives the promise of the next one's `TrainingPhoto`, or of
+    /// `undefined` when there is none by that name. The photos and masks here are then not looked at.
     #[wasm_bindgen(js_name = createFromColmap)]
     #[allow(clippy::too_many_arguments)]
     pub async fn create_from_colmap(
@@ -164,6 +206,7 @@ impl WebTrainer {
         mask_blobs: Option<Array>,
         photo_file: Option<SyncAccessHandle>,
         photo_memory: f64,
+        decoder: Option<Function>,
     ) -> Result<WebTrainer, JsValue> {
         install_hooks();
         let ctx = splat_core::initialize().await.map_err(to_js_err)?;
@@ -172,8 +215,7 @@ impl WebTrainer {
         let image_files = NamedFiles::new(&image_names, &image_blobs)?;
         let mask_files = NamedFiles::new(&mask_names.unwrap_or_default(), &mask_blobs.unwrap_or_default())?;
         let store = photo_file.map_or_else(PhotoStore::default, |file| PhotoStore::new(Arc::new(file::BrowserFile::new(file)), photo_memory as u64));
-        let dataset = parse_colmap_memory(
-            ColmapBytes {
+        let mut input = ColmapBytes {
                 cameras,
                 cameras_is_text,
                 images,
@@ -184,9 +226,26 @@ impl WebTrainer {
                 mask_files: &mask_files,
                 max_dim,
                 store,
-            },
-            settings.seed_limit(max_binding).map_err(to_js_err)?,
-        )
+            };
+        let seeds = settings.seed_limit(max_binding).map_err(to_js_err)?;
+        let dataset = match decoder {
+            Some(decoder) => {
+                let mut model = ColmapModel::parse(&mut input).map_err(to_js_err)?;
+                let names: Array = model.names().map(JsValue::from).collect();
+                let count = names.length();
+                let next: Function = decoder.call1(&JsValue::NULL, &names)?.dyn_into()?;
+                for _ in 0..count {
+                    let photo = JsFuture::from(js_sys::Promise::resolve(&next.call0(&JsValue::NULL)?)).await?;
+                    let photo = (!photo.is_undefined()).then(|| {
+                        let photo: TrainingPhoto = photo.unchecked_into();
+                        DecodedPhoto { width: photo.width(), height: photo.height(), masked: photo.masked(), pixels: photo.pixels().to_vec() }
+                    });
+                    model.add(photo).map_err(to_js_err)?;
+                }
+                model.finish(seeds)
+            }
+            None => parse_colmap_memory(input, seeds),
+        }
         .map_err(to_js_err)?;
 
         let divisible = dataset.views.iter().all(|v| v.width % 4 == 0 && v.height % 4 == 0);

@@ -5,7 +5,10 @@ import { TrainerEngine, type CallMessage, type TrainerMessage } from "./engine";
 
 const post = (message: TrainerMessage, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
 
-const engine = new TrainerEngine((steps) => post({ steps }));
+const engine = new TrainerEngine(
+  (steps) => post({ steps }),
+  (done, total) => post({ photos: { done, total } })
+);
 
 /** Pictures, models and splats are arrays of their own, so they move to the page instead of being copied. */
 function buffersOf(result: unknown): Transferable[] {

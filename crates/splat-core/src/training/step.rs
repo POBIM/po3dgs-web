@@ -485,12 +485,20 @@ impl Trainer {
         crate::telemetry::timing::host::kernel_mark_device(&inner, "k.backward_all", kt);
         // The render sized its buffers from a guess; confirm it before any
         // state (exposure, refine stats, optimizer) changes.
-        // The pose gradient is read back at the same time: a browser takes long to answer.
-        let (counts_fit, pose_grad) = futures_lite::future::zip(
-            count_token.verify(),
-            crate::rendering::backward::burn_glue::CameraPoseGradCapture::take_vec(),
+        // The pose gradient is read back at the same time: a browser takes long to answer. The GPU
+        // has its work by now, so this thread gets the next photo ready instead of only waiting.
+        let upcoming = self.upcoming.take();
+        let ((counts_fit, pose_grad), ready) = futures_lite::future::zip(
+            futures_lite::future::zip(
+                count_token.verify(),
+                crate::rendering::backward::burn_glue::CameraPoseGradCapture::take_vec(),
+            ),
+            async { upcoming.and_then(|next| next.load(&inner)) },
         )
         .await;
+        if ready.is_some() {
+            self.ready = ready;
+        }
         if !counts_fit? {
             crate::rendering::backward::burn_glue::CameraPoseGradCapture::clear();
             self.step_count -= 1;

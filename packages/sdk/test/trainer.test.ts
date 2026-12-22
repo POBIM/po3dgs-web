@@ -5,7 +5,7 @@ import { registerHooks } from "node:module";
 import { beforeEach, test } from "node:test";
 
 // The sources are written for a bundler: no file extensions, and a WASM package that is built.
-const WASM = `data:text/javascript,${encodeURIComponent("export const { default: init, initWebGpu, runSmokeTest, WebTrainer } = globalThis.fakeWasm; export default init;")}`;
+const WASM = `data:text/javascript,${encodeURIComponent("export const { default: init, decodePhoto, initWebGpu, runSmokeTest, WebTrainer } = globalThis.fakeWasm; export default init;")}`;
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier.endsWith("/splat_wasm.js")) return { url: WASM, shortCircuit: true };
@@ -29,7 +29,11 @@ registerHooks({
 });
 
 let calls: string[] = [];
-let loaded: { names: string[]; photos: Uint8Array[]; masks: string[]; args: unknown[] } | null = null;
+/** The photos that the model names, and what the trainer got for each. */
+let modelNames: string[] = [];
+let loaded: { photos: unknown[]; args: unknown[] } | null = null;
+/** Every photo that was decoded, by whom and from how many bytes. */
+let decoded: Array<{ name: string; photo: number; mask?: number; buffer: number; maxDim: number }> = [];
 let freed = 0;
 let storageBuffers = 10;
 
@@ -43,7 +47,9 @@ class WebTrainer {
     return new WebTrainer();
   }
   static async createFromColmap(...a: any[]) {
-    loaded = { names: a[6], photos: a[7], masks: a[10], args: a };
+    const next = a[14](modelNames);
+    loaded = { photos: [], args: a };
+    for (const _ of modelNames) loaded.photos.push(await next());
     return new WebTrainer();
   }
   async alone<T>(what: string, result: () => T): Promise<T> {
@@ -76,24 +82,35 @@ class WebTrainer {
     freed++;
   }
 }
+function decodePhoto(name: string, photo: Uint8Array, mask: Uint8Array | undefined, maxDim: number) {
+  if (photo.length === 0) throw `Failed to decode image ${name}`;
+  decoded.push({ name, photo: photo.length, mask: mask?.length, buffer: photo.buffer.byteLength, maxDim });
+  return { width: 1, height: 1, masked: Boolean(mask), pixels: Int32Array.of(photo[0]) };
+}
 Object.assign(globalThis, {
-  fakeWasm: { default: async () => undefined, initWebGpu: async () => ({ name: "gpu", max_storage_buffers_per_shader_stage: storageBuffers }), runSmokeTest: async () => undefined, WebTrainer },
+  fakeWasm: { default: async () => undefined, initWebGpu: async () => ({ name: "gpu", max_storage_buffers_per_shader_stage: storageBuffers }), runSmokeTest: async () => undefined, WebTrainer, decodePhoto },
 });
 const gpu = { requestAdapter: async () => ({}) };
 Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
 
 const { TrainerEngine } = await import("../src/trainer/engine.ts");
+type PhotoRequest = import("../src/trainer/photos.worker.ts").PhotoRequest;
 
 /** A worker thread as the page sees it: messages are copied, and some buffers move. */
 class FakeWorker {
   static started: FakeWorker[] = [];
   static webGpu = true;
   static broken = false;
+  /** The photo workers start but fail at their work. */
+  static crash = false;
   onmessage: ((event: { data: unknown }) => void) | null = null;
   onerror: ((event: { message: string }) => void) | null = null;
   ended = false;
   name: string;
-  engine = new TrainerEngine((steps) => this.answer({ steps }));
+  engine = new TrainerEngine(
+    (steps) => this.answer({ steps }),
+    (done, total) => this.answer({ photos: { done, total } })
+  );
   constructor(_url: URL, options: { name: string }) {
     this.name = options.name;
     FakeWorker.started.push(this);
@@ -105,6 +122,7 @@ class FakeWorker {
   }
   postMessage(message: unknown, transfer: ArrayBuffer[] = []) {
     if (FakeWorker.broken) return;
+    if (this.name.startsWith("po3dgs-photos")) return void this.decode(structuredClone(message, { transfer }) as PhotoRequest);
     const { id, call, args } = structuredClone(message, { transfer }) as { id: number; call: string; args: unknown[] };
     setImmediate(async () => {
       if (call === "load" && !FakeWorker.webGpu) return this.answer({ id, result: false });
@@ -115,6 +133,17 @@ class FakeWorker {
       }
     });
   }
+  /** Later photos are ready first. */
+  async decode({ name, photo, mask, maxDim }: PhotoRequest) {
+    await new Promise((resolve) => setTimeout(resolve, 20 - 3 * modelNames.indexOf(name)));
+    if (FakeWorker.crash) return this.onerror?.({ message: "out of memory" });
+    const bytes = async (data: Blob | Uint8Array) => (data instanceof Uint8Array ? data : new Uint8Array(await data.arrayBuffer()));
+    try {
+      this.answer({ photo: decodePhoto(name, await bytes(photo), mask && (await bytes(mask)), maxDim) });
+    } catch (error) {
+      this.answer({ error });
+    }
+  }
   terminate() {
     this.ended = true;
   }
@@ -124,6 +153,8 @@ Object.assign(globalThis, { Worker: FakeWorker });
 beforeEach(() => {
   calls = [];
   loaded = null;
+  modelNames = [];
+  decoded = [];
   freed = 0;
   FakeWorker.started = [];
 });
@@ -217,23 +248,58 @@ test("photos reach the trainer while the caller keeps its own", async () => {
     maskNames: ["b.jpg"],
     maskBlobs: [Uint8Array.of(255)],
   };
+  modelNames = ["a.jpg", "b.jpg"];
   const trainer = await GaussianTrainer.createFromSfm(sfm as never, { maxDim: 640 });
-  assert.deepEqual(loaded!.names, ["a.jpg", "b.jpg"]);
-  assert.deepEqual(loaded!.photos.map((p) => [p.length, p.buffer.byteLength]), [[4, 4], [5, 5]]);
-  assert.deepEqual(loaded!.masks, ["b.jpg"]);
+  assert.deepEqual(decoded.sort((a, b) => a.name.localeCompare(b.name)), [
+    { name: "a.jpg", photo: 4, mask: undefined, buffer: 4, maxDim: 640 },
+    { name: "b.jpg", photo: 5, mask: 1, buffer: 5, maxDim: 640 },
+  ]);
   assert.equal(loaded!.args[8], 640);
   // No storage here, so there is no file and all photos stay in memory.
-  assert.deepEqual(loaded!.args.slice(12), [undefined, 2_000_000_000]);
+  assert.deepEqual(loaded!.args.slice(12, 14), [undefined, 2_000_000_000]);
   assert.equal(all.length, 1000, "the caller's photos are still there");
   trainer.dispose();
 
   const file = (name: string, path: string) => Object.assign(new File(["x"], name), { webkitRelativePath: path });
   const folder = ["cameras.bin", "images.txt", "points3D.bin"].map((n) => file(n, `scene/sparse/0/${n}`));
   folder.push(file("1.jpg", "scene/images/left/1.jpg"), file("1.png", "scene/masks/left/1.png"));
+  [modelNames, decoded] = [["left/1.jpg"], []];
   (await GaussianTrainer.createFromColmapFiles(folder)).dispose();
-  assert.deepEqual([loaded!.names, loaded!.masks], [["left/1.jpg"], ["left/1.png"]]);
+  assert.deepEqual(decoded.map(({ name, photo, mask }) => [name, photo, mask]), [["left/1.jpg", 1, undefined]]);
   assert.deepEqual([loaded!.args[1], loaded!.args[3], loaded!.args[5]], [false, true, false]);
   await assert.rejects(GaussianTrainer.createFromColmapFiles(folder.slice(1)), /Missing COLMAP files/);
+});
+
+test("photos are decoded side by side and arrive in the order of the model", async () => {
+  Object.assign(navigator, { hardwareConcurrency: 4 });
+  const { GaussianTrainer } = await sdk();
+  modelNames = ["0", "in/1", "2", "gone", "4", "5"];
+  const names = ["5", "4", "2", "1", "0"];
+  const model = Uint8Array.of(1);
+  const sfm = { camerasBin: model, imagesBin: model, points3dBin: model, imageNames: names, imageBlobs: names.map((n) => Uint8Array.of(Number(n))) };
+  const load = async () => {
+    const seen: number[] = [];
+    FakeWorker.started = [];
+    const onPhoto = (done: number, total: number) => seen.push(done / total);
+    (await GaussianTrainer.createFromSfm(sfm as never, { onPhoto })).dispose();
+    assert.deepEqual(loaded!.photos.map((p) => (p as { pixels: Int32Array } | undefined)?.pixels[0]), [0, 1, 2, undefined, 4, 5]);
+    assert.deepEqual(seen, [1, 2, 3, 4, 5, 6].map((n) => n / 6));
+    assert.ok(FakeWorker.started.every((w) => w.ended));
+    return FakeWorker.started.filter((w) => w.name.startsWith("po3dgs-photos@")).length;
+  };
+  assert.equal(await load(), 3);
+
+  // Without its helpers the trainer does the work itself.
+  FakeWorker.crash = true;
+  try {
+    await load();
+  } finally {
+    FakeWorker.crash = false;
+  }
+
+  sfm.imageBlobs[2] = new Uint8Array(0);
+  await assert.rejects(GaussianTrainer.createFromSfm(sfm as never), (err) => err === "Failed to decode image 2");
+  assert.ok(FakeWorker.started.every((w) => w.ended));
 });
 
 test("photos beyond the memory get a file of their own, and old files go", async () => {

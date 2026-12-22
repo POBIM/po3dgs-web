@@ -10,7 +10,6 @@ debug-validation = []
 
 [dependencies]
 anyhow.workspace = true
-ball-tree.workspace = true
 burn.workspace = true
 burn-cubecl.workspace = true
 burn-fusion.workspace = true

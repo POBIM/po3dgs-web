@@ -23,23 +23,6 @@ pub(crate) struct SeedFilterStats {
     pub two_view_cutoff: f32,
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
-struct SorPoint(glam::Vec3A);
-
-impl ball_tree::Point for SorPoint {
-    fn distance(&self, other: &Self) -> f64 {
-        self.0.distance(other.0) as f64
-    }
-
-    fn move_towards(&self, other: &Self, d: f64) -> Self {
-        Self(self.0.lerp(other.0, d as f32 / self.0.distance(other.0)))
-    }
-
-    fn midpoint(a: &Self, b: &Self) -> Self {
-        Self((a.0 + b.0) / 2.0)
-    }
-}
-
 /// Two-tier scale-invariant 3D Statistical Outlier Removal:
 /// - **Tier A (Local-Density LOF-lite, K=12)**: Compares each point's k=12 neighbor distance
 ///   against its neighbors' own k=12 median distance, sniping isolated mid-air floaters and
@@ -56,35 +39,19 @@ fn remove_3d_outliers(seeds: Vec<SeedPoint>, cam_centers: &[[f32; 3]]) -> (Vec<S
         return (seeds, 0);
     }
     const K: usize = 12;
-    let pts: Vec<SorPoint> = seeds
-        .iter()
-        .map(|s| SorPoint(glam::Vec3A::new(s.xyz[0], s.xyz[1], s.xyz[2])))
-        .collect();
-    let indices: Vec<usize> = (0..n).collect();
-    let tree = ball_tree::BallTree::new(pts.clone(), indices);
-
-    let knn: Vec<(f32, [usize; K])> = pts
-        .par_iter()
-        .enumerate()
-        .map_with(tree.query(), |query, (self_idx, p)| {
-            let mut sum = 0.0f32;
-            let mut nb = [self_idx; K];
-            let mut c = 0usize;
-            for (_, d, &idx) in query.nn(p) {
-                if idx == self_idx {
-                    continue;
-                }
-                sum += d as f32;
-                nb[c] = idx;
-                c += 1;
-                if c == K {
-                    break;
-                }
-            }
-            let mean_d = if c > 0 { sum / c as f32 } else { 0.0 };
-            (mean_d, nb)
-        })
-        .collect();
+    let points: Vec<[f32; 3]> = seeds.iter().map(|s| s.xyz).collect();
+    let knn: Vec<(f32, [usize; K])> = crate::refinement::neighbors::map_nearest(&points, |i, near: [(f32, u32); K]| {
+        let mut sum = 0.0f32;
+        let mut nb = [i as usize; K];
+        let mut c = 0usize;
+        for (d, j) in near.into_iter().filter(|(_, j)| *j != u32::MAX) {
+            sum += d.sqrt();
+            nb[c] = j as usize;
+            c += 1;
+        }
+        let mean_d = if c > 0 { sum / c as f32 } else { 0.0 };
+        (mean_d, nb)
+    });
 
     let ratios: Vec<f32> = knn
         .par_iter()

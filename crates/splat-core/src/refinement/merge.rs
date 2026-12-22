@@ -1,32 +1,28 @@
 //! Merge by distance (prototype): two splats lying almost on top of each other with the
 //! same shape and colour are replaced by the one Gaussian with their combined moments.
 //! Splitting leaves such pairs behind; they cost memory and render time for nothing.
-use super::neighbors::neighbor_overlaps;
+use super::neighbors::close_pairs;
 use glam::{DMat3, DVec3};
 
-/// Candidate pairs `(distance, a, b, alike)` with `a < b`, nearest first. `distance` is
-/// in combined standard deviations; `alike` means shape and base colour agree within
-/// the limits (`‖Σa − Σb‖ / ‖Σa + Σb‖` and the largest RGB difference).
+/// Candidate pairs `(distance, a, b)` with `a < b`, nearest first: closer than `farthest`
+/// combined standard deviations, with shape and base colour within the limits
+/// (`‖Σa − Σb‖ / ‖Σa + Σb‖` and the largest RGB difference).
 pub(crate) fn candidates(means: &[f32], rotations: &[f32], scales: &[f32], sh: &[f32],
-    farthest: f32, shape_limit: f32, colour_limit: f32) -> Vec<(f32, u32, u32, bool)> {
+    farthest: f32, shape_limit: f32, colour_limit: f32) -> Vec<(f32, u32, u32)> {
     let n = means.len() / 3;
     let coefficients = if n > 0 { sh.len() / n } else { 0 };
-    let near = neighbor_overlaps(means, rotations, scales);
-    let mut pairs: Vec<(f32, u32, u32, bool)> = near.iter().enumerate().flat_map(|(i, row)| {
-        row.iter().filter(move |(j, m, _)| (i as u32) < *j && *m < farthest).map(move |&(j, m, shape)| {
-            let apart = (0..3).map(|c| (sh[i * coefficients + c] - sh[j as usize * coefficients + c]).abs() * 0.2820948)
-                .fold(0f32, f32::max);
-            (m, i as u32, j, shape < shape_limit && apart < colour_limit)
-        })
-    }).collect();
+    let mut pairs = close_pairs(means, rotations, scales, farthest, shape_limit);
+    pairs.retain(|&(_, i, j)| (0..3)
+        .map(|c| (sh[i as usize * coefficients + c] - sh[j as usize * coefficients + c]).abs() * 0.2820948)
+        .fold(0f32, f32::max) < colour_limit);
     pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     pairs
 }
 
 /// Nearest-first matching: every splat joins at most one pair.
-pub(crate) fn matching(pairs: &[(f32, u32, u32, bool)], n: usize, closer_than: f32, alike: bool) -> Vec<(u32, u32)> {
+pub(crate) fn matching(pairs: &[(f32, u32, u32)], n: usize) -> Vec<(u32, u32)> {
     let mut used = vec![false; n];
-    pairs.iter().filter(|p| p.0 < closer_than && (p.3 || !alike)).filter_map(|p| {
+    pairs.iter().filter_map(|p| {
         let free = !used[p.1 as usize] && !used[p.2 as usize];
         if free { used[p.1 as usize] = true; used[p.2 as usize] = true; }
         free.then_some((p.1, p.2))
@@ -190,7 +186,7 @@ mod tests {
     fn run(scene: &(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)) -> (Merged, usize) {
         let (means, rotations, log_scales, sh, opacity) = scene;
         let scales: Vec<f32> = log_scales.iter().map(|s| s.exp()).collect();
-        let pairs = matching(&candidates(means, rotations, &scales, sh, 1., 0.33, 0.1), opacity.len(), 0.5, true);
+        let pairs = matching(&candidates(means, rotations, &scales, sh, 0.5, 0.33, 0.1), opacity.len());
         (merge(means, rotations, log_scales, sh, opacity, &pairs), pairs.len())
     }
 

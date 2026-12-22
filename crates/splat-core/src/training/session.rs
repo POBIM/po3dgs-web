@@ -6,7 +6,7 @@ use super::{
     patch::PatchPlan,
     sampler::{order, order_weighted},
     saturation, schedule,
-    state::Trainer,
+    state::{Trainer, Upcoming},
 };
 pub use super::cloud_stats::CloudStats;
 use crate::{
@@ -334,7 +334,11 @@ impl Session {
 
     /// The view this step trains, and its photo on the GPU.
     fn next_view(&mut self, i: usize, factor: u32) -> Result<(View, Tensor<2, Int>)> {
-        let mut view = self.views[i].scaled(factor)?;
+        let ready = self.trainer.ready.take().filter(|r| r.index == i && r.factor == factor);
+        let (mut view, ready) = match ready {
+            Some(r) => (r.view, Some(r.photo)),
+            None => (self.views[i].scaled(factor)?, None),
+        };
         if let Some(plan) = &self.patches
             && let Some(patch) = plan.place(&view, i, self.visits[i])?
         {
@@ -343,13 +347,32 @@ impl Session {
         if let Some(photo) = self.photos[i].as_ref().filter(|_| factor == 1) {
             return Ok((view, photo.clone()));
         }
-        let photo = Tensor::<2, Int>::from_data(view.packed_data()?, &self.device);
+        let photo = match ready {
+            Some(photo) => photo,
+            None => Tensor::<2, Int>::from_data(view.packed_data()?, &self.device),
+        };
         let bytes = u64::from(view.width) * u64::from(view.height) * 4;
         if factor == 1 && self.photo_budget >= bytes {
             self.photo_budget -= bytes;
             self.photos[i] = Some(photo.clone());
         }
         Ok((view, photo))
+    }
+
+    /// The photo of the step after this one, unless it is on the GPU already or depends on what this
+    /// step finds out: the order of the next epoch does. Patches are cut out when they are due.
+    fn upcoming(&self) -> Option<Upcoming> {
+        let next = self.trainer.step_count + 1;
+        if self.patches.is_some() || next as usize % self.views.len() == 0 {
+            return None;
+        }
+        let (index, factor) = (self.order[next as usize % self.views.len()], self.factor_at(next));
+        (factor > 1 || self.photos[index].is_none()).then(|| Upcoming { index, factor, view: self.views[index].clone() })
+    }
+
+    /// Photos are trained at `1/factor` resolution at that step.
+    fn factor_at(&self, step: u32) -> u32 {
+        self.levels.iter().find(|(_, end)| step < *end).map_or(1, |(f, _)| *f)
     }
 
     fn view_order(&self, epoch: u64, n: usize) -> Vec<usize> {
@@ -375,9 +398,10 @@ impl Session {
         }
         let offset = self.trainer.step_count as usize % n;
         let i = self.order[offset];
-        let factor = self.levels.iter().find(|(_, end)| self.trainer.step_count < *end).map_or(1, |(f, _)| *f);
+        let factor = self.factor_at(self.trainer.step_count);
         let coarse = factor > 1 && factor > self.options.resolution_growth_factor;
         let (view, photo) = self.next_view(i, factor)?;
+        self.trainer.upcoming = self.upcoming();
         let splats = self.splats.take().context("Training stopped after an error")?;
         let (mut splats, loss) = self.trainer.step(&view, splats, Some(photo)).await?;
         self.visits[i] += 1;
