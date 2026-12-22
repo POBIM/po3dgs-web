@@ -82,7 +82,12 @@ export class LomaFrontend {
     // Desktop resizes the detector's image again, not the photo.
     const small = resizeRgba(resized, DESCRIPTOR_SIDE, DESCRIPTOR_SIDE);
     // While the GPU has work, this thread is free.
-    const logits = await this.gpu.run("detect keypoints", async () => (await this.detectorFor(w, h)).run(resized.data));
+    const logits = await this.gpu.run("detect keypoints", async () => {
+      const detector = this.detectorFor(w, h);
+      // Its shaders are ready the sooner; what fails there is told where it is used.
+      void this.descriptorNet().catch(() => undefined);
+      return (await detector).run(resized.data);
+    });
     const detections = decodeKeypoints(logits, w, h, this.cap);
     if (detections.count === 0) return collect(photo, mask, detections, new Float32Array(0));
     const taps = descriptorTaps(detections.points);
@@ -170,20 +175,23 @@ function collect(photo: RgbaImage, mask: Uint8Array | undefined, found: Detectio
     pixels.push(pixel);
     keypoints.push(u, v);
   }
+  const all = kept.length === found.count;
   const features: LomaFeatures = {
     width,
     height,
     count: kept.length,
     keypoints: Float32Array.from(keypoints),
     scores: Float32Array.from(kept, (k) => found.scores[k]),
-    descriptors: new Float32Array(kept.length * DESCRIPTOR_LENGTH),
+    descriptors: all ? descriptors : new Float32Array(kept.length * DESCRIPTOR_LENGTH),
     rgb: new Uint8Array(kept.length * 3),
   };
   kept.forEach((k, i) => {
-    const descriptor = descriptors.subarray(k * DESCRIPTOR_LENGTH, (k + 1) * DESCRIPTOR_LENGTH);
-    if (!descriptor.every(Number.isFinite)) throw new Error("The LoMa descriptor returned invalid values.");
-    features.descriptors.set(descriptor, i * DESCRIPTOR_LENGTH);
+    if (!all) features.descriptors.set(descriptors.subarray(k * DESCRIPTOR_LENGTH, (k + 1) * DESCRIPTOR_LENGTH), i * DESCRIPTOR_LENGTH);
     features.rgb.set(data.subarray(pixels[i] * 4, pixels[i] * 4 + 3), i * 3);
   });
+  // A number less itself is 0, unless it is infinite or none.
+  let invalid = 0;
+  for (let i = 0; i < features.descriptors.length; i++) invalid += features.descriptors[i] - features.descriptors[i];
+  if (invalid !== 0) throw new Error("The LoMa descriptor returned invalid values.");
   return features;
 }

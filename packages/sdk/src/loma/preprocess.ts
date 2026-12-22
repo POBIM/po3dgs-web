@@ -8,16 +8,16 @@ export function detectorSize(width: number, height: number, maxImageSize: number
   return [Math.round(width * ratio), Math.round(height * ratio)];
 }
 
-/** For every output pixel of one axis: the two source cells and the weight of the second. */
-function axis(from: number, to: number) {
+/** For every output pixel of one axis: where its two source cells begin, `size` numbers each, and the weight of the second. */
+function axis(from: number, to: number, size: number) {
   const first = new Int32Array(to);
   const second = new Int32Array(to);
   const weight = new Float64Array(to);
   for (let i = 0; i < to; i++) {
     const at = Math.max(((i + 0.5) * from) / to - 0.5, 0);
     const cell = Math.floor(at);
-    first[i] = Math.min(cell, from - 1);
-    second[i] = Math.min(cell + 1, from - 1);
+    first[i] = Math.min(cell, from - 1) * size;
+    second[i] = Math.min(cell + 1, from - 1) * size;
     weight[i] = at - cell;
   }
   return { first, second, weight };
@@ -27,27 +27,31 @@ function axis(from: number, to: number) {
 export function resizeRgba(image: RgbaImage, width: number, height: number) {
   const { data } = image;
   const out = new Uint8Array(width * height * 4);
-  const xs = axis(image.width, width);
-  const ys = axis(image.height, height);
-  const stride = image.width * 4;
+  if (width === image.width && height === image.height) {
+    out.set(data);
+    for (let i = 3; i < out.length; i += 4) out[i] = 255;
+    return { width, height, data: out };
+  }
+  const xs = axis(image.width, width, 4);
+  const ys = axis(image.height, height, image.width * 4);
   for (let y = 0, o = 0; y < height; y++) {
-    const top = ys.first[y] * stride;
-    const bottom = ys.second[y] * stride;
+    const top = ys.first[y];
+    const bottom = ys.second[y];
     const fy = ys.weight[y];
-    for (let x = 0; x < width; x++) {
-      const left = xs.first[x] * 4;
-      const right = xs.second[x] * 4;
+    for (let x = 0; x < width; x++, o += 4) {
+      const left = xs.first[x];
+      const right = xs.second[x];
       const fx = xs.weight[x];
       const w00 = (1 - fx) * (1 - fy);
       const w01 = fx * (1 - fy);
       const w10 = (1 - fx) * fy;
       const w11 = fx * fy;
-      for (let c = 0; c < 3; c++) {
-        const value =
-          w00 * data[top + left + c] + w01 * data[top + right + c] + w10 * data[bottom + left + c] + w11 * data[bottom + right + c];
-        out[o++] = Math.floor(value + 0.5);
-      }
-      out[o++] = 255;
+      const [a, b, c, d] = [top + left, top + right, bottom + left, bottom + right];
+      // The numbers are positive, so cutting them off rounds them down.
+      out[o] = (w00 * data[a] + w01 * data[b] + w10 * data[c] + w11 * data[d] + 0.5) | 0;
+      out[o + 1] = (w00 * data[a + 1] + w01 * data[b + 1] + w10 * data[c + 1] + w11 * data[d + 1] + 0.5) | 0;
+      out[o + 2] = (w00 * data[a + 2] + w01 * data[b + 2] + w10 * data[c + 2] + w11 * data[d + 2] + 0.5) | 0;
+      out[o + 3] = 255;
     }
   }
   return { width, height, data: out };

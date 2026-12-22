@@ -26,17 +26,9 @@ export function decodeKeypoints(logits: Float32Array, width: number, height: num
   let total = 0;
   for (let i = 0; i < logits.length; i++) total += Math.exp(logits[i] - best);
 
-  const peaks: number[] = [];
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const i = y * width + x;
-      if (isPeak(logits, width, height, x, y, logits[i])) peaks.push(i);
-    }
-  }
-  const better = (a: number, b: number) => logits[b] - logits[a] || a - b;
-  peaks.sort(better);
+  const peaks = bestFirst(logits, findPeaks(logits, width, height));
   const kept = peaks.length > cap && cap >= 512 && width >= 64 && height >= 64
-    ? spread(logits, width, height, peaks, cap).sort(better)
+    ? bestFirst(logits, spread(logits, width, height, peaks, cap))
     : peaks;
 
   const count = Math.min(cap, kept.length);
@@ -54,8 +46,26 @@ export function decodeKeypoints(logits: Float32Array, width: number, height: num
   return { count, points, scores };
 }
 
+/**
+ * `cells` by falling logits, equal ones by their place. Sorting plain numbers takes a tenth of the
+ * time of sorting with a function, so logit and place become one number of 64 bits.
+ */
+function bestFirst(logits: Float32Array, cells: number[]): Uint32Array {
+  const keys = new BigUint64Array(cells.length);
+  const words = new Uint32Array(keys.buffer);
+  const floats = new Float32Array(keys.buffer);
+  cells.forEach((cell, k) => {
+    floats[2 * k + 1] = logits[cell] + 0; // no negative zero
+    const bits = words[2 * k + 1];
+    words[2 * k + 1] = bits & 0x80000000 ? bits : ~bits & 0x7fffffff;
+    words[2 * k] = cell;
+  });
+  keys.sort();
+  return Uint32Array.from(cells, (_, k) => words[2 * k]);
+}
+
 /** `cap` of the sorted peaks: first the best of every grid cell, then the best of the rest. */
-function spread(logits: Float32Array, width: number, height: number, peaks: number[], cap: number): number[] {
+function spread(logits: Float32Array, width: number, height: number, peaks: Uint32Array, cap: number): number[] {
   const perCell = Math.max(1, Math.floor(Math.floor((cap * 35) / 100) / (GRID * GRID)));
   // Cells without structure give their share back: a peak has to stand out from the median.
   const step = Math.max(1, Math.floor(logits.length / 4096));
@@ -77,17 +87,24 @@ function spread(logits: Float32Array, width: number, height: number, peaks: numb
 
 const clamp = (v: number, low: number, high: number) => Math.min(Math.max(v, low), high);
 
-/** No neighbour is larger; cells of a flat top all count, as with a 3x3 max-pool. */
-function isPeak(logits: Float32Array, width: number, height: number, x: number, y: number, value: number): boolean {
-  const i = y * width + x;
-  const left = x > 0;
-  const right = x < width - 1;
-  if ((left && logits[i - 1] > value) || (right && logits[i + 1] > value)) return false;
-  for (const row of [y > 0 ? i - width : -1, y < height - 1 ? i + width : -1]) {
-    if (row < 0) continue;
-    if (logits[row] > value || (left && logits[row - 1] > value) || (right && logits[row + 1] > value)) return false;
+/** Cells without a larger neighbour; those of a flat top all count, as with a 3x3 max-pool. */
+function findPeaks(logits: Float32Array, width: number, height: number): number[] {
+  const peaks: number[] = [];
+  for (let y = 0; y < height; y++) {
+    // At the edges the cell stands in for the neighbours it does not have.
+    const up = y > 0 ? -width : 0;
+    const down = y < height - 1 ? width : 0;
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      const value = logits[i];
+      const left = x > 0 ? -1 : 0;
+      const right = x < width - 1 ? 1 : 0;
+      if (logits[i + left] > value || logits[i + right] > value || logits[i + up] > value || logits[i + down] > value) continue;
+      if (logits[i + up + left] > value || logits[i + up + right] > value || logits[i + down + left] > value || logits[i + down + right] > value) continue;
+      peaks.push(i);
+    }
   }
-  return true;
+  return peaks;
 }
 
 /** Mean offset of the 3x3 patch under its soft-max at temperature 0.5; cells outside the map are 0. */

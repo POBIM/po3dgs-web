@@ -31,7 +31,9 @@ export function packDescriptors(descriptors: Float32Array): Int8Array<ArrayBuffe
     for (let i = at; i < at + DESCRIPTOR; i++) sum += descriptors[i] * descriptors[i];
     const scale = sum > 0 ? 254 / Math.sqrt(sum) : 0;
     for (let i = at; i < at + DESCRIPTOR; i++) {
-      packed[i] = Math.max(-127, Math.min(127, Math.round(descriptors[i] * scale)));
+      // Rounded as a positive number, which is several times as fast as Math.round on some processors.
+      const value = ((descriptors[i] * scale + 256.5) | 0) - 256;
+      packed[i] = value > 127 ? 127 : value < -127 ? -127 : value;
     }
   }
   return packed;
