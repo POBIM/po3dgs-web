@@ -111,3 +111,27 @@ async fn detail_term_matches_its_definition() {
         assert_eq!(a, values(b.grad(&alone.sum().backward()).unwrap()).await);
     }
 }
+
+/// The blur of the last rows reaches beyond the image. Buffers are recycled, and behind the end of
+/// one may be anything: a packed photo read as floats is NaN wherever it is opaque and bright.
+#[tokio::test]
+async fn nothing_behind_the_image_reaches_the_gradient() {
+    let d: burn::tensor::Device = crate::gpu::test_helpers::test_device().await.into();
+    for (h, w) in [(1usize, 20usize), (30, 40), (37, 53)] {
+        let packed = Tensor::<2, Int>::from_data(
+            TensorData::new((0..h * w).map(|i| i as i32 * 7919 | 0xff00_0000u32 as i32).collect::<Vec<_>>(), [h, w]), &d);
+        let colours: Vec<f32> = (0..h * w * 4).map(|i| ((i * 7907) % 997) as f32 / 997.).collect();
+        for _ in 0..8 {
+            // Every size the loss may ask for, full of NaN and given back.
+            let sizes = [9 * h * w, 9 * h * w + 3, 9 * h * w + 64, 10 * h * w];
+            let old: Vec<Tensor<1>> = sizes.iter().flat_map(|n| (0..3).map(|_| Tensor::full([*n], f32::NAN, &d))).collect();
+            for t in &old { let _ = values(t.clone().slice([0..1])).await; }
+            drop(old);
+            let p = Tensor::<3>::from_data(TensorData::new(colours.clone(), [h, w, 4]), &d.clone().autodiff()).require_grad();
+            let loss = image_loss(p.clone(), packed.clone(), config(false, 0.));
+            let gradient = values(p.grad(&loss.backward()).unwrap()).await;
+            let bad = gradient.iter().filter(|v| !v.is_finite()).count();
+            assert_eq!(bad, 0, "{h}x{w}: {bad} of {} values are not finite", gradient.len());
+        }
+    }
+}

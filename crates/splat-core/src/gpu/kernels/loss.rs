@@ -132,7 +132,9 @@ fn read_gt<F: Float>(gt_packed: &Tensor<u32>, c: u32, y: u32, x: u32, oob: bool,
     (select(oob, zero, gt_c), select(oob, zero, gt_a))
 }
 
-/// Map a tile-local position offset by `halo` to global image coords.
+/// Map a tile-local position offset by `halo` to global image coords. Outside the image on any
+/// side they are `(0, 0)`: a read there must stay within its buffer, since what lies behind the
+/// end may be NaN, which a weight of 0 does not remove.
 #[cube]
 fn coords(
     tile_y0: u32,
@@ -145,11 +147,9 @@ fn coords(
 ) -> (u32, u32, bool) {
     let total_y = tile_y0 + local_y;
     let total_x = tile_x0 + local_x;
-    let oob_under = total_y < halo || total_x < halo;
+    let oob = total_y < halo || total_x < halo || total_y >= h + halo || total_x >= w + halo;
     let zero = u32::cast_from(0u32);
-    let gy = select(oob_under, zero, total_y - halo);
-    let gx = select(oob_under, zero, total_x - halo);
-    (gy, gx, oob_under || gy >= h || gx >= w)
+    (select(oob, zero, total_y - halo), select(oob, zero, total_x - halo), oob)
 }
 
 #[cube]
