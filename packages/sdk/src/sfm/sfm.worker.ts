@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 import "../resources/probe";
-import initPomap from "../../pkg-pomap/pomap_wasm.js";
 import { LomaFrontend, LomaUnsupportedError } from "../loma";
 import type { PipelineEvent } from "../pipeline";
 import { PipelineReporter } from "./events";
+import { loadMapper } from "./mapper";
 import { PANORAMA_MIN_SCORE, reconstruct, type MappingOptions, type Report, type SfmOutput, type SfmPhoto } from "./reconstruct";
 import { SiftFrontend } from "./sift";
 
@@ -16,6 +16,8 @@ export interface SfmSetup {
   denseFeatures: number;
   /** Whether somebody listens to the events. */
   events: boolean;
+  /** The `BroadcastChannel` to tell when a thread of the mapper failed. */
+  alarm: string;
 }
 
 /** The setup comes first, so that the networks are ready for the photos. */
@@ -36,8 +38,8 @@ const MAPPER_FEATURES = 2048;
 const report: Report = (stage, progress) => post({ type: "progress", stage, progress });
 
 /** The mapper and its networks; `problem` tells why LoMa cannot be used. */
-async function prepare({ mapping, lomaModelUrl, denseFeatures }: SfmSetup) {
-  const pomap = initPomap();
+async function prepare({ mapping, lomaModelUrl, denseFeatures, alarm }: SfmSetup) {
+  const pomap = loadMapper(alarm);
   let problem = "";
   const frontend = !lomaModelUrl
     ? null

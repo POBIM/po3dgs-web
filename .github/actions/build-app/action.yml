@@ -28,6 +28,7 @@ runs:
         path: |
           packages/sdk/pkg
           packages/sdk/pkg-pomap
+          packages/sdk/pkg-pomap-threads
         key: wasm-${{ steps.sources.outputs.key }}
 
     - name: Keys of the AI models
@@ -54,6 +55,8 @@ runs:
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: wasm32-unknown-unknown
+        # The build with threads needs a standard library that has them, so it compiles its own.
+        components: rust-src
 
     - name: Cache Cargo artifacts
       if: steps.wasm.outputs.cache-hit != 'true'

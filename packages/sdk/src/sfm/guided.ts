@@ -228,7 +228,10 @@ class Lane {
  */
 export async function matchWithCameras(
   pairs: Uint32Array,
+  /** Asked for again whenever the GPU has let go of a photo. */
   photo: (index: number) => GuidedPhoto,
+  /** Features of a photo. */
+  count: (index: number) => number,
   /** 32 numbers from `PomapSession.completionGeometry`. */
   geometry: (a: number, b: number) => Float32Array,
   /** Verified matches from `PomapSession.completionAnchors`, or none. */
@@ -295,7 +298,7 @@ export async function matchWithCameras(
     }
 
     let features = 0;
-    for (const index of new Set(pairs)) features = Math.max(features, photo(index).rays.length / 4);
+    for (const index of new Set(pairs)) features = Math.max(features, count(index));
     const lanes = [new Lane(device, features), new Lane(device, features)];
 
     /** Submits jobs `from` to `to` before it first waits. */

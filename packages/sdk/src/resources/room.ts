@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 /**
  * Room for the decoded training photos. Those that memory has no room for wait in a file of the
- * browser's own storage, as in the desktop app, so that memory does not limit their number.
+ * browser's own storage, as in the desktop app, so that memory does not limit their number. The
+ * search for cameras keeps what it knows of the photos in such files too.
  */
 
 /** Memory for decoded photos when the caller does not say. WebAssembly ends at 4 GB. */
@@ -19,6 +20,8 @@ const FOLDER = "po3dgs-training";
 export interface PhotoFile {
   read(into: ArrayBufferView, options?: { at: number }): number;
   write(bytes: ArrayBufferView, options?: { at: number }): number;
+  truncate(size: number): void;
+  close(): void;
 }
 
 /** Deletes the files that no trainer uses any more. Returns how many are still in use. */

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! JavaScript bindings of [`pomap_core::Session`]. Runs in one worker: no threads, no files.
+//! JavaScript bindings of [`pomap_core::Session`]. Runs in one worker and touches no files.
+//!
+//! There are two builds of it. A page that is not cross-origin isolated has no memory that workers
+//! could share, so its build has one thread. The other one lets workers of the caller compute along,
+//! see [`threads`]. Both give the same bytes.
 //!
 //! The calls block until they are done. `onProgress(stage, fraction, detail)` runs meanwhile;
 //! returning `false` from it stops the call.
@@ -17,6 +21,13 @@ use pomap_core::{
 use serde::Serialize;
 use std::sync::Once;
 use wasm_bindgen::prelude::*;
+
+#[cfg(any(test, target_feature = "atomics"))]
+mod heap;
+
+#[cfg(target_feature = "atomics")]
+#[global_allocator]
+static HEAP: heap::Heap = heap::Heap::new();
 
 static INIT_HOOKS: Once = Once::new();
 
@@ -150,6 +161,18 @@ impl PomapSession {
     #[wasm_bindgen(js_name = addMatches)]
     pub fn add_matches(&mut self, a: u32, b: u32, matches: &[u32], confidence: &[f32]) -> Result<u32, JsValue> {
         self.inner.add_matches(a as usize, b as usize, matches, confidence).map(|n| n as u32).map_err(to_js_err)
+    }
+
+    /// `addMatches`, but where there are more threads the check goes on after the call returns.
+    #[wasm_bindgen(js_name = queueMatches)]
+    pub fn queue_matches(&mut self, a: u32, b: u32, matches: &[u32], confidence: &[f32]) -> Result<(), JsValue> {
+        self.inner.queue_matches(a as usize, b as usize, matches, confidence).map_err(to_js_err)
+    }
+
+    /// Pairs of `queueMatches`, like `planPairs`, whose check has ended since the last call; with
+    /// `wait` it returns once all have.
+    pub fn verified(&mut self, wait: bool) -> Result<Vec<u32>, JsValue> {
+        self.inner.verified(wait).map(|p| flat(&p)).map_err(to_js_err)
     }
 
     /// Matches, verified matches and 1 or 0 for a valid pair, of a pair that `addMatches` or
@@ -342,6 +365,52 @@ pub fn extract_sift(rgba: &[u8], width: u32, height: u32, max_features: u32) -> 
 #[wasm_bindgen(js_name = matchSift)]
 pub fn match_sift(a: &[f32], b: &[f32], ratio: f32) -> Vec<u32> {
     sift::match_descriptors(a, b, ratio).into_flattened()
+}
+
+/// Threads of the build that has them. The caller starts the workers, as only it knows their script:
+/// each one sets up this module with the `threadSetup` of the first, says that it is there and calls
+/// `runThread`, which does not return. Then the first calls `startThreads`.
+#[cfg(target_feature = "atomics")]
+pub mod threads {
+    use super::{install_hooks, to_js_err};
+    use js_sys::Array;
+    use rayon::{ThreadBuilder, ThreadPoolBuilder};
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use wasm_bindgen::prelude::*;
+
+    static WAITING: Mutex<Vec<ThreadBuilder>> = Mutex::new(vec![]);
+    static ADDED: Condvar = Condvar::new();
+
+    /// The module and the memory that a thread needs.
+    #[wasm_bindgen(js_name = threadSetup)]
+    pub fn setup() -> Array {
+        Array::of2(&wasm_bindgen::module(), &wasm_bindgen::memory())
+    }
+
+    #[wasm_bindgen(js_name = runThread)]
+    pub fn run() {
+        install_hooks();
+        let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+        let thread = loop {
+            if let Some(thread) = waiting.pop() {
+                break thread;
+            }
+            waiting = ADDED.wait(waiting).unwrap_or_else(PoisonError::into_inner);
+        };
+        drop(waiting);
+        thread.run();
+    }
+
+    /// Hands the `count` workers their part. Blocks until all have it.
+    #[wasm_bindgen(js_name = startThreads)]
+    pub fn start(count: usize) -> Result<(), JsValue> {
+        let hand_out = |thread| {
+            WAITING.lock().unwrap_or_else(PoisonError::into_inner).push(thread);
+            ADDED.notify_one();
+            Ok(())
+        };
+        ThreadPoolBuilder::new().num_threads(count).spawn_handler(hand_out).build_global().map_err(to_js_err)
+    }
 }
 
 /// Bytes of WebAssembly memory in use or kept for reuse; it never shrinks, so this is the peak.

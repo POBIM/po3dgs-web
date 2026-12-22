@@ -3,6 +3,7 @@
 **/dist
 **/pkg
 **/pkg-pomap
+**/pkg-pomap-threads
 /apps/*/.next
 /apps/*/out
 /apps/web-demo/public/models
