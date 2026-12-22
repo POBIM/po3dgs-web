@@ -485,13 +485,19 @@ impl Trainer {
         crate::telemetry::timing::host::kernel_mark_device(&inner, "k.backward_all", kt);
         // The render sized its buffers from a guess; confirm it before any
         // state (exposure, refine stats, optimizer) changes.
-        if !count_token.verify().await? {
+        // The pose gradient is read back at the same time: a browser takes long to answer.
+        let (counts_fit, pose_grad) = futures_lite::future::zip(
+            count_token.verify(),
+            crate::rendering::backward::burn_glue::CameraPoseGradCapture::take_vec(),
+        )
+        .await;
+        if !counts_fit? {
             crate::rendering::backward::burn_glue::CameraPoseGradCapture::clear();
             self.step_count -= 1;
             return Ok(StepOutcome::Overflow(splats.valid()));
         }
         let kt = web_time::Instant::now();
-        if let Some(grad_cam) = crate::rendering::backward::burn_glue::CameraPoseGradCapture::take_vec().await {
+        if let Some(grad_cam) = pose_grad {
             let decay = (base_lr_mean / self.config.lr_mean.max(1e-12)).clamp(0.05, 1.0);
             let lr_rot = f64::from(self.pose_lr) * decay;
             let lr_trans = lr_rot * f64::from(scene_scale) * 0.1;
