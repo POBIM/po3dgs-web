@@ -1,22 +1,66 @@
 //! Merge by distance (prototype): two splats lying almost on top of each other with the
 //! same shape and colour are replaced by the one Gaussian with their combined moments.
 //! Splitting leaves such pairs behind; they cost memory and render time for nothing.
-use super::neighbors::close_pairs;
+use super::neighbors::{Alike, PairSearch, Row};
+use crate::gpu::later::Later;
 use glam::{DMat3, DVec3};
 
-/// Candidate pairs `(distance, a, b)` with `a < b`, nearest first: closer than `farthest`
-/// combined standard deviations, with shape and base colour within the limits
-/// (`‖Σa − Σb‖ / ‖Σa + Σb‖` and the largest RGB difference).
-pub(crate) fn candidates(means: &[f32], rotations: &[f32], scales: &[f32], sh: &[f32],
-    farthest: f32, shape_limit: f32, colour_limit: f32) -> Vec<(f32, u32, u32)> {
-    let n = means.len() / 3;
-    let coefficients = if n > 0 { sh.len() / n } else { 0 };
-    let mut pairs = close_pairs(means, rotations, scales, farthest, shape_limit);
-    pairs.retain(|&(_, i, j)| (0..3)
+/// Which splats are merged; colours are the largest RGB difference.
+pub(crate) const SHAPE_LIMIT: f32 = 0.33;
+const COLOUR_LIMIT: f32 = 0.1;
+
+/// Those of `pairs` that are [`Alike`] and of like base colour, as `(distance, a, b)`, nearest first.
+pub(crate) fn candidates(pairs: &[(u32, u32)], rows: &[Row], sh: &[f32], alike: Alike) -> Vec<(f32, u32, u32)> {
+    let coefficients = sh.len() / rows.len().max(1);
+    let mut pairs: Vec<(f32, u32, u32)> = pairs.iter().filter(|&&(i, j)| (0..3)
         .map(|c| (sh[i as usize * coefficients + c] - sh[j as usize * coefficients + c]).abs() * 0.2820948)
-        .fold(0f32, f32::max) < colour_limit);
+        .fold(0f32, f32::max) < COLOUR_LIMIT)
+        .filter_map(|&(i, j)| Some((alike.pair(&rows[i as usize], &rows[j as usize])?, i, j))).collect();
     pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     pairs
+}
+
+/// The search for merge candidates, on a copy of the splats from some steps before the merge. A
+/// refinement checks what it found against the splats of that moment.
+pub(crate) enum MergeSearch {
+    /// The copy is on its way from the GPU.
+    Reading(Later<Vec<f32>>, Alike),
+    Searching(PairSearch),
+}
+
+impl MergeSearch {
+    /// Splats move and change shape until they are merged: what is a little too far apart now counts.
+    pub async fn start(splats: &crate::rendering::Splats, farthest: f32) -> Self {
+        let transforms = splats.transforms.val();
+        let read = Later::start(async move {
+            transforms.into_data_async().await.expect("merge candidates").try_into_vec::<f32>().expect("f32 splats")
+        });
+        Self::Reading(read.await, Alike { farthest: farthest * 1.25, shape: SHAPE_LIMIT * 1.25 })
+    }
+
+    /// Does `1/parts` of what is left, or looks whether the copy has arrived.
+    pub async fn advance(self, parts: u32) -> Self {
+        match self {
+            Self::Reading(read, alike) => match read.poll().await {
+                Later::Ready(rows) => Self::Searching(PairSearch::new(rows, alike)),
+                coming => Self::Reading(coming, alike),
+            },
+            Self::Searching(mut search) => {
+                search.advance(parts);
+                Self::Searching(search)
+            }
+        }
+    }
+
+    /// The pairs found among how many splats.
+    pub async fn finish(self) -> (Vec<(u32, u32)>, usize) {
+        let search = match self {
+            Self::Reading(read, alike) => PairSearch::new(read.get().await, alike),
+            Self::Searching(search) => search,
+        };
+        let n = search.splats();
+        (search.finish(), n)
+    }
 }
 
 /// Nearest-first matching: every splat joins at most one pair.
@@ -185,8 +229,11 @@ mod tests {
 
     fn run(scene: &(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)) -> (Merged, usize) {
         let (means, rotations, log_scales, sh, opacity) = scene;
-        let scales: Vec<f32> = log_scales.iter().map(|s| s.exp()).collect();
-        let pairs = matching(&candidates(means, rotations, &scales, sh, 0.5, 0.33, 0.1), opacity.len());
+        let rows: Vec<f32> = (0..opacity.len()).flat_map(|i| means[i * 3..i * 3 + 3].iter().chain(&rotations[i * 4..i * 4 + 4])
+            .chain(&log_scales[i * 3..i * 3 + 3]).copied()).collect();
+        let alike = Alike { farthest: 0.5, shape: SHAPE_LIMIT };
+        let near = PairSearch::new(rows.clone(), alike).finish();
+        let pairs = matching(&candidates(&near, rows.as_chunks().0, sh, alike), opacity.len());
         (merge(means, rotations, log_scales, sh, opacity, &pairs), pairs.len())
     }
 

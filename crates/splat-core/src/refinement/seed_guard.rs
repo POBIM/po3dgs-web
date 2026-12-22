@@ -245,36 +245,62 @@ impl SeedDepth {
     /// 1e13, each on an odd lane of the packed BF16 first moment, as if words had been
     /// overwritten with the kernel's 1.0 and 0.0 output. No earlier run had a
     /// coefficient above 9. The cause was not found; this pass touches no device memory.
+    ///
+    /// One supporting camera, or enough free ones, settle a splat, so its other cameras are
+    /// not asked. Neighbours in the list are mostly neighbours in space: the camera that
+    /// settled the last splat is asked first. In a browser this runs on a single core.
     pub(crate) fn judge(&self, means: &[f32]) -> Verdict {
         let (hidden, buried) = means.par_chunks(3 * 4096).flat_map_iter(|block| {
+            let mut first = 0;
             block.chunks_exact(3).map(|m| {
-                let t = self.tally([m[0], m[1], m[2]]);
+                let t = self.settle([m[0], m[1], m[2]], &mut first);
                 (t.hidden(), t.buried())
             }).collect::<Vec<_>>()
         }).unzip();
         Verdict { hidden, buried }
     }
 
-    /// How the guard cameras see a splat at `m`; no votes when it is not finite.
-    pub(crate) fn tally(&self, m: [f32; 3]) -> Tally {
+    /// The votes on a splat at `m` up to where they decide it, `first`'s before the others'.
+    fn settle(&self, m: [f32; 3], first: &mut usize) -> Tally {
         let mut t = Tally::default();
         let Some(down) = self.down else { return t };
         if !m.iter().all(|v| v.is_finite()) { return t; }
-        let (cells, steep) = ((RES * RES) as usize, DOWN_DEGREES.to_radians().sin());
-        for (v, c) in self.table.chunks_exact(LANES).enumerate() {
-            let d = glam::vec3(m[0] - c[0], m[1] - c[1], m[2] - c[2]);
-            let distance = d.length();
-            if distance < self.near || d.dot(glam::vec3(c[3], c[4], c[5])) < c[6] * distance { continue; }
-            let at = (v * cells + cell(d.to_array())) * 2;
-            let (near, far) = (self.maps[at], self.maps[at + 1]);
-            if near <= 0. { t.free += 1; continue; }
-            let past = |seed: f32| distance > seed * (1. + RELATIVE) + self.margin;
-            if !past(near) {
-                t.support += 1;
-            } else if past(far) && d.dot(down) > steep * distance {
-                t.behind += 1;
-            }
+        let (views, steep) = (self.views as usize, DOWN_DEGREES.to_radians().sin());
+        for k in 0..views {
+            // `first`, and then the others in order.
+            let v = match k { 0 => *first, k if k <= *first => k - 1, k => k };
+            self.vote(v, m, down, steep, &mut t);
+            if t.support > 0 { *first = v; }
+            if t.support > 0 || t.open() { break; }
         }
+        t
+    }
+
+    /// Adds how camera `v` sees a splat at `m`.
+    #[inline(always)]
+    fn vote(&self, v: usize, m: [f32; 3], down: glam::Vec3, steep: f32, t: &mut Tally) {
+        let c: &[f32; LANES] = self.table[v * LANES..][..LANES].try_into().unwrap();
+        let d = glam::vec3(m[0] - c[0], m[1] - c[1], m[2] - c[2]);
+        let distance = d.length();
+        if distance < self.near || d.dot(glam::vec3(c[3], c[4], c[5])) < c[6] * distance { return; }
+        let at = (v * (RES * RES) as usize + cell(d.to_array())) * 2;
+        let (near, far) = (self.maps[at], self.maps[at + 1]);
+        if near <= 0. { t.free += 1; return; }
+        let past = |seed: f32| distance > seed * (1. + RELATIVE) + self.margin;
+        if !past(near) {
+            t.support += 1;
+        } else if past(far) && d.dot(down) > steep * distance {
+            t.behind += 1;
+        }
+    }
+
+    /// How all guard cameras see a splat at `m`; no votes when it is not finite.
+    #[cfg(test)]
+    fn tally(&self, m: [f32; 3]) -> Tally {
+        let mut t = Tally::default();
+        let Some(down) = self.down else { return t };
+        if !m.iter().all(|v| v.is_finite()) { return t; }
+        for v in 0..self.views as usize { self.vote(v, m, down, DOWN_DEGREES.to_radians().sin(), &mut t); }
         t
     }
 }
@@ -343,6 +369,24 @@ pub(crate) mod tests {
         let verdict = guard.judge(&means);
         let got: Vec<_> = verdict.hidden.into_iter().zip(verdict.buried).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn early_verdicts_are_those_of_all_cameras() {
+        let (seeds, cams) = street();
+        let guard = SeedDepth::build(&seeds, &cams).unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(9);
+        let means: Vec<f32> = (0..20_000).flat_map(|_| [rng.random_range(-25.0..25.0f32),
+            rng.random_range(-25.0..25.0f32), rng.random_range(-8.0..8.0f32)]).collect();
+        let verdict = guard.judge(&means);
+        let all: Vec<Tally> = means.chunks_exact(3).map(|m| guard.tally([m[0], m[1], m[2]])).collect();
+        assert_eq!(verdict.hidden, all.iter().map(Tally::hidden).collect::<Vec<_>>());
+        assert_eq!(verdict.buried, all.iter().map(Tally::buried).collect::<Vec<_>>());
+        // Every way to be settled occurs.
+        let count = |f: &dyn Fn(&Tally) -> bool| all.iter().filter(|t| f(t)).count();
+        for n in [count(&|t| t.support > 0), count(&|t| t.open()), count(&|t| t.hidden()), count(&|t| t.buried() && !t.hidden())] {
+            assert!(n > 20, "{n}");
+        }
     }
 
     #[test]

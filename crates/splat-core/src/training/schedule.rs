@@ -20,6 +20,11 @@ pub(crate) fn refine_due(step: u32, config: &Config) -> bool {
     step >= config.growth_start_iter && step < refine_stop(config)
         && (step - config.growth_start_iter) % config.refine_every == 0
 }
+/// The first refinement after `step`.
+pub(crate) fn next_refinement(step: u32, config: &Config) -> u32 {
+    if step < config.growth_start_iter { return config.growth_start_iter; }
+    step + config.refine_every - (step - config.growth_start_iter) % config.refine_every
+}
 pub(crate) fn refine_stop(config: &Config) -> u32 {
     let base = config.growth_target_iters.max(config.total_train_iters);
     let stop = (base as u64 * 4 / 5) as u32;

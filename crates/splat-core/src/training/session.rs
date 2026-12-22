@@ -12,6 +12,7 @@ pub use super::cloud_stats::CloudStats;
 use crate::{
     config::Config,
     dataset::{Dataset, View},
+    gpu::later::Later,
     model::{bounds::BoundingBox, initialize as init},
     refinement::{RefineStats, near::NearCameras, seed_guard::SeedDepth},
     rendering::{Splats, projection::ProjectionOverride},
@@ -155,7 +156,7 @@ pub struct StepReport {
     pub phase: Phase,
     pub num_splats: u32,
     pub view_index: usize,
-    /// The newest loss read back (see `Options::loss_every`).
+    /// The newest loss read back (see `Options::loss_every`), usually that of the step before.
     pub loss: f32,
     /// The newest PSNR sample of a training view.
     pub psnr: Option<f64>,
@@ -184,8 +185,9 @@ pub struct Session {
     epoch: u64,
     order: Vec<usize>,
     view_losses: Vec<f32>,
-    loss_batch: Vec<(usize, Tensor<1>)>,
-    grid_batch: Vec<(usize, Tensor<1>)>,
+    samples: Samples,
+    /// The loss of the step before one that reports it.
+    next_loss: Option<Later<Result<f32>>>,
     cleaned: bool,
     post_pruned: bool,
     distill_stage: u8,
@@ -194,11 +196,33 @@ pub struct Session {
     psnr: Option<f64>,
 }
 
-/// Concatenated readback of small per-step samples.
-async fn read_batch(batch: &mut Vec<(usize, Tensor<1>)>) -> Option<(Vec<usize>, Vec<f32>)> {
-    let (views, tensors): (Vec<usize>, Vec<Tensor<1>>) = batch.drain(..).unzip();
-    let data = Tensor::cat(tensors, 0).into_data_async().await.ok()?;
-    Some((views, data.try_into_vec::<f32>().ok()?))
+/// Small per-step samples of the photos trained, read back together.
+#[derive(Default)]
+struct Samples {
+    losses: Vec<(usize, Tensor<1>)>,
+    cells: Vec<(usize, Tensor<1>)>,
+    /// Of the last full batch: photos and values of `losses`, then of `cells`.
+    coming: Option<Later<[Option<(Vec<usize>, Vec<f32>)>; 2]>>,
+}
+
+impl Samples {
+    /// Small enough to concatenate within a browser's storage-buffer limit.
+    const BATCH: usize = 8;
+
+    fn full(&self) -> bool { self.losses.len().max(self.cells.len()) >= Self::BATCH }
+
+    async fn send(&mut self) {
+        let read = |batch: &mut Vec<(usize, Tensor<1>)>| {
+            let (views, tensors): (Vec<usize>, Vec<Tensor<1>>) = batch.drain(..).unzip();
+            let values = (!tensors.is_empty()).then(|| Tensor::cat(tensors, 0));
+            async move { Some((views, values?.into_data_async().await.ok()?.try_into_vec::<f32>().ok()?)) }
+        };
+        let (losses, cells) = (read(&mut self.losses), read(&mut self.cells));
+        self.coming = Some(Later::start(async move {
+            let (losses, cells) = futures_lite::future::zip(losses, cells).await;
+            [losses, cells]
+        }).await);
+    }
 }
 
 impl Session {
@@ -273,8 +297,8 @@ impl Session {
             epoch: u64::MAX,
             order: Vec::new(),
             view_losses: vec![f32::NAN; n],
-            loss_batch: Vec::new(),
-            grid_batch: Vec::new(),
+            samples: Samples::default(),
+            next_loss: None,
             cleaned: false,
             post_pruned: false,
             loss: f32::NAN,
@@ -385,6 +409,19 @@ impl Session {
         order_weighted(seed, epoch, n, grid.as_deref().unwrap_or(&self.view_losses), &self.visits, hard)
     }
 
+    async fn settle_samples(&mut self) {
+        let Some(coming) = self.samples.coming.take() else { return };
+        let [losses, cells] = coming.get().await;
+        if let Some((views, values)) = losses {
+            for (view, value) in views.into_iter().zip(values).filter(|(_, v)| v.is_finite()) {
+                self.view_losses[view] = value;
+            }
+        }
+        if let (Some((views, values)), Some(grid)) = (cells, self.trainer.grid_balance.as_mut()) {
+            grid.observe_batch(&views, &values);
+        }
+    }
+
     /// One training step with everything the desktop loop does after it.
     pub async fn step(&mut self) -> Result<StepReport> {
         ensure!(!self.finished(), "Training is complete");
@@ -406,31 +443,20 @@ impl Session {
         let (mut splats, loss) = self.trainer.step(&view, splats, Some(photo)).await?;
         self.visits[i] += 1;
 
-        // Small enough to concatenate within a browser's storage-buffer limit.
-        const BATCH: usize = 8;
-        if self.options.hard_view_fraction > 0. {
-            self.loss_batch.push((i, loss.clone()));
-            if self.loss_batch.len() >= BATCH || offset + 1 == n {
-                if let Some((views, values)) = read_batch(&mut self.loss_batch).await {
-                    for (view, value) in views.into_iter().zip(values).filter(|(_, v)| v.is_finite()) {
-                        self.view_losses[view] = value;
-                    }
-                }
-            }
-        }
-        if let Some(sample) = self.trainer.last_grid_sample.take() {
-            self.grid_batch.push(sample);
-            if self.grid_batch.len() >= BATCH || offset + 1 == n {
-                if let Some((views, values)) = read_batch(&mut self.grid_batch).await
-                    && let Some(grid) = self.trainer.grid_balance.as_mut()
-                {
-                    grid.observe_batch(&views, &values);
-                }
-            }
-        }
-
         let step = self.trainer.step_count;
         let target = self.options.total_steps;
+        self.settle_samples().await;
+        if self.options.hard_view_fraction > 0. {
+            self.samples.losses.push((i, loss.clone()));
+        }
+        self.samples.cells.extend(self.trainer.last_grid_sample.take());
+        if self.samples.full() || offset + 1 == n {
+            self.samples.send().await;
+            // The next epoch's order and a refinement use them.
+            if offset + 1 == n || schedule::refine_due(step, &self.config) {
+                self.settle_samples().await;
+            }
+        }
         if step % self.config.refine_every.max(1) == 0 {
             self.trainer.exposure_v2.anchor_veils().await;
         }
@@ -486,9 +512,17 @@ impl Session {
         }
 
         let last = step == self.run_end();
-        if step == 1 || last || step % self.options.loss_every.max(1) == 0 {
-            self.loss = loss.into_scalar_async::<f32>().await?;
+        let every = self.options.loss_every.max(1);
+        let earlier = self.next_loss.take();
+        if step == 1 || last || step % every == 0 {
+            self.loss = match earlier {
+                Some(loss) if !last => loss.get().await?,
+                _ => loss.clone().into_scalar_async::<f32>().await?,
+            };
             ensure!(self.loss.is_finite(), "Non-finite training loss");
+        }
+        if (step + 1) % every == 0 && !last {
+            self.next_loss = Some(Later::start(async move { Ok(loss.into_scalar_async::<f32>().await?) }).await);
         }
         let cloud = if measure_cloud || last { super::cloud_stats::sample(&splats, step).await } else { None };
         let grid = cloud.is_some().then_some(self.trainer.grid_balance.as_ref()).flatten()

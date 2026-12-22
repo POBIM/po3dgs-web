@@ -8,7 +8,7 @@ use crate::{
     optimization::SplatOptim, refinement::statistics::RefineRecord, training::state::Trainer,
 };
 use burn::tensor::{
-    Bool, Device, IndexingUpdateOp::Assign, Tensor, TensorData, activation::sigmoid, s,
+    Device, IndexingUpdateOp::Assign, Tensor, TensorData, activation::sigmoid, s,
 };
 use std::{collections::BTreeSet, f32::consts::FRAC_1_SQRT_2};
 impl Trainer {
@@ -215,41 +215,44 @@ pub(super) async fn prune_points(
     splats: Splats,
     optim: &mut SplatOptim,
     refiner: RefineRecord,
-    prune: Tensor<1, Bool>,
+    prune: Tensor<1, burn::tensor::Bool>,
 ) -> (Splats, RefineRecord, u32) {
-    let (splats, refiner, pruned, _) = prune_points_with_inds(splats, optim, refiner, prune).await;
+    let prune: Vec<bool> = prune.int().into_data_async().await.unwrap().convert::<i32>()
+        .try_into_vec::<i32>().unwrap().into_iter().map(|p| p != 0).collect();
+    let (splats, refiner, pruned, _) = prune_points_with_inds(splats, optim, refiner, &prune);
     (splats, refiner, pruned)
 }
 
-pub(super) async fn prune_points_with_inds(
+/// Drops the splats marked in `prune`, which every caller has on the host: nothing waits for the GPU.
+pub(super) fn prune_points_with_inds(
     mut splats: Splats,
     optim: &mut SplatOptim,
     mut refiner: RefineRecord,
-    prune: Tensor<1, Bool>,
+    prune: &[bool],
 ) -> (Splats, RefineRecord, u32, Option<Tensor<1, burn::tensor::Int>>) {
     assert_eq!(
-        prune.dims()[0] as u32,
+        prune.len() as u32,
         splats.num_splats(),
         "Prune mask must have same number of elements as splats"
     );
 
-    let prune_count = prune.dims()[0];
-    if prune_count == 0 {
+    if prune.is_empty() {
         return (splats, refiner, 0, None);
     }
 
-    let valid_inds = prune.bool_not().argwhere_async().await;
+    let kept: Vec<i32> = (0..).zip(prune).filter(|(_, p)| !**p).map(|(i, _)| i).collect();
 
-    if valid_inds.dims()[0] == 0 {
+    if kept.is_empty() {
         log::warn!("Trying to create empty splat!");
         return (splats, refiner, 0, None);
     }
 
     let start_splats = splats.num_splats();
-    let new_points = valid_inds.dims()[0] as u32;
+    let new_points = kept.len() as u32;
     let mut kept_inner = None;
     if new_points < start_splats {
-        let valid_inds = valid_inds.squeeze_dim(1);
+        let count = kept.len();
+        let valid_inds = Tensor::<1, burn::tensor::Int>::from_data(TensorData::new(kept, [count]), &splats.device());
         let inner_valid_inds = valid_inds.clone().without_autodiff();
         splats.min_scale = splats.min_scale.take().map(|floor| {
             let indices = inner_valid_inds.clone().to_device(&floor.device());

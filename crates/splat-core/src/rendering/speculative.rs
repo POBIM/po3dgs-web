@@ -13,8 +13,9 @@
 //! the caller discards the step and redoes it on exact sizes.
 //!
 //! Only a [`Token`]-armed render (the trainer's) speculates. Everything else,
-//! and the first render at a resolution or after the splat count changed,
-//! keeps the exact blocking readback. `POSPLATS_SPECULATIVE_COUNTS=0` turns
+//! and the first render at a resolution, keeps the exact blocking readback.
+//! After a refinement the guess is that of the splats before it, in proportion:
+//! starting over from the first photo made several steps run twice. `POSPLATS_SPECULATIVE_COUNTS=0` turns
 //! speculation off entirely.
 
 use std::cell::{Cell, RefCell};
@@ -44,8 +45,19 @@ pub fn env_enabled() -> bool {
 #[derive(Clone, Copy)]
 struct Caps {
     total: u32,
-    visible: u32,
-    intersections: u32,
+    /// `(visible, intersections)` from the counts seen with this many splats.
+    seen: (u32, u32),
+    /// What was seen with the splat count before, in proportion. Not older ones: they would add up.
+    before: (u32, u32),
+}
+
+impl Caps {
+    fn for_total(self, total: u32) -> Self {
+        if self.total == total { return self; }
+        let share = (total as f64 / self.total.max(1) as f64).max(1.);
+        let scale = |n: u32| (n as f64 * share).ceil().min(u32::MAX as f64) as u32;
+        Self { total, seen: (0, 0), before: (scale(self.seen.0), scale(self.seen.1)) }
+    }
 }
 
 type Key = (u32, u32);
@@ -153,11 +165,8 @@ pub(crate) fn plan(img: glam::UVec2, total: u32, tile_count: u32) -> Option<(u32
     let (v, i) = match CAP_OVERRIDE.with(|o| *o.borrow()) {
         Some(c) => c,
         None => {
-            let c = *caps().lock().unwrap().get(&(img.x, img.y))?;
-            if c.total != total {
-                return None; // splat count changed (refine): measure again
-            }
-            (c.visible, c.intersections)
+            let c = caps().lock().unwrap().get(&(img.x, img.y))?.for_total(total);
+            (c.seen.0.max(c.before.0), c.seen.1.max(c.before.1))
         }
     };
     let v = v.clamp(1, total);
@@ -170,12 +179,9 @@ pub(crate) fn plan(img: glam::UVec2, total: u32, tile_count: u32) -> Option<(u32
 pub(crate) fn record(key: Key, total: u32, visible: u32, intersections: u32) {
     let grow = |n: u32| ((n as f64 * HEADROOM).ceil() as u64 + HEADROOM_SLOTS as u64).min(u32::MAX as u64) as u32;
     let mut map = caps().lock().unwrap();
-    let entry = map.entry(key).or_insert(Caps { total, visible: 0, intersections: 0 });
-    if entry.total != total {
-        *entry = Caps { total, visible: 0, intersections: 0 };
-    }
-    entry.visible = entry.visible.max(grow(visible)).min(total.max(1));
-    entry.intersections = entry.intersections.max(grow(intersections));
+    let entry = map.entry(key).or_insert(Caps { total, seen: (0, 0), before: (0, 0) });
+    *entry = entry.for_total(total);
+    entry.seen = (entry.seen.0.max(grow(visible)).min(total.max(1)), entry.seen.1.max(grow(intersections)));
 }
 
 /// Hand the render's in-flight count readback to the armed token.
@@ -246,4 +252,28 @@ impl Drop for ForceExact {
 #[cfg(test)]
 pub(crate) fn stats() -> (u32, u32) {
     STATS.with(Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_splat_count_starts_from_the_one_before_only() {
+        // Sizes no other test renders at.
+        let (key, img) = ((7, 100_003), glam::UVec2::new(7, 100_003));
+        let token = Token::new(false);
+        let _entered = token.enter();
+        let plan = |total| plan(img, total, 1 << 20);
+        assert_eq!(plan(10_000), None);
+        record(key, 10_000, 4_000, 100_000);
+        assert_eq!(plan(10_000), Some((5_064, 125_064)));
+        // Twice as many splats, before any of them was drawn.
+        assert_eq!(plan(20_000), Some((10_128, 250_128)));
+        record(key, 20_000, 1_000, 10_000);
+        assert_eq!(plan(20_000), Some((10_128, 250_128)));
+        // Fewer: what was seen last, and no longer the first counts.
+        assert_eq!(plan(15_000), Some((1_314, 12_564)));
+        assert_eq!(plan(1_000), Some((1_000, 12_564)));
+    }
 }

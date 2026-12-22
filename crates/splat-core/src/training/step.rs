@@ -246,6 +246,14 @@ impl Trainer {
             StepOutcome::Overflow(_) => unreachable!("an exact render cannot overflow"),
         }
     }
+    /// Applies the pose gradient that is still on its way, if any.
+    pub(crate) async fn settle_pose(&mut self) {
+        if let Some(p) = self.pending_pose.take()
+            && let Some(grad) = p.grad.get().await
+        {
+            self.pose_refiner.update(&p.view, &p.camera, grad, p.lr_rot, p.lr_trans);
+        }
+    }
     async fn step_once(
         &mut self,
         view: &View,
@@ -338,6 +346,10 @@ impl Trainer {
         let eff_entropy_w = effective_entropy_weight(self.step_count, &self.config, polishing);
         let entropy_track_guard =
             crate::rendering::backward::burn_glue::RayEntropyTrack::enable(eff_entropy_w > 0.0);
+        // The two lenses of a frame share a pose, and may follow each other.
+        if self.pending_pose.as_ref().is_some_and(|p| super::exposure::frame_key(&p.view) == super::exposure::frame_key(&view.name)) {
+            self.settle_pose().await;
+        }
         let active_camera = self.pose_refiner.camera_for(&view.name, &view.camera);
         // A browser cannot block on the GPU: the first render at a size awaits its counts.
         let counts = count_token.enter();
@@ -485,17 +497,23 @@ impl Trainer {
         crate::telemetry::timing::host::kernel_mark_device(&inner, "k.backward_all", kt);
         // The render sized its buffers from a guess; confirm it before any
         // state (exposure, refine stats, optimizer) changes.
-        // The pose gradient is read back at the same time: a browser takes long to answer. The GPU
-        // has its work by now, so this thread gets the next photo ready instead of only waiting.
+        // They are known early in the render, so the GPU is still busy with the rest of this step
+        // when they arrive. This thread meanwhile gets the next photo ready instead of only waiting.
+        let grad = crate::gpu::later::Later::start(crate::rendering::backward::burn_glue::CameraPoseGradCapture::take_vec()).await;
         let upcoming = self.upcoming.take();
-        let ((counts_fit, pose_grad), ready) = futures_lite::future::zip(
-            futures_lite::future::zip(
-                count_token.verify(),
-                crate::rendering::backward::burn_glue::CameraPoseGradCapture::take_vec(),
-            ),
-            async { upcoming.and_then(|next| next.load(&inner)) },
-        )
+        let merge_search = self.merge_search.take();
+        let until_refinement = super::schedule::next_refinement(self.step_count - 1, &self.config) - self.step_count;
+        let (counts_fit, (ready, merge_search)) = futures_lite::future::zip(count_token.verify(), async {
+            let ready = upcoming.and_then(|next| next.load(&inner));
+            // One step early, so that what is left over is nothing.
+            let search = match merge_search {
+                Some(search) => Some(search.advance(until_refinement.saturating_sub(1)).await),
+                None => None,
+            };
+            (ready, search)
+        })
         .await;
+        self.merge_search = merge_search;
         if ready.is_some() {
             self.ready = ready;
         }
@@ -505,12 +523,13 @@ impl Trainer {
             return Ok(StepOutcome::Overflow(splats.valid()));
         }
         let kt = web_time::Instant::now();
-        if let Some(grad_cam) = pose_grad {
+        // By now the gradient of the step before has arrived.
+        self.settle_pose().await;
+        if pose_active {
             let decay = (base_lr_mean / self.config.lr_mean.max(1e-12)).clamp(0.05, 1.0);
             let lr_rot = f64::from(self.pose_lr) * decay;
             let lr_trans = lr_rot * f64::from(scene_scale) * 0.1;
-            self.pose_refiner
-                .update(&view.name, &view.camera, grad_cam, lr_rot, lr_trans);
+            self.pending_pose = Some(super::state::PendingPose { view: view.name.clone(), camera: view.camera, lr_rot, lr_trans, grad });
         }
         if let Some(p) = correction {
             self.color_corrections.get_mut(&color_key).unwrap().update(p.grad_remove(&mut grads).expect("Missing exposure gradient"));
@@ -714,7 +733,14 @@ impl Trainer {
             );
             crate::telemetry::timing::host::kernel_mark_device(&inner, "k.perturb", kt);
         }
-        Ok(StepOutcome::Done(splats.valid(), loss_value))
+        let splats = splats.valid();
+        // Two thirds of the steps between refinements leave time enough for the search. It replaces
+        // one that was not used because its refinement was skipped.
+        let refinement = super::schedule::next_refinement(self.step_count, &self.config);
+        if refinement - self.step_count == (self.config.refine_every * 2 / 3).max(1) && self.merge_due(refinement) {
+            self.merge_search = Some(crate::refinement::merge::MergeSearch::start(&splats, self.config.merge_closer_than).await);
+        }
+        Ok(StepOutcome::Done(splats, loss_value))
     }
 }
 

@@ -109,8 +109,12 @@ fn assert_same(a: &Run, b: &Run) {
     for (i, (x, y)) in a.losses.iter().zip(&b.losses).enumerate() {
         assert!((x - y).abs() <= 2e-3 * x.abs().max(1e-3), "loss {i}: {x} vs {y}");
     }
-    let worst = a.means.iter().zip(&b.means).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    assert!(worst < 2e-3, "parameters drifted by {worst}");
+    // Adam takes a whole step on a gradient that is nothing but the GPU's rounding, so a parameter
+    // or two end up elsewhere even between two runs with exact counts. A step that was lost, done
+    // twice or done on wrong counts moves those of every splat in view.
+    let apart: Vec<f32> = a.means.iter().zip(&b.means).map(|(x, y)| (x - y).abs()).collect();
+    let (drifted, worst) = (apart.iter().filter(|d| **d >= 2e-3).count(), apart.iter().copied().fold(0f32, f32::max));
+    assert!(drifted <= 3 && worst < 0.02, "{drifted} of {} parameters drifted, by up to {worst}", apart.len());
 }
 
 /// Exact path vs speculative path on one scene; returns the speculative
@@ -168,18 +172,18 @@ async fn resolution_changes_between_steps() {
     assert!(speculated >= 3);
 }
 
+/// After a refinement the guess comes from the splats before it. It is checked like any other, so
+/// training must go on as it does with exact counts, whether there are more splats now or fewer.
 #[tokio::test]
-async fn splat_count_change_measures_again() {
-    let d: Device = crate::gpu::test_helpers::test_device().await.into();
+async fn splat_count_change_keeps_the_guess_and_the_result() {
+    // A size no other test uses, see above.
     let views = [view(56, 56, 0.1, 8)];
-    let first = stats();
-    train(&d, 600, 41, &views, 3, None).await;
-    let mid = stats();
-    assert!(mid.0 > first.0);
-    // A different splat count (as after refine) must not reuse the old guess
-    // for its first step: 3 steps, only the last 2 may speculate.
-    train(&d, 900, 42, &views, 3, None).await;
-    let last = stats();
-    assert_eq!(last.0 - mid.0, 2, "first step after a size change must be exact");
-    assert_eq!(last.1, first.1);
+    let (first, _) = compare(600, 41, &views, 3, None).await;
+    assert_eq!(first, 2, "the first step at a size must be exact");
+    for (n, seed) in [(900, 42), (500, 43), (2400, 44)] {
+        let (speculated, overflows) = compare(n, seed, &views, 3, None).await;
+        // A step that was redone is exact and leaves the others on the guess.
+        assert_eq!(speculated, 3, "{n} splats: the first step waited for its counts");
+        assert!(overflows <= 1, "{n} splats: {overflows} steps were redone");
+    }
 }

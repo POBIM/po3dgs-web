@@ -137,7 +137,7 @@ export interface StepStats {
   phase: TrainPhase;
   num_splats: number;
   view_index: number;
-  /** The newest loss read back (see `loss_every`); NaN before the first one. */
+  /** The newest loss read back (see `loss_every`), usually that of the step before; NaN before the first one. */
   loss: number;
   /** The newest PSNR of a training photo, in dB. */
   psnr: number | null;
