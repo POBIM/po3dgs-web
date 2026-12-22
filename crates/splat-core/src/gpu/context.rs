@@ -40,6 +40,40 @@ pub fn preferred_device() -> WgpuDevice {
     }
 }
 
+/// Free buffers over 8 MiB go back to the driver once the large pool holds more than this.
+const RECLAIM_MIB: u64 = 3072;
+
+/// The large-buffer pool of the desktop app on Windows (`POSplats/src/gpu/context.rs`). Training
+/// sizes most large buffers by the visible splat count, which changes every step, and exclusive
+/// pages keep growing new pages over freed ones: 7.6 GB instead of 6.5 on an 8 GB card. So buffers
+/// over 8 MiB get an allocation of their own, in rounded sizes that steps can reuse.
+///
+/// Browsers do not say how much memory the GPU has, and 8 GB is common, so the limit is below the
+/// desktop's 4 GB. It is no hard limit: what is in use is never refused.
+fn memory_config() -> burn_wgpu::MemoryConfiguration {
+    use cubecl_runtime::memory_management::{MemoryPoolOptions, PoolType};
+    if !cfg!(target_family = "wasm") {
+        return burn_wgpu::MemoryConfiguration::ExclusivePages;
+    }
+    super::host::round_large_allocations(true);
+    // Exclusive buckets 32 KiB .. 8 MiB, doubling.
+    let mut pool_options: Vec<_> = (0..=8)
+        .map(|i| MemoryPoolOptions {
+            pool_type: PoolType::ExclusivePages {
+                max_alloc_size: (32u64 << 10) << i,
+            },
+            dealloc_period: Some(5000),
+        })
+        .collect();
+    pool_options.push(MemoryPoolOptions {
+        pool_type: PoolType::Direct {
+            reclaim_at: Some(RECLAIM_MIB << 20),
+        },
+        dealloc_period: None,
+    });
+    burn_wgpu::MemoryConfiguration::Custom { pool_options }
+}
+
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 
 /// Whether kernels may use subgroup operations. Every native backend has them; browsers
@@ -58,7 +92,7 @@ pub async fn initialize() -> Result<Context> {
     let gpu = preferred_device();
     let options = burn_wgpu::RuntimeOptions {
         tasks_max: 64,
-        memory_config: burn_wgpu::MemoryConfiguration::ExclusivePages,
+        memory_config: memory_config(),
     };
 
     #[cfg(target_family = "wasm")]

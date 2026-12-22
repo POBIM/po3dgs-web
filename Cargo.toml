@@ -6,6 +6,7 @@ members = [
     "crates/splat-core",
     "crates/splat-wasm",
 ]
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -53,6 +54,10 @@ burn-fusion = { git = "https://github.com/tracel-ai/burn", rev = "3a93fbfc0f6517
     "std",
 ] }
 cubecl-runtime = { git = "https://github.com/tracel-ai/cubecl", rev = "2a3c997dafc43081d58c1417111c35c726dc46d6", default-features = false }
+
+# Destroys the buffers it gives back; see PO3DGS.md there.
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl-wgpu = { path = "third_party/cubecl-wgpu" }
 
 [patch.crates-io]
 wgpu       = { git = "https://github.com/ArthurBrussee/wgpu", rev = "de4d137a5303486913156e094ccf68491fe745af" }

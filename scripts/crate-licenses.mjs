@@ -27,10 +27,12 @@ export function crateLicenses(root, name) {
   const tree = cargo(root, ["tree", "--locked", "--target", target, "-e", "normal,no-proc-macro", "-p", name, "--prefix", "none", "-f", "{p}"]);
   const compiled = new Set(tree.split("\n").map((line) => line.split(" ").slice(0, 2).join(" ")));
   const { packages } = JSON.parse(cargo(root, ["metadata", "--format-version", "1", "--locked", "--filter-platform", target]));
+  // Crates of others that this repository holds a changed copy of.
+  const changed = (p) => p.manifest_path.startsWith(join(root, "third_party"));
   return packages
-    .filter((p) => p.source && compiled.has(`${p.name} v${p.version}`))
+    .filter((p) => (p.source || changed(p)) && compiled.has(`${p.name} v${p.version}`))
     .map((p) => {
-      const git = p.source.startsWith("git+");
+      const git = p.source?.startsWith("git+");
       let dir = dirname(p.manifest_path);
       let texts = licenseTexts(dir);
       // A crate from a Git workspace often leaves its licence at the top of the repository.
@@ -44,7 +46,7 @@ export function crateLicenses(root, name) {
         license: p.license ?? "",
         holders: p.authors.map((a) => a.replace(/\s*<.*>/, "")).join(", "),
         // The exact source: a Git revision, or the release on crates.io.
-        source: git ? p.source.slice(4).replace(/\?.*#/, "/tree/") : `https://crates.io/crates/${p.name}/${p.version}`,
+        source: changed(p) ? p.repository : git ? p.source.slice(4).replace(/\?.*#/, "/tree/") : `https://crates.io/crates/${p.name}/${p.version}`,
         texts,
       };
     });
