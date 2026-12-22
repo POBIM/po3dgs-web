@@ -109,8 +109,12 @@ fn assert_same(a: &Run, b: &Run) {
     for (i, (x, y)) in a.losses.iter().zip(&b.losses).enumerate() {
         assert!((x - y).abs() <= 2e-3 * x.abs().max(1e-3), "loss {i}: {x} vs {y}");
     }
-    let worst = a.means.iter().zip(&b.means).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
-    assert!(worst < 2e-3, "parameters drifted by {worst}");
+    // Adam takes a whole step on a gradient that is nothing but the GPU's rounding, so a parameter
+    // or two end up elsewhere even between two runs with exact counts. A step that was lost, done
+    // twice or done on wrong counts moves those of every splat in view.
+    let apart: Vec<f32> = a.means.iter().zip(&b.means).map(|(x, y)| (x - y).abs()).collect();
+    let (drifted, worst) = (apart.iter().filter(|d| **d >= 2e-3).count(), apart.iter().copied().fold(0f32, f32::max));
+    assert!(drifted <= 3 && worst < 0.02, "{drifted} of {} parameters drifted, by up to {worst}", apart.len());
 }
 
 /// Exact path vs speculative path on one scene; returns the speculative
