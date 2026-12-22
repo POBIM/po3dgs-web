@@ -921,7 +921,7 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
             }
             current = trial;
             lambda = (lambda / 3.).max(1e-12);
-            if improvement < 1e-8 || step.norm() < 1e-9 {
+            if improvement < 1e-8f64.max(SETTLED * current) || step.norm() < 1e-9 {
                 break;
             }
         } else {

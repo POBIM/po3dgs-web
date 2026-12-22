@@ -108,6 +108,10 @@ fn objective_with_offsets(model: &Model, offsets: &BTreeMap<u32, Vector3<f64>>) 
     // Observations of unknown bodies were skipped, as before.
     costs.into_iter().flatten().sum()
 }
+/// Differs from POMap: an adjustment ends once a step lowers the error by less than this share of
+/// it. Before, all steps allowed were taken while the error fell in its ninth digit: on 199 photos
+/// more than half of the time without a gain (2026-12-23).
+pub(crate) const SETTLED: f64 = 1e-6;
 #[derive(Serialize, Clone, Debug)]
 pub struct Iteration {
     pub iteration: usize,
@@ -507,7 +511,7 @@ fn optimize_with_offsets(
             *model = candidate;
             current = trial;
             lambda = (lambda / 3.).max(1e-12);
-            if improvement < 1e-12 || step.norm() < 1e-9 {
+            if improvement < 1e-12f64.max(SETTLED * current) || step.norm() < 1e-9 {
                 break;
             }
         } else {
