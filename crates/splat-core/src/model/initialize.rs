@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Modified by POSplats; see NOTICE.
 use crate::rendering::{Splats, bounding_box::BoundingBox, gaussian_splats::SplatRenderMode};
-use ball_tree::BallTree;
 use burn::tensor::Device;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -38,23 +37,6 @@ pub fn bounds_from_pos(percentile: f32, means: &[f32]) -> BoundingBox {
     BoundingBox::from_min_max(Vec3::new(xmin, ymin, zmin), Vec3::new(xmax, ymax, zmax))
 }
 
-#[derive(PartialEq, Clone, Copy, Debug)]
-struct BallPoint(glam::Vec3A);
-
-impl ball_tree::Point for BallPoint {
-    fn distance(&self, other: &Self) -> f64 {
-        self.0.distance(other.0) as f64
-    }
-
-    fn move_towards(&self, other: &Self, d: f64) -> Self {
-        Self(self.0.lerp(other.0, d as f32 / self.0.distance(other.0)))
-    }
-
-    fn midpoint(a: &Self, b: &Self) -> Self {
-        Self((a.0 + b.0) / 2.0)
-    }
-}
-
 /// Compute scales using robust trimmed k-NN (`k = 4` median distance * 0.5) based on
 /// local point density. Using the median of 4 nearest neighbors prevents coincident twin
 /// seeds (`d1 ≈ 0`) from collapsing scales and prevents isolated outliers from bloating them.
@@ -69,39 +51,24 @@ fn compute_knn_scales(pos_data: &[f32]) -> Vec<f32> {
 
     let bounding_box = trace_span!("Bounds from pose").in_scope(|| bounds_from_pos(0.75, pos_data));
     let median_size = bounding_box.median_size().max(0.01);
-    let k = (n_splats - 1).min(4);
 
     trace_span!("Splats KNN scale init").in_scope(|| {
-        let tree_points: Vec<BallPoint> = pos_data
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|v| BallPoint(glam::Vec3A::new(v[0], v[1], v[2])))
-            .collect();
-
-        let empty = vec![(); tree_points.len()];
-        let tree = BallTree::new(tree_points.clone(), empty);
-
-        tree_points
-            .par_iter()
-            .map_with(tree.query(), |query, p| {
-                let mut dists = [0.0f32; 4];
-                let mut count = 0usize;
-                for (_, d, _) in query.nn(p).skip(1).take(k) {
-                    dists[count] = d as f32;
-                    count += 1;
-                }
-                let dist = match count {
-                    0 => 1e-3,
-                    1 => dists[0] * 0.5,
-                    2 => (dists[0] + dists[1]) * 0.25,
-                    3 => dists[1] * 0.5,
-                    _ => (dists[1] + dists[2]) * 0.25, // robust trimmed median of 4 NN * 0.5
-                };
-                dist.clamp(1e-3, median_size * 0.1).ln()
-            })
-            .flat_map(|p| [p, p, p])
-            .collect()
+        let points = pos_data.as_chunks::<3>().0;
+        crate::refinement::neighbors::map_nearest(points, |_, near: [(f32, u32); 4]| {
+            let count = near.iter().filter(|(_, j)| *j != u32::MAX).count();
+            let dists = near.map(|(d, _)| d.sqrt());
+            let dist = match count {
+                0 => 1e-3,
+                1 => dists[0] * 0.5,
+                2 => (dists[0] + dists[1]) * 0.25,
+                3 => dists[1] * 0.5,
+                _ => (dists[1] + dists[2]) * 0.25, // robust trimmed median of 4 NN * 0.5
+            };
+            dist.clamp(1e-3, median_size * 0.1).ln()
+        })
+        .into_iter()
+        .flat_map(|p| [p, p, p])
+        .collect()
     })
 }
 

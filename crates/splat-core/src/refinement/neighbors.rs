@@ -33,98 +33,129 @@ struct Node {
     radius: f32,
 }
 
-struct Tree<'a> {
-    points: &'a [[f32; 3]],
+impl Node {
+    /// From `p` to the box, never more than the distance computed to a point inside it.
+    fn distance_squared(&self, p: [f32; 3]) -> f32 {
+        let d: [f32; 3] = std::array::from_fn(|a| (self.min[a] - p[a]).max(p[a] - self.max[a]).max(0.));
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
+    }
+}
+
+struct Tree {
+    /// The points in tree order, so that a leaf lies in one piece of memory: the browser
+    /// runs this search on one core, and most of its time went to fetching points.
+    points: Vec<[f32; 3]>,
+    /// Index of each of them in the caller's list.
     order: Vec<u32>,
     nodes: Vec<Node>,
 }
 
-impl<'a> Tree<'a> {
-    fn new(points: &'a [[f32; 3]], radius: &[f32]) -> Self {
+impl Tree {
+    fn new(points: &[[f32; 3]], radius: &[f32]) -> Self {
         let node = |lo: usize, hi: usize| Node { lo: lo as u32, hi: hi as u32, left: 0, axis: 0, split: 0.,
             min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3], radius: 0. };
-        let mut tree = Self { points, order: (0..points.len() as u32).collect(), nodes: vec![node(0, points.len())] };
+        // Point and index move together while the tree is built.
+        let mut items: Vec<([f32; 3], u32)> = points.iter().copied().zip(0..).collect();
+        let mut nodes = vec![node(0, points.len())];
         let mut work = vec![0usize];
         while let Some(index) = work.pop() {
-            let (lo, hi) = (tree.nodes[index].lo as usize, tree.nodes[index].hi as usize);
+            let (lo, hi) = (nodes[index].lo as usize, nodes[index].hi as usize);
             let (mut min, mut max, mut reach) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0f32);
-            for &i in &tree.order[lo..hi] {
+            for (p, i) in &items[lo..hi] {
                 for a in 0..3 {
-                    min[a] = min[a].min(points[i as usize][a]);
-                    max[a] = max[a].max(points[i as usize][a]);
+                    min[a] = min[a].min(p[a]);
+                    max[a] = max[a].max(p[a]);
                 }
-                reach = reach.max(radius[i as usize]);
+                reach = reach.max(radius[*i as usize]);
             }
-            tree.nodes[index].min = min;
-            tree.nodes[index].max = max;
-            tree.nodes[index].radius = reach;
+            nodes[index].min = min;
+            nodes[index].max = max;
+            nodes[index].radius = reach;
             if hi - lo <= LEAF { continue; }
             let axis = (0..3).max_by(|&a, &b| (max[a] - min[a]).total_cmp(&(max[b] - min[b]))).unwrap();
             let mid = (hi - lo) / 2;
-            tree.order[lo..hi].select_nth_unstable_by(mid, |&a, &b|
-                points[a as usize][axis].total_cmp(&points[b as usize][axis]));
-            let left = tree.nodes.len();
-            tree.nodes[index].left = left as u32;
-            tree.nodes[index].axis = axis as u8;
-            tree.nodes[index].split = points[tree.order[lo + mid] as usize][axis];
-            tree.nodes.push(node(lo, lo + mid));
-            tree.nodes.push(node(lo + mid, hi));
+            items[lo..hi].select_nth_unstable_by(mid, |a, b| a.0[axis].total_cmp(&b.0[axis]));
+            let left = nodes.len();
+            nodes[index].left = left as u32;
+            nodes[index].axis = axis as u8;
+            nodes[index].split = items[lo + mid].0[axis];
+            nodes.push(node(lo, lo + mid));
+            nodes.push(node(lo + mid, hi));
             work.extend([left, left + 1]);
         }
-        tree
+        let (points, order) = items.into_iter().unzip();
+        Self { points, order, nodes }
     }
 
-    /// The K nearest other points of `query`, nearest first, as (squared distance, index).
-    fn nearest(&self, query: u32) -> [(f32, u32); K] {
-        let p = self.points[query as usize];
-        let mut best = [(f32::INFINITY, u32::MAX); K];
-        let mut stack = [0u32; 64];
+    /// The N nearest other points of the point at `place` in tree order, nearest first, as
+    /// (squared distance, index). Only points nearer than `limit` (squared) are found;
+    /// places left over hold `u32::MAX`.
+    fn nearest<const N: usize>(&self, place: usize, limit: f32) -> [(f32, u32); N] {
+        let p = self.points[place];
+        let mut best = [(limit, u32::MAX); N];
+        let mut stack = [(0f32, 0u32); 64];
         let mut depth = 1;
         while depth > 0 {
             depth -= 1;
-            let node = &self.nodes[stack[depth] as usize];
+            let (away, index) = stack[depth];
+            // Checked here, not when it was pushed: the near side has been searched since.
+            if away >= best[N - 1].0 { continue; }
+            let node = &self.nodes[index as usize];
             if node.left == 0 {
-                for &i in &self.order[node.lo as usize..node.hi as usize] {
-                    if i == query { continue; }
-                    let d = distance_squared(p, self.points[i as usize]);
-                    if d < best[K - 1].0 {
-                        let mut slot = K - 1;
+                let (lo, hi) = (node.lo as usize, node.hi as usize);
+                let mut distance = [0f32; LEAF];
+                for (d, q) in distance.iter_mut().zip(&self.points[lo..hi]) { *d = distance_squared(p, *q); }
+                for (at, &d) in (lo..hi).zip(&distance) {
+                    if d < best[N - 1].0 && at != place {
+                        let mut slot = N - 1;
                         while slot > 0 && best[slot - 1].0 > d {
                             best[slot] = best[slot - 1];
                             slot -= 1;
                         }
-                        best[slot] = (d, i);
+                        best[slot] = (d, self.order[at]);
                     }
                 }
                 continue;
             }
-            let offset = p[node.axis as usize] - node.split;
-            let (near, far) = if offset < 0. { (node.left, node.left + 1) } else { (node.left + 1, node.left) };
+            let (near, far) = if p[node.axis as usize] < node.split { (node.left, node.left + 1) } else { (node.left + 1, node.left) };
             // The far side is pushed first so the near side is searched first.
-            if offset * offset < best[K - 1].0 {
-                stack[depth] = far;
-                depth += 1;
+            for side in [far, near] {
+                let away = self.nodes[side as usize].distance_squared(p);
+                if away < best[N - 1].0 {
+                    stack[depth] = (away, side);
+                    depth += 1;
+                }
             }
-            stack[depth] = near;
-            depth += 1;
         }
         best
     }
 
+    /// `row` of every point's N nearest within `limit(point)`, in the caller's order.
+    /// Searched in tree order: neighbours read the same memory one after the other.
+    fn all_nearest<const N: usize, T: Copy + Default + Send>(&self, limit: impl Fn(u32) -> f32 + Sync,
+        row: impl Fn(u32, [(f32, u32); N]) -> T + Sync) -> Vec<T> {
+        let found: Vec<T> = (0..self.points.len()).into_par_iter().map(|place| {
+            let i = self.order[place];
+            row(i, self.nearest(place, limit(i)))
+        }).collect();
+        let mut result = vec![T::default(); found.len()];
+        for (&i, value) in self.order.iter().zip(found) { result[i as usize] = value; }
+        result
+    }
+
     /// The first splat whose reach radius contains the center of `query` and that `accept`s.
-    fn covering(&self, query: u32, radius: &[f32], mut accept: impl FnMut(u32) -> bool) -> Option<u32> {
-        let p = self.points[query as usize];
+    fn covering(&self, query: u32, p: [f32; 3], radius: &[f32], mut accept: impl FnMut(u32) -> bool) -> Option<u32> {
         let mut stack = vec![0u32];
         while let Some(index) = stack.pop() {
             let node = &self.nodes[index as usize];
-            let outside: f32 = (0..3).map(|a| (node.min[a] - p[a]).max(p[a] - node.max[a]).max(0.).powi(2)).sum();
-            if outside >= node.radius * node.radius { continue; }
+            if node.distance_squared(p) >= node.radius * node.radius { continue; }
             if node.left != 0 {
                 stack.extend([node.left, node.left + 1]);
                 continue;
             }
-            for &i in &self.order[node.lo as usize..node.hi as usize] {
-                if i != query && distance_squared(p, self.points[i as usize]) < radius[i as usize].powi(2) && accept(i) {
+            for at in node.lo as usize..node.hi as usize {
+                let i = self.order[at];
+                if i != query && distance_squared(p, self.points[at]) < radius[i as usize].powi(2) && accept(i) {
                     return Some(i);
                 }
             }
@@ -139,7 +170,15 @@ pub(crate) fn nearest(means: &[f32]) -> Vec<[u32; K]> {
     let points: &[[f32; 3]] = means.as_chunks::<3>().0;
     if points.len() <= K || points.iter().any(|p| p.iter().any(|v| !v.is_finite())) { return Vec::new(); }
     let tree = Tree::new(points, &vec![0.; points.len()]);
-    (0..points.len() as u32).into_par_iter().map(|i| tree.nearest(i).map(|(_, j)| j)).collect()
+    tree.all_nearest(|_| f32::INFINITY, |_, near: [_; K]| near.map(|(_, j)| j))
+}
+
+/// `row` of every point's N nearest other points, as (squared distance, index), nearest
+/// first. With too few points the last ones are (infinity, `u32::MAX`).
+pub(crate) fn map_nearest<const N: usize, T: Copy + Default + Send>(points: &[[f32; 3]],
+    row: impl Fn(u32, [(f32, u32); N]) -> T + Sync) -> Vec<T> {
+    if points.is_empty() { return Vec::new(); }
+    Tree::new(points, &vec![0.; points.len()]).all_nearest(|_| f32::INFINITY, row)
 }
 
 fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -169,9 +208,10 @@ fn overlap(a: [f32; 3], b: [f32; 3], ca: &[f32; 6], cb: &[f32; 6], reach: f32) -
     overlap_distance(a, b, ca, cb) < (reach as f64).powi(2)
 }
 
-/// Analysis only: each splat's K nearest centers as (index, distance in combined
-/// standard deviations, shape difference `‖Σa − Σb‖ / ‖Σa + Σb‖`). All inputs finite.
-pub(crate) fn neighbor_overlaps(means: &[f32], rotations: &[f32], scales: &[f32]) -> Vec<[(u32, f32, f32); K]> {
+/// Pairs `(distance, a, b)`, `a < b`, of splats where `b` is among the K nearest centers of
+/// `a`, closer than `farthest` combined standard deviations and of like shape:
+/// `‖Σa − Σb‖ / ‖Σa + Σb‖ < shape_limit`, a limit below 1. All inputs finite.
+pub(crate) fn close_pairs(means: &[f32], rotations: &[f32], scales: &[f32], farthest: f32, shape_limit: f32) -> Vec<(f32, u32, u32)> {
     let points: &[[f32; 3]] = means.as_chunks::<3>().0;
     let n = points.len();
     if n <= K { return Vec::new(); }
@@ -180,12 +220,19 @@ pub(crate) fn neighbor_overlaps(means: &[f32], rotations: &[f32], scales: &[f32]
     let tree = Tree::new(points, &vec![0.; n]);
     // Off-diagonal terms count twice in the Frobenius norm.
     let norm = |c: [f32; 6]| (c[0] * c[0] + c[3] * c[3] + c[5] * c[5] + 2. * (c[1] * c[1] + c[2] * c[2] + c[4] * c[4])).sqrt();
-    (0..n as u32).into_par_iter().map(|i| tree.nearest(i).map(|(_, j)| {
+    // How far away such a `b` can be, from `a` alone. Like shapes have ‖Σb‖ < r ‖Σa‖ with
+    // r = (1 + limit) / (1 − limit), and Δ² ≤ m² λmax(Σa + Σb) ≤ m² (‖Σa‖ + ‖Σb‖). Nearer
+    // points are all still counted among the K, so the pairs are those of a full search.
+    let furthest = farthest * farthest * (1. + (1. + shape_limit) / (1. - shape_limit)) * 1.001;
+    let limit = |i: u32| furthest * norm(shape[i as usize]) + f32::MIN_POSITIVE;
+    let rows = tree.all_nearest(limit, |i, near: [_; K]| near.map(|(_, j)| {
+        if j == u32::MAX || j < i { return (f32::INFINITY, u32::MAX); }
         let (a, b) = (&shape[i as usize], &shape[j as usize]);
-        let m = overlap_distance(points[i as usize], points[j as usize], a, b).sqrt() as f32;
         let difference = norm(std::array::from_fn(|k| a[k] - b[k])) / norm(std::array::from_fn(|k| a[k] + b[k])).max(1e-30);
-        (j, m, difference)
-    })).collect()
+        if difference >= shape_limit { return (f32::INFINITY, u32::MAX); }
+        (overlap_distance(points[i as usize], points[j as usize], a, b).sqrt() as f32, j)
+    }));
+    (0..).zip(rows).flat_map(|(i, row)| row.into_iter().filter(|(m, _)| *m < farthest).map(move |(m, j)| (m, i, j))).collect()
 }
 
 fn find(parent: &mut [u32], mut i: u32) -> u32 {
@@ -225,10 +272,10 @@ pub(crate) fn group_sizes(means: &[f32], rotations: &[f32], scales: &[f32], reac
         reach * scales[i * 3..i * 3 + 3].iter().fold(0f32, |a, &b| a.max(b))
     }).collect();
     let tree = Tree::new(&points, &radius);
-    let links: Vec<[u32; K]> = (0..points.len() as u32).into_par_iter().map(|i| {
-        tree.nearest(i).map(|(_, j)| if j != u32::MAX
+    let links: Vec<[u32; K]> = tree.all_nearest(|_| f32::INFINITY, |i, near: [_; K]| {
+        near.map(|(_, j)| if j != u32::MAX
             && overlap(points[i as usize], points[j as usize], &shape[i as usize], &shape[j as usize], reach) { j } else { i })
-    }).collect();
+    });
     let mut parent: Vec<u32> = (0..points.len() as u32).collect();
     let join = |parent: &mut [u32], a: u32, b: u32| {
         let (a, b) = (find(parent, a), find(parent, b));
@@ -240,7 +287,7 @@ pub(crate) fn group_sizes(means: &[f32], rotations: &[f32], scales: &[f32], reac
     let first = sizes(&mut parent);
     let attached: Vec<(u32, u32)> = (0..points.len() as u32).into_par_iter()
         .filter(|&i| first[i as usize] < small)
-        .filter_map(|i| tree.covering(i, &radius, |j| first[j as usize] >= small
+        .filter_map(|i| tree.covering(i, points[i as usize], &radius, |j| first[j as usize] >= small
             && overlap(points[i as usize], points[j as usize], &shape[i as usize], &shape[j as usize], reach))
             .map(|j| (i, j)))
         .collect();
@@ -265,15 +312,21 @@ mod tests {
         points.extend_from_within(..40);
         let radius: Vec<f32> = (0..points.len()).map(|i| if i % 50 == 0 { 4. } else { 0.02 }).collect();
         let tree = Tree::new(&points, &radius);
-        for i in (0..points.len()).step_by(7) {
+        for place in (0..points.len()).step_by(7) {
+            let i = tree.order[place] as usize;
+            assert_eq!(tree.points[place], points[i]);
             let mut all: Vec<(f32, usize)> = (0..points.len()).filter(|&j| j != i)
                 .map(|j| (distance_squared(points[i], points[j]), j)).collect();
             all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            let got = tree.nearest(i as u32);
+            let got: [_; K] = tree.nearest(place, f32::INFINITY);
             assert_eq!(got.map(|(d, _)| d).to_vec(), all[..K].iter().map(|(d, _)| *d).collect::<Vec<_>>(), "point {i}");
             assert!(got.iter().all(|(_, j)| *j != i as u32));
+            // A limit only hides what lies beyond it.
+            let limit = got[4].0;
+            let near: [_; K] = tree.nearest(place, limit);
+            assert!(got.iter().zip(near).all(|(a, b)| if a.0 < limit { *a == b } else { b == (limit, u32::MAX) }), "point {i}");
             let mut found = Vec::new();
-            tree.covering(i as u32, &radius, |j| { found.push(j as usize); false });
+            tree.covering(i as u32, points[i], &radius, |j| { found.push(j as usize); false });
             found.sort_unstable();
             let want: Vec<usize> = all.iter().filter(|(d, j)| *d < radius[*j].powi(2)).map(|(_, j)| *j).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
             assert_eq!(found, want, "point {i}");
@@ -315,6 +368,34 @@ mod tests {
         for i in 0..6 { add("floater", [1. + 0.02 * i as f32, 0.5, 3.], [1., 0., 0., 0.], [0.02; 3]); }
         add("floater", [1., 1., 4.9], [1., 0., 0., 0.], flat);
         (means, rotations, scales, labels)
+    }
+
+    #[test]
+    fn close_pairs_are_those_of_a_full_search() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let n = 1500;
+        // Crowded enough that a splat often has more than K others within its limit.
+        for side in [0.15, 0.5, 2.] {
+            let means: Vec<f32> = (0..n * 3).map(|_| rng.random_range(0.0..side)).collect();
+            let rotations: Vec<f32> = (0..n * 4).map(|_| rng.random_range(-1.0..1.0)).collect();
+            let scales: Vec<f32> = (0..n * 3).map(|_| rng.random_range(-4.0..-2.0f32).exp()).collect();
+            let shape: Vec<[f32; 6]> = (0..n).map(|i| covariance(&rotations[i * 4..i * 4 + 4], &scales[i * 3..i * 3 + 3])).collect();
+            let norm = |c: [f32; 6]| (c[0] * c[0] + c[3] * c[3] + c[5] * c[5] + 2. * (c[1] * c[1] + c[2] * c[2] + c[4] * c[4])).sqrt();
+            let point = |i: usize| [means[i * 3], means[i * 3 + 1], means[i * 3 + 2]];
+            let mut want = Vec::new();
+            for i in 0..n {
+                let mut all: Vec<(f32, usize)> = (0..n).filter(|&j| j != i).map(|j| (distance_squared(point(i), point(j)), j)).collect();
+                all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                for &(_, j) in all[..K].iter().filter(|(_, j)| *j > i) {
+                    let (a, b) = (&shape[i], &shape[j]);
+                    let m = overlap_distance(point(i), point(j), a, b).sqrt() as f32;
+                    let difference = norm(std::array::from_fn(|k| a[k] - b[k])) / norm(std::array::from_fn(|k| a[k] + b[k]));
+                    if m < 0.7 && difference < 0.33 { want.push((m, i as u32, j as u32)); }
+                }
+            }
+            assert!(want.len() > 5, "side {side}: {}", want.len());
+            assert_eq!(close_pairs(&means, &rotations, &scales, 0.7, 0.33), want, "side {side}");
+        }
     }
 
     #[test]

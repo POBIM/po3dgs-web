@@ -4,7 +4,7 @@ import { makeMasks, type MaskTargets } from "../masks";
 import type { PipelineListener } from "../pipeline";
 import type { SfmReconstruction } from "../types";
 import type { MappingOptions, SfmOutput, SfmPhoto } from "./reconstruct";
-import type { SfmRequest, SfmResponse } from "./sfm.worker";
+import type { SfmRequest, SfmResponse, SfmSetup } from "./sfm.worker";
 import { workerName } from "../resources/names";
 
 const PHOTO = /\.(jpe?g|png|webp)$/i;
@@ -64,8 +64,14 @@ async function addMasks(photos: SfmPhoto[], { masks, signal, onProgress, onEvent
   }
 }
 
-function runWorker(request: SfmRequest, { signal, onProgress, onEvents }: SfmOptions): Promise<SfmOutput> {
-  return new Promise((resolve, reject) => {
+/**
+ * Starts the mapper, which loads its networks at once, and returns the call that gives it the photos.
+ * So the networks load while the masks are made.
+ */
+function startMapper(setup: SfmSetup, { signal, onProgress, onEvents }: SfmOptions): (photos: SfmPhoto[]) => Promise<SfmOutput> {
+  let begin = (_photos: SfmPhoto[]): void => undefined;
+  let begun = false;
+  const output = new Promise<SfmOutput>((resolve, reject) => {
     signal?.throwIfAborted();
     const worker = new Worker(new URL("./sfm.worker.ts", import.meta.url), { type: "module", name: workerName("mapper") });
     const settle = (act: () => void) => {
@@ -77,13 +83,22 @@ function runWorker(request: SfmRequest, { signal, onProgress, onEvents }: SfmOpt
     signal?.addEventListener("abort", abort, { once: true });
     worker.onerror = (err) => settle(() => reject(new Error(err.message || "The camera worker stopped")));
     worker.onmessage = ({ data }: MessageEvent<SfmResponse>) => {
-      if (data.type === "progress") onProgress?.(data.stage, data.progress);
-      else if (data.type === "events") onEvents?.(data.events);
+      if (data.type === "progress") {
+        if (begun) onProgress?.(data.stage, data.progress);
+      } else if (data.type === "events") onEvents?.(data.events);
       else if (data.type === "result") settle(() => resolve(data.output));
       else settle(() => reject(new Error(data.message)));
     };
-    worker.postMessage(request);
+    const send = (request: SfmRequest) => worker.postMessage(request);
+    begin = (photos) => send({ photos });
+    send({ setup });
   });
+  output.catch(() => undefined);
+  return (photos) => {
+    begun = true;
+    begin(photos);
+    return output;
+  };
 }
 
 /**
@@ -127,10 +142,8 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
   options.signal?.throwIfAborted();
   options.onEvents?.([{ type: "photos", photos: chosen }]);
   const photos: SfmPhoto[] = chosen.map((file) => ({ name: file.name, file }));
-  const problem = camera.panoramas ? whyNoPanoramaMasks(options) : await addMasks(photos, options);
-  const { photos: straight, ...model } = await runWorker(
+  const map = startMapper(
     {
-      photos,
       mapping: { photoMaxDim: options.photoMaxDim ?? 1920, focal35mm: options.focal35mm, fieldOfView: options.fieldOfView, ...camera },
       lomaModelUrl: options.lomaModelUrl,
       denseFeatures: options.denseFeatures ?? 16384,
@@ -138,6 +151,8 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
     },
     options
   );
+  const problem = camera.panoramas ? whyNoPanoramaMasks(options) : await addMasks(photos, options);
+  const { photos: straight, ...model } = await map(photos);
   if (problem) model.stats.warnings.unshift(`People and sky were not taken out (${problem}).`);
   const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
   const masked = straight.filter((p) => p.mask);

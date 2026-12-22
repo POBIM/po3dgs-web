@@ -4,10 +4,12 @@
  * The WASM trainer behind calls that can be sent to another thread. It runs in `trainer.worker.ts`,
  * or on the page itself where workers have no WebGPU.
  */
-import initSplatWasm, { initWebGpu, runSmokeTest, WebTrainer } from "../../pkg/splat_wasm.js";
+import initSplatWasm, { decodePhoto, initWebGpu, runSmokeTest, WebTrainer } from "../../pkg/splat_wasm.js";
 import type { AdapterSummary, Evaluation, StepStats, TrainPlan } from "../types";
 import { freeStorage, openPhotoFile, type PhotoFile } from "../resources/room";
 import type { SplatCloud } from "../viewer/types";
+import { PhotoDecoder, type PhotoFiles } from "./photos";
+import type { PhotoRequest } from "./photos.worker";
 
 /** A file of a COLMAP model. Files of the user are read here, not on the page. */
 export interface ModelFile {
@@ -44,19 +46,18 @@ const bytesOf = async (data: Blob | Uint8Array) =>
 
 export class TrainerEngine {
   private trainer: WebTrainer | null = null;
-  private files: Record<"photo" | "mask", { names: string[]; data: Array<Blob | Uint8Array> }> = {
-    photo: { names: [], data: [] },
-    mask: { names: [], data: [] },
-  };
+  private files: Record<"photo" | "mask", PhotoFiles> = { photo: new Map(), mask: new Map() };
   /** For the photos that memory has no room for. */
   private photoFile: Promise<PhotoFile | null> | null = null;
   /** The call that was made last: the WASM trainer can only do one thing at a time. */
   private last: Promise<unknown> = Promise.resolve();
   private stopped = false;
   private readonly onSteps: (steps: StepStats[]) => void;
+  private readonly onPhoto: (done: number, total: number) => void;
 
-  constructor(onSteps: (steps: StepStats[]) => void) {
+  constructor(onSteps: (steps: StepStats[]) => void, onPhoto: (done: number, total: number) => void = () => undefined) {
     this.onSteps = onSteps;
+    this.onPhoto = onPhoto;
   }
 
   /** Load the WASM module. False when this thread finds no GPU. */
@@ -85,8 +86,7 @@ export class TrainerEngine {
 
   /** Hand over a photo or mask for `createFromColmap`, one at a time so that the page never copies many at once. */
   addFile(kind: "photo" | "mask", name: string, data: Blob | Uint8Array): void {
-    this.files[kind].names.push(name);
-    this.files[kind].data.push(data);
+    this.files[kind].set(name, data);
   }
 
   async createFromColmap(
@@ -100,31 +100,34 @@ export class TrainerEngine {
     this.photoFile ??= openPhotoFile();
     const photoFile = await this.photoFile;
     const { photo, mask } = this.files;
-    const read = (data: Array<Blob | Uint8Array>) => Promise.all(data.map(bytesOf));
-    const [model, photos, masks] = await Promise.all([
-      read([cameras.data, images.data, points.data]),
-      read(photo.data),
-      read(mask.data),
-    ]);
-    photo.data = mask.data = [];
-    return this.opened(
-      await WebTrainer.createFromColmap(
-        model[0],
-        cameras.isText,
-        model[1],
-        images.isText,
-        model[2],
-        points.isText,
-        photo.names,
-        photos,
-        maxDim,
-        config,
-        mask.names,
-        masks,
-        photoFile ?? undefined,
-        photoMemory
-      )
-    );
+    this.files = { photo: new Map(), mask: new Map() };
+    const model = await Promise.all([cameras.data, images.data, points.data].map(bytesOf));
+    const decodeHere = async (r: PhotoRequest) =>
+      decodePhoto(r.name, await bytesOf(r.photo), r.mask && (await bytesOf(r.mask)), r.maxDim);
+    const decoder = new PhotoDecoder(photo, mask, maxDim, decodeHere, this.onPhoto);
+    try {
+      return this.opened(
+        await WebTrainer.createFromColmap(
+          model[0],
+          cameras.isText,
+          model[1],
+          images.isText,
+          model[2],
+          points.isText,
+          [],
+          [],
+          maxDim,
+          config,
+          [],
+          [],
+          photoFile ?? undefined,
+          photoMemory,
+          decoder.start
+        )
+      );
+    } finally {
+      decoder.dispose();
+    }
   }
 
   private opened(trainer: WebTrainer): Model {
@@ -238,4 +241,5 @@ export interface CallMessage<K extends TrainerCall = TrainerCall> {
 export type TrainerMessage =
   | { id: number; result: unknown }
   | { id: number; error: unknown }
-  | { steps: StepStats[] };
+  | { steps: StepStats[] }
+  | { photos: { done: number; total: number } };

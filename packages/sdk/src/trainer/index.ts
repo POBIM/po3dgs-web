@@ -53,6 +53,8 @@ export interface TrainerOptions {
   photoMemory?: number;
   /** Stops the photos from being loaded. */
   signal?: AbortSignal;
+  /** Tells how many photos are loaded. */
+  onPhoto?: (done: number, total: number) => void;
 }
 
 export interface PhotoPipelineOptions {
@@ -119,18 +121,23 @@ export class GaussianTrainer {
     this.model = model;
   }
 
-  private static async create(make: (link: TrainerLink) => Promise<Model>, signal?: AbortSignal): Promise<GaussianTrainer> {
+  private static async create(
+    make: (link: TrainerLink) => Promise<Model>,
+    { signal, onPhoto }: Pick<TrainerOptions, "signal" | "onPhoto"> = {}
+  ): Promise<GaussianTrainer> {
     signal?.throwIfAborted();
     const link = await takeLink();
     const abort = () => link.close(signal?.reason);
     if (signal?.aborted) abort();
     signal?.addEventListener("abort", abort);
+    link.onPhoto = onPhoto ?? null;
     try {
       return new GaussianTrainer(link, await make(link));
     } catch (err) {
       link.close();
       throw err;
     } finally {
+      link.onPhoto = null;
       signal?.removeEventListener("abort", abort);
     }
   }
@@ -146,7 +153,7 @@ export class GaussianTrainer {
   }
 
   static async createFromSfm(sfm: SfmReconstruction, options: TrainerOptions = {}): Promise<GaussianTrainer> {
-    const { maxDim = DEFAULT_MAX_DIM, config, photoMemory = PHOTO_MEMORY, signal } = options;
+    const { maxDim = DEFAULT_MAX_DIM, config, photoMemory = PHOTO_MEMORY } = options;
     return GaussianTrainer.create(async (link) => {
       // The reconstruction stays with the caller, so the trainer gets a copy, one photo at a time.
       const add = async (kind: "photo" | "mask", names: string[], blobs: Uint8Array[]) => {
@@ -166,7 +173,7 @@ export class GaussianTrainer {
         photoMemory,
         configJson(config),
       ]);
-    }, signal);
+    }, options);
   }
 
   /** Photos to a trainer that is ready to step: places the cameras, then uploads everything. */
@@ -187,10 +194,16 @@ export class GaussianTrainer {
       ...sfmOptions,
       signal,
       onEvents,
-      onProgress: (stage, p) => onProgress?.(stage, p * 0.98),
+      onProgress: (stage, p) => onProgress?.(stage, p * 0.95),
     });
-    onProgress?.("Uploading photos and points to the GPU…", 0.98);
-    const trainer = await GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, photoMemory, signal });
+    onProgress?.("Loading the photos…", 0.95);
+    const trainer = await GaussianTrainer.createFromSfm(sfm, {
+      maxDim,
+      config: trainConfig,
+      photoMemory,
+      signal,
+      onPhoto: (done, total) => onProgress?.(`Loading photo ${done}/${total}…`, 0.95 + (0.05 * done) / total),
+    });
     onProgress?.("Ready to train", 1);
     return { trainer, sfm };
   }
@@ -236,7 +249,7 @@ export class GaussianTrainer {
   }
 
   static async createFromColmapFiles(files: FileList | File[], options: TrainerOptions = {}): Promise<GaussianTrainer> {
-    const { maxDim = DEFAULT_MAX_DIM, config, photoMemory = PHOTO_MEMORY, signal } = options;
+    const { maxDim = DEFAULT_MAX_DIM, config, photoMemory = PHOTO_MEMORY } = options;
     const list = Array.from(files);
 
     const findColmap = (stem: string): ModelFile | null => {
@@ -275,7 +288,7 @@ export class GaussianTrainer {
       await add("photo", imgFiles, "/images/");
       await add("mask", masks, "/masks/");
       return link.call("createFromColmap", [cameras, images, points3d, maxDim, photoMemory, configJson(config)]);
-    }, signal);
+    }, options);
   }
 
   /** The options this run trains with, and where they differ from the settings. */

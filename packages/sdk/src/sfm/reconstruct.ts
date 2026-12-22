@@ -81,6 +81,9 @@ export interface SfmOutput {
 
 export type Report = (stage: string, progress: number) => void;
 
+/** Masks of fisheye photos that are joined with the rim at the same time. */
+const MASKS_AT_ONCE = 6;
+
 /** Cameras write EXIF at the start of the file. */
 const EXIF_BYTES = 128 * 1024;
 
@@ -334,9 +337,15 @@ export async function reconstruct(
       if (panoramas) straight.push(...placedViews(panoramas, cameras));
       if (fisheye) {
         const rim = await decodeMask(fisheye.mask);
-        for (const { name } of cameras) {
+        const joined = during(STEPS.photos, 1, "Writing the mask of photo");
+        const join = async ({ name }: CameraPoseExport): Promise<StraightPhoto> => {
           const { file, mask } = files.get(name)!;
-          straight.push({ name, file, mask: mask ? await encodeMask(joinMasks(rim, await decodeMask(mask))) : fisheye.mask });
+          return { name, file, mask: mask ? await encodeMask(joinMasks(rim, await decodeMask(mask))) : fisheye.mask };
+        };
+        // The browser reads and writes pictures in threads of its own, so a few can overlap.
+        for (let i = 0; i < cameras.length; i += MASKS_AT_ONCE) {
+          straight.push(...(await Promise.all(cameras.slice(i, i + MASKS_AT_ONCE).map(join))));
+          joined(straight.length, cameras.length);
         }
       }
       const output: SfmOutput = {

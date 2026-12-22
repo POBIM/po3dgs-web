@@ -1242,7 +1242,7 @@ impl Trainer {
                     SHAPE_LIMIT,
                     COLOUR_LIMIT,
                 );
-                let matched = super::merge::matching(&pairs, n, self.config.merge_closer_than, true);
+                let matched = super::merge::matching(&pairs, n);
                 if !matched.is_empty() {
                     use rayon::prelude::*;
                     let fused_pairs: Vec<(u32, u32, super::merge::Fused)> = matched

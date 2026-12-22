@@ -10,6 +10,8 @@ export interface TrainerLink {
   call<K extends TrainerCall>(call: K, args: CallArgs<K>, transfer?: Transferable[]): Promise<CallResult<K>>;
   /** Receives the steps of the `train` call. */
   onSteps: ((steps: StepStats[]) => void) | null;
+  /** Hears of every photo that `createFromColmap` has loaded. */
+  onPhoto: ((done: number, total: number) => void) | null;
   /** Frees the model with all its memory. Calls that still run fail with `reason`. */
   close(reason?: unknown): void;
 }
@@ -21,6 +23,7 @@ const disposed = () => new Error("The trainer was disposed.");
 
 class WorkerLink implements TrainerLink {
   onSteps: TrainerLink["onSteps"] = null;
+  onPhoto: TrainerLink["onPhoto"] = null;
   private readonly worker: Worker;
   private readonly waiting = new Map<number, { resolve: (value: never) => void; reject: (reason: unknown) => void }>();
   private calls = 0;
@@ -35,6 +38,7 @@ class WorkerLink implements TrainerLink {
     this.worker.onmessage = ({ data }: MessageEvent<TrainerMessage>) => {
       this.started = true;
       if ("steps" in data) return this.onSteps?.(data.steps);
+      if ("photos" in data) return this.onPhoto?.(data.photos.done, data.photos.total);
       const call = this.waiting.get(data.id);
       this.waiting.delete(data.id);
       if ("error" in data) call?.reject(data.error);
@@ -70,13 +74,17 @@ class WorkerLink implements TrainerLink {
 
 async function pageLink(): Promise<TrainerLink> {
   const { TrainerEngine } = await import("./engine");
-  const engine = new TrainerEngine((steps) => link.onSteps?.(steps));
+  const engine = new TrainerEngine(
+    (steps) => link.onSteps?.(steps),
+    (done, total) => link.onPhoto?.(done, total)
+  );
   let closed: { reason: unknown } | null = null;
   const check = () => {
     if (closed) throw closed.reason;
   };
   const link: TrainerLink = {
     onSteps: null,
+    onPhoto: null,
     async call(call, args) {
       check();
       const result = await (engine[call] as (...args: unknown[]) => unknown).apply(engine, args);

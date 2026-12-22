@@ -4,6 +4,32 @@ use crate::{
 };
 use burn::tensor::Tensor;
 use rand::SeedableRng;
+
+/// A photo that the next step trains, at `1/factor` resolution.
+pub(crate) struct Upcoming {
+    pub index: usize,
+    pub factor: u32,
+    pub view: View,
+}
+
+/// An [`Upcoming`] photo at its resolution, and on the GPU.
+pub(crate) struct ReadyPhoto {
+    pub index: usize,
+    pub factor: u32,
+    pub view: View,
+    pub photo: Tensor<2, burn::tensor::Int>,
+}
+
+impl Upcoming {
+    /// `None` when it cannot be read: the step that needs the photo then tries again and reports why.
+    pub fn load(self, device: &burn::tensor::Device) -> Option<ReadyPhoto> {
+        let Self { index, factor, view } = self;
+        let view = view.scaled(factor).ok()?;
+        let photo = Tensor::from_data(view.packed_data().ok()?, device);
+        Some(ReadyPhoto { index, factor, view, photo })
+    }
+}
+
 pub struct Trainer {
     // Derived per-view/per-resolution data, never serialized into checkpoints.
     pub(crate) tile_masks: std::collections::HashMap<(String, u32, u32), Option<Tensor<1, burn::tensor::Int>>>,
@@ -63,6 +89,9 @@ pub struct Trainer {
     pub(crate) grid_balance: Option<super::grid_balance::GridBalance>,
     /// Pending `(view_idx, [cell_err(256), cell_valid(256)])` from the latest step for batched readback.
     pub(crate) last_grid_sample: Option<(usize, Tensor<1>)>,
+    /// The photo to get ready while the GPU works on the step, and then that photo.
+    pub(crate) upcoming: Option<Upcoming>,
+    pub(crate) ready: Option<ReadyPhoto>,
 }
 impl Trainer {
     /// `image` (a render, `[H, W, 4]`) as training compares it with the photo: corrected by
@@ -140,6 +169,8 @@ impl Trainer {
             pose_start_step: 500,
             grid_balance: None,
             last_grid_sample: None,
+            upcoming: None,
+            ready: None,
         }
     }
 }

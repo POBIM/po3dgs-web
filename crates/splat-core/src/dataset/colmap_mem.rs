@@ -402,65 +402,116 @@ fn find<'a>(files: &'a dyn ImageFiles, name: &str) -> Option<Cow<'a, [u8]>> {
     files.read(name).or_else(|| files.read(name.rsplit('/').next()?))
 }
 
-/// Views, filtered seeds and observations of an in-memory COLMAP model. `max_seeds` thins
-/// the sparse cloud the way the desktop does; 0 keeps every point.
-pub fn parse_colmap_memory(mut input: ColmapBytes<'_>, max_seeds: usize) -> Result<Dataset> {
-    let cams = if input.cameras_is_text {
-        parse_cameras_txt(input.cameras)?
-    } else {
-        parse_cameras_bin(input.cameras)?
-    };
-    let mut records = if input.images_is_text {
-        parse_images_txt(input.images, &cams)?
-    } else {
-        parse_images_bin(input.images, &cams)?
-    };
-    records.sort_by(|a, b| a.name.cmp(&b.name));
+/// A photo as it is trained on: at its training size, with its mask in the alpha bytes.
+pub struct DecodedPhoto {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<i32>,
+    pub masked: bool,
+}
 
-    let seeds = if input.points3d_is_text {
-        parse_points3d_txt(input.points3d)?
+/// Decodes a photo and its mask, with the longest edge at most `max_dim` (0 keeps the size).
+pub fn decode_photo(name: &str, photo: &[u8], mask: Option<&[u8]>, max_dim: u32) -> Result<DecodedPhoto> {
+    let img = image::load_from_memory(photo).with_context(|| format!("Failed to decode image {name}"))?;
+    let resized = if max_dim > 0 && (img.width() > max_dim || img.height() > max_dim) {
+        img.resize(max_dim, max_dim, FilterType::Triangle)
     } else {
-        parse_points3d_bin(input.points3d)?
+        img
     };
-    ensure!(!seeds.is_empty(), "COLMAP points3D contains no valid points");
-
-    let mut views = Vec::new();
-    let mut observations = Observations::new();
-    for Record { name, camera, width: full_width, seen } in records {
-        let Some(bytes) = find(input.image_files, &name) else {
-            continue;
-        };
-        let img = image::load_from_memory(&bytes)
-            .with_context(|| format!("Failed to decode image {name}"))?;
-        let resized = if input.max_dim > 0 && (img.width() > input.max_dim || img.height() > input.max_dim)
-        {
-            img.resize(input.max_dim, input.max_dim, FilterType::Triangle)
-        } else {
-            img
-        };
-        let mut rgba = resized.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        let mask = find(input.mask_files, &name)
-            .map(|bytes| -> Result<Vec<u8>> {
-                let mask = image::load_from_memory(&bytes).with_context(|| format!("Failed to decode the mask of {name}"))?.to_luma8();
-                // Nearest keeps the mask's codes; blending would invent new ones.
-                let mask = if mask.dimensions() == (w, h) { mask } else { image::imageops::resize(&mask, w, h, FilterType::Nearest) };
-                window_mask(mask.as_raw(), w as usize, h as usize)
-            })
-            .transpose()?;
-        for (i, px) in rgba.pixels_mut().enumerate() {
-            px.0[3] = mask.as_ref().map_or(255, |m| m[i]);
-        }
-        let scale = w as f32 / full_width.max(1) as f32;
-        observations.insert(name.clone(), seen.into_iter().map(|(x, y, id)| (x * scale, y * scale, id)).collect());
-        views.push(input.store.keep(View::new(name, camera, w, h, pack_rgba8_to_i32(rgba.as_raw()), mask.is_some())?)?);
+    let mut rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mask = mask
+        .map(|bytes| -> Result<Vec<u8>> {
+            let mask = image::load_from_memory(bytes).with_context(|| format!("Failed to decode the mask of {name}"))?.to_luma8();
+            // Nearest keeps the mask's codes; blending would invent new ones.
+            let mask = if mask.dimensions() == (w, h) { mask } else { image::imageops::resize(&mask, w, h, FilterType::Nearest) };
+            window_mask(mask.as_raw(), w as usize, h as usize)
+        })
+        .transpose()?;
+    for (i, px) in rgba.pixels_mut().enumerate() {
+        px.0[3] = mask.as_ref().map_or(255, |m| m[i]);
     }
-    ensure!(
-        !views.is_empty(),
-        "No COLMAP images matched the uploaded image files"
-    );
-    let centers: Vec<[f32; 3]> = views.iter().map(|v| v.camera.position.to_array()).collect();
-    let (xyz, rgb, stats) = filter_seeds(seeds, max_seeds, &centers);
-    log::info!("seeds: {stats:?}");
-    Ok(Dataset { views, xyz, rgb, unedited_xyz: None, observations })
+    Ok(DecodedPhoto { width: w, height: h, pixels: pack_rgba8_to_i32(rgba.as_raw()), masked: mask.is_some() })
+}
+
+/// An in-memory COLMAP model that gets its photos one by one, in the order of [`Self::names`].
+pub struct ColmapModel {
+    records: std::vec::IntoIter<Record>,
+    seeds: Vec<SeedPoint>,
+    views: Vec<View>,
+    observations: Observations,
+    store: PhotoStore,
+}
+
+impl ColmapModel {
+    /// Reads the model; the photos and masks of `input` are left alone.
+    pub fn parse(input: &mut ColmapBytes<'_>) -> Result<Self> {
+        let cams = if input.cameras_is_text {
+            parse_cameras_txt(input.cameras)?
+        } else {
+            parse_cameras_bin(input.cameras)?
+        };
+        let mut records = if input.images_is_text {
+            parse_images_txt(input.images, &cams)?
+        } else {
+            parse_images_bin(input.images, &cams)?
+        };
+        records.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let seeds = if input.points3d_is_text {
+            parse_points3d_txt(input.points3d)?
+        } else {
+            parse_points3d_bin(input.points3d)?
+        };
+        ensure!(!seeds.is_empty(), "COLMAP points3D contains no valid points");
+        Ok(Self {
+            records: records.into_iter(),
+            seeds,
+            views: Vec::new(),
+            observations: Observations::new(),
+            store: std::mem::take(&mut input.store),
+        })
+    }
+
+    /// The photos that are still to come.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.records.as_slice().iter().map(|r| r.name.as_str())
+    }
+
+    /// The next photo, or `None` when there is no file for it: then the model does without.
+    pub fn add(&mut self, photo: Option<DecodedPhoto>) -> Result<()> {
+        let Record { name, camera, width: full_width, seen } = self.records.next().context("The model has no more photos")?;
+        let Some(DecodedPhoto { width, height, pixels, masked }) = photo else { return Ok(()) };
+        let scale = width as f32 / full_width.max(1) as f32;
+        self.observations.insert(name.clone(), seen.into_iter().map(|(x, y, id)| (x * scale, y * scale, id)).collect());
+        self.views.push(self.store.keep(View::new(name, camera, width, height, pixels, masked)?)?);
+        Ok(())
+    }
+
+    /// Views, filtered seeds and observations. `max_seeds` thins the sparse cloud the way the
+    /// desktop does; 0 keeps every point.
+    pub fn finish(self, max_seeds: usize) -> Result<Dataset> {
+        let Self { seeds, views, observations, .. } = self;
+        ensure!(
+            !views.is_empty(),
+            "No COLMAP images matched the uploaded image files"
+        );
+        let centers: Vec<[f32; 3]> = views.iter().map(|v| v.camera.position.to_array()).collect();
+        let (xyz, rgb, stats) = filter_seeds(seeds, max_seeds, &centers);
+        log::info!("seeds: {stats:?}");
+        Ok(Dataset { views, xyz, rgb, unedited_xyz: None, observations })
+    }
+}
+
+/// The dataset of a model whose photos are all at hand; see [`ColmapModel`].
+pub fn parse_colmap_memory(mut input: ColmapBytes<'_>, max_seeds: usize) -> Result<Dataset> {
+    let mut model = ColmapModel::parse(&mut input)?;
+    let names: Vec<String> = model.names().map(str::to_owned).collect();
+    for name in names {
+        let photo = find(input.image_files, &name)
+            .map(|photo| decode_photo(&name, &photo, find(input.mask_files, &name).as_deref(), input.max_dim))
+            .transpose()?;
+        model.add(photo)?;
+    }
+    model.finish(max_seeds)
 }
