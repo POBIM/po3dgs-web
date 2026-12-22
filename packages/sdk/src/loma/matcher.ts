@@ -2,9 +2,9 @@
 // Adapted from POMap (POMap/scripts/build_loma_coreml_program.py).
 /// <reference types="@webgpu/types" />
 import { type Extent, type Map2, Program, USAGE, type Weights } from "./net";
-import { dense, ROWS } from "./shaders";
+import { dense, productGroups } from "./shaders";
 import { DESCRIPTOR_LENGTH } from "./types";
-import { attention, ATTENTION_ROWS, GELU, HEAD_GROUPS } from "./vit";
+import { attention, ATTENTION_ROWS, GELU, HEAD_GROUPS, layerNorm, NORM_ROWS } from "./vit";
 
 const LAYERS = 9;
 const HEADS = 4;
@@ -50,20 +50,6 @@ const rotary = (room: number) => `enable f16;
   let at = (id.z * ${room}u + id.y) * 16u + id.x; let a = qk[at]; let b = qk[at + 8u];
   let c = turn[id.y * 16u + id.x]; let s = turn[id.y * 16u + 8u + id.x];
   qk[at] = a * c - b * s; qk[at + 8u] = b * c + a * s;
-}`;
-
-/** Layer norm and GELU of `c` groups, in place. */
-const normalize = (room: number, c: number) => `enable f16;
-@group(0) @binding(0) var<storage, read_write> y: array<vec4<f16>, ${room * c}>;
-@group(0) @binding(1) var<storage, read> scale: array<vec4<f16>, ${c}>;
-@group(0) @binding(2) var<storage, read> shift: array<vec4<f16>, ${c}>;
-${GELU}
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${room}u) { return; }
-  let at = id.x * ${c}u; var sum = vec4f(); var squares = vec4f();
-  for (var i = 0u; i < ${c}u; i++) { let v = vec4f(y[at + i]); sum += v; squares += v * v; }
-  let mean = dot(sum, vec4f(1)) / ${4 * c}.0; let f = inverseSqrt(dot(squares, vec4f(1)) / ${4 * c}.0 - mean * mean + 1e-5);
-  for (var i = 0u; i < ${c}u; i++) { y[at + i] = gelu(vec4<f16>((vec4f(y[at + i]) - mean) * f) * scale[i] + shift[i]); }
 }`;
 
 /** Dot products of all tokens of the first photo with all of the second, in 32 bits: a row for each of the first. */
@@ -172,8 +158,8 @@ export class MatcherNet {
       const inputs = from.map((map, i) => [p.weight(from.length > 1 ? `${name}${i}.w` : `${name}.w`, map.c * to.c * 4), map]).flat();
       const bias = p.weight(from.length > 1 ? `${name}${from.length - 1}.b` : `${name}.b`, to.c);
       const { plus, scale, set } = options;
-      const code = dense({ count: room, inputs: from.map((map) => map.c), outputs: to.c, bias: true, add: !!plus, scale, set });
-      p.add("linear", code, [...inputs, to, bias, ...(plus ? [plus] : [])], ({ rows }) => [to.c / 8, rows / ROWS / 8]);
+      const code = dense({ count: room, inputs: from.map((map) => map.c), outputs: to.c, bias: true, add: !!plus, scale, set }, p.tile);
+      p.add("linear", code, [...inputs, to, bias, ...(plus ? [plus] : [])], ({ rows }) => productGroups(to.c, rows, p.tile));
     };
     let [x, next] = [p.map(room, 1, GROUPS), p.map(room, 1, GROUPS)];
     const [turn, heads, message, wide] = [16, 3 * GROUPS, GROUPS, 2 * GROUPS].map((c) => p.map(room, 1, c));
@@ -186,10 +172,10 @@ export class MatcherNet {
         const sets = own ? 3 : 2; // across the photos, queries and keys are the same
         layer(`${name}.heads`, [x], { ...heads, c: sets * GROUPS }, { set: HEAD_GROUPS });
         if (own) p.add("rotary", rotary(room), [turn, heads], ({ rows }) => [1, rows / 8, 2 * HEADS]);
-        const code = attention({ tokens: room, heads: HEADS, keys: sets - 2, values: sets - 1, extra: pairAt(2), span: span(own) });
+        const code = attention({ tokens: room, heads: HEADS, keys: sets - 2, values: sets - 1, extra: pairAt(2), span: span(own) }, p.tile);
         p.add("attention", code, [heads, message, pair], ({ rows }) => [rows / ATTENTION_ROWS, HEADS]);
         layer(`${name}.in`, [x, message], wide);
-        p.add("norm", normalize(room, 2 * GROUPS), [wide, p.weight(`${name}.norm.s`), p.weight(`${name}.norm.b`)], ({ rows }) => [rows / 64, 1]);
+        p.add("norm", layerNorm(room, 2 * GROUPS, 1e-5, "gelu", GELU), [wide, p.weight(`${name}.norm.s`), p.weight(`${name}.norm.b`)], ({ rows }) => [rows / NORM_ROWS, 1]);
         layer(`${name}.out`, [wide], next, { plus: x });
         [x, next] = [next, x];
       }
