@@ -47,13 +47,32 @@ interface Pass {
 export const USAGE = { STORAGE: 0x80, UNIFORM: 0x40, COPY_SRC: 4, COPY_DST: 8, MAP_READ: 1, QUERY_RESOLVE: 0x200 };
 /** Memory for one half of the numbers between the steps of a Winograd convolution. */
 const STRIP_BYTES = 48e6;
+/** Strips of the detector's largest maps, and the rows beyond a strip that its three 5x5 convolutions reach, rounded up. */
+const STRIPS = 4;
+const REACH = 8;
 const { ceil, floor, max, min } = Math;
+
+/** Buffers for the maps of networks that never run at the same time; no map outlasts a run. */
+export class Room {
+  readonly programs = new Set<Program>();
+  buffers: GPUBuffer[] = [];
+
+  /** Gives back what no network uses any more. */
+  leave(program: Program) {
+    this.programs.delete(program);
+    const used = new Set([...this.programs].flatMap(({ maps }) => [...maps]));
+    for (const buffer of this.buffers) if (!used.has(buffer)) buffer.destroy();
+    this.buffers = this.buffers.filter((buffer) => used.has(buffer));
+  }
+}
 
 /** A fixed sequence of compute passes; buffers are shared by maps that are not needed at the same time. */
 export class Program {
   readonly passes: Pass[] = [];
   private readonly made: GPUBuffer[] = [];
-  private readonly idle: GPUBuffer[] = [];
+  /** The buffers of the room that this program uses. */
+  readonly maps = new Set<GPUBuffer>();
+  private readonly idle: GPUBuffer[];
   private strips: Record<"in" | "out", GPUBuffer> | null = null;
   private readonly prepared: Pass[] = [];
   readonly tile: wgsl.Tile;
@@ -61,8 +80,11 @@ export class Program {
 
   constructor(
     readonly device: GPUDevice,
-    private readonly weights: Weights
+    private readonly weights: Weights,
+    private readonly room = new Room()
   ) {
+    room.programs.add(this);
+    this.idle = [...room.buffers];
     this.tile = wgsl.tileFor(device.adapterInfo?.vendor);
   }
 
@@ -73,10 +95,27 @@ export class Program {
   }
 
   map(w: number, h: number, c: number): Map2 {
-    const size = wgsl.padded(w * h) * c * 8;
-    const fits = this.idle.filter((b) => b.size >= size).sort((a, b) => a.size - b.size)[0];
-    if (fits) this.idle.splice(this.idle.indexOf(fits), 1);
-    return { buffer: fits ?? this.buffer(size, USAGE.COPY_DST | USAGE.COPY_SRC), w, h, c };
+    return { buffer: this.take(wgsl.padded(w * h) * c * 8), w, h, c };
+  }
+
+  /** The smallest idle buffer of the room with so many bytes, or a new one. */
+  private take(size: number): GPUBuffer {
+    let buffer = this.idle.filter((b) => b.size >= size).sort((a, b) => a.size - b.size)[0];
+    if (buffer) this.idle.splice(this.idle.indexOf(buffer), 1);
+    else {
+      buffer = this.device.createBuffer({ size: ceil(size / 16) * 16, usage: USAGE.STORAGE });
+      this.room.buffers.push(buffer);
+    }
+    this.maps.add(buffer);
+    return buffer;
+  }
+
+  /** Where a strip begins, for the shader. */
+  strip(...numbers: number[]): GPUBufferBinding {
+    const buffer = this.device.createBuffer({ size: 16, usage: USAGE.UNIFORM | USAGE.COPY_DST });
+    this.made.push(buffer);
+    this.device.queue.writeBuffer(buffer, 0, Uint32Array.from({ length: 4 }, (_, i) => numbers[i] ?? 0));
+    return { buffer };
   }
 
   free(...maps: (Map2 | undefined)[]) {
@@ -128,21 +167,19 @@ export class Program {
     const { w, h, c } = from;
     const to = this.map(w, h, outputs);
     const [across, down] = [ceil(w / 4), ceil(h / 4)];
-    this.strips ??= { in: this.buffer(STRIP_BYTES), out: this.buffer(STRIP_BYTES) };
+    this.strips ??= { in: this.take(STRIP_BYTES), out: this.take(STRIP_BYTES) };
     const high = min(down, floor(STRIP_BYTES / (36 * 8 * max(c, outputs) * across + 36 * 8 * 16 * max(c, outputs))));
     const tiles = wgsl.padded(high * across);
     const matrices = this.buffer(36 * c * outputs * 32);
     this.prepared.push({ kind: "weights", code: wgsl.winogradWeights(c, outputs), bindings: [this.weight(`${name}.w`, c * outputs * 36), { buffer: matrices }], groups: [ceil((c * outputs) / 64), 1, 1] });
     for (let first = 0; first < down; first += high) {
-      const strip = this.device.createBuffer({ size: 16, usage: USAGE.UNIFORM | USAGE.COPY_DST });
-      this.made.push(strip);
-      this.device.queue.writeBuffer(strip, 0, new Uint32Array([first, 0, 0, 0]));
+      const strip = this.strip(first);
       const rows = min(high, down - first);
       const [input, output] = [{ buffer: this.strips.in, size: 36 * 8 * tiles * c }, { buffer: this.strips.out, size: 36 * 8 * tiles * outputs }];
       // One invocation makes one tile of one group of channels.
-      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles), [from, input, { buffer: strip }], c / 8, across / 8, rows);
+      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles), [from, input, strip], c / 8, across / 8, rows);
       this.add("3x3 mul", wgsl.dense({ count: tiles, inputs: [c], outputs, batch: 36 }, this.tile), [{ buffer: matrices }, input, output], ...wgsl.productGroups(outputs, wgsl.padded(rows * across), this.tile), 36);
-      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles), [output, to, { buffer: strip }, this.weight(`${name}.b`, outputs)], outputs / 8, across / 8, rows);
+      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles), [output, to, strip, this.weight(`${name}.b`, outputs)], outputs / 8, across / 8, rows);
     }
     return to;
   }
@@ -154,30 +191,32 @@ export class Program {
     return to;
   }
 
-  resize(from: Map2, w: number, h: number): Map2 {
-    const to = this.map(w, h, from.c);
-    this.add("resize", wgsl.resize(from.w, from.h, from.c, w, h), [from, to], from.c / 8, w / 4, h / 2);
+  /** The whole map, or the rows of `strip` as a map of its own. */
+  resize(from: Map2, w: number, h: number, strip?: { rows: number; at: GPUBufferBinding }): Map2 {
+    const rows = strip?.rows ?? h;
+    const to = this.map(w, rows, from.c);
+    this.add("resize", wgsl.resize(from.w, from.h, from.c, w, h, strip?.rows), [from, to, ...(strip ? [strip.at] : [])], from.c / 8, w / 4, rows / 2);
     return to;
   }
 
-  /** The VGG layers: the maps before each pool. `layers` holds names and output channels of each stage. */
-  encoder(image: GPUBuffer, w: number, h: number, stages: [string, number][][], normalization: Normalization): Map2[] {
-    const maps: Map2[] = [];
-    for (const stage of stages) {
-      let x: Map2 | undefined = maps.length ? this.maxPool(maps[maps.length - 1]) : undefined;
+  /** The first layer: `rows` rows of the photo of `h`, from where `strip` begins. */
+  image(name: string, image: GPUBuffer, w: number, h: number, channels: number, { mean, std }: Normalization, rows = h, strip = this.strip(0)): Map2 {
+    const to = this.map(w, rows, channels / 4);
+    this.add("image", wgsl.imageConvolution(w, h, rows, to.c, mean, std), [this.weight(`${name}.w`), { buffer: image }, to, this.weight(`${name}.b`), strip], to.c / 8, w / 16, rows / 4);
+    return to;
+  }
+
+  /** VGG layers on `x`: the maps before each pool. `stages` holds names and output channels of the layers between two pools. */
+  encoder(x: Map2, stages: [string, number][][]): Map2[] {
+    return stages.map((stage, i) => {
+      if (i > 0) x = this.maxPool(x);
       for (const [name, channels] of stage) {
-        let y: Map2;
-        if (x) y = this.convolution(name, x, channels / 4);
-        else {
-          y = this.map(w, h, channels / 4);
-          this.add("image", wgsl.imageConvolution(w, h, y.c, normalization.mean, normalization.std), [this.weight(`${name}.w`), { buffer: image }, y, this.weight(`${name}.b`)], y.c / 8, w / 16, h / 4);
-        }
+        const y = this.convolution(name, x, channels / 4);
         this.free(x);
         x = y;
       }
-      maps.push(x!);
-    }
-    return maps;
+      return x;
+    });
   }
 
   /** One decoder stage: two 1x1 convolutions, then blocks of a depthwise one and a 1x1 one with a residual. */
@@ -279,6 +318,7 @@ export class Program {
 
   destroy() {
     for (const buffer of this.made) buffer.destroy();
+    this.room.leave(this);
   }
 }
 
@@ -300,32 +340,52 @@ export class DetectorNet {
     device: GPUDevice,
     weights: Weights,
     private readonly w: number,
-    private readonly h: number
+    private readonly h: number,
+    room?: Room
   ) {
-    const p = (this.program = new Program(device, weights));
+    const p = (this.program = new Program(device, weights, room));
     this.image = p.buffer(w * h * 4, USAGE.COPY_DST);
     this.logits = p.buffer(w * h * 4, USAGE.COPY_SRC);
+    // The maps as large as the photo are made in strips, and the first layer again where it is needed again.
+    const high = max(4 * ceil(h / STRIPS / 4), 128);
+    const starts = Array.from({ length: ceil(h / high) }, (_, i) => i * high);
+    const first = (rows: number, strip: GPUBufferBinding) => p.image("det.enc0", this.image, w, h, 64, DETECTOR_NORMALIZATION, rows, strip);
+    const pooled = p.map(w >> 1, h >> 1, 16);
+    for (const start of starts) {
+      const strip = p.strip(start);
+      const map = first(high, strip);
+      p.add("pool", wgsl.maxPool(w, high, map.c, pooled.h), [map, pooled, strip], map.c / 8, pooled.w / 4, high / 4);
+      p.free(map);
+    }
     const layer = (k: number, channels: number): [string, number] => [`det.enc${k}`, channels];
-    const [full, half, quarter, eighth] = p.encoder(this.image, w, h, [[layer(0, 64)], [layer(4, 128)], [layer(8, 256), layer(11, 256)], [layer(15, 512), layer(18, 512)]], DETECTOR_NORMALIZATION);
+    const [half, quarter, eighth] = p.encoder(pooled, [[layer(4, 128)], [layer(8, 256), layer(11, 256)], [layer(15, 512), layer(18, 512)]]);
     let y = p.stage("det.8", [eighth], 512, 3);
     let logit = p.dense("det.8.logit", y, 1);
-    for (const [stride, below, channels, name] of [[4, quarter, 256, "det.8"], [2, half, 64, "det.4"], [1, full, 32, "det.2"]] as const) {
-      const small = p.dense(`${name}.context`, y, { 4: 64, 2: 32, 1: 8 }[stride]);
+    for (const [stride, below, channels, name] of [[4, quarter, 256, "det.8"], [2, half, 64, "det.4"]] as const) {
+      const small = p.dense(`${name}.context`, y, { 4: 64, 2: 32 }[stride]);
       p.free(y);
       const context = p.resize(small, below.w, below.h);
       p.free(small);
       y = p.stage(`det.${stride}`, [below, context], channels, 3);
-      if (stride === 1) break;
       const before = p.resize(logit, below.w, below.h);
       p.free(logit);
       logit = p.dense(`det.${stride}.logit`, y, 1, { plus: before });
       p.free(before);
     }
-    p.add("logits", wgsl.logits(w, h, y.c, logit.w, logit.h), [p.weight("det.1.logit.w"), y, { buffer: this.logits }, p.weight("det.1.logit.b"), logit], w / 8, h / 8);
+    const small = p.dense("det.2.context", y, 8);
+    p.free(y);
+    // A strip has more rows than it gives, except at the edges of the photo.
+    const rows = min(high + 2 * REACH, h);
+    for (const start of starts) {
+      const strip = p.strip(max(min(start - REACH, h - rows), 0), start, min(start + high, h));
+      const map = p.stage("det.1", [first(rows, strip), p.resize(small, w, h, { rows, at: strip })], 32, 3);
+      p.add("logits", wgsl.logits(w, h, rows, map.c, logit.w, logit.h), [p.weight("det.1.logit.w"), map, { buffer: this.logits }, p.weight("det.1.logit.b"), logit, strip], w / 8, rows / 8);
+      p.free(map);
+    }
   }
 
-  static async create(device: GPUDevice, weights: Weights, width: number, height: number): Promise<DetectorNet> {
-    const net = new DetectorNet(device, weights, width, height);
+  static async create(device: GPUDevice, weights: Weights, width: number, height: number, room?: Room): Promise<DetectorNet> {
+    const net = new DetectorNet(device, weights, width, height, room);
     await net.program.build();
     return net;
   }
@@ -352,9 +412,10 @@ export class DescriptorNet {
     device: GPUDevice,
     weights: Weights,
     grid: number,
-    private readonly most: number
+    private readonly most: number,
+    room?: Room
   ) {
-    const p = (this.program = new Program(device, weights));
+    const p = (this.program = new Program(device, weights, room));
     const side = DESCRIPTOR_SIDE;
     const D = 64;
     this.image = p.buffer(side * side * 4, USAGE.COPY_DST);
@@ -363,7 +424,8 @@ export class DescriptorNet {
 
     let y = p.stage("desc.14", [this.transformer(p, grid)], 768, 5);
     const layers = (names: number[], channels: number) => names.map((k): [string, number] => [`desc.enc${k}`, channels]);
-    const below = p.encoder(this.image, side, side, [layers([0, 3], 64), layers([7, 10], 128), layers([14, 17, 20, 23], 256), layers([27, 30, 33, 36], 512)], DESCRIPTOR_NORMALIZATION);
+    const first = p.image("desc.enc0", this.image, side, side, 64, DESCRIPTOR_NORMALIZATION);
+    const below = p.encoder(first, [layers([3], 64), layers([7, 10], 128), layers([14, 17, 20, 23], 256), layers([27, 30, 33, 36], 512)]);
     let total = p.dense("desc.14.found", y, D);
     let middle: Map2 | undefined;
     for (const [stride, before, channels, context] of [[8, 14, 512, 512], [4, 8, 256, 256], [2, 4, 64, 128], [1, 2, 32, 32]]) {
@@ -385,8 +447,8 @@ export class DescriptorNet {
   }
 
   /** `grid`: patches along each side of the photo; `most`: keypoints at once. */
-  static async create(device: GPUDevice, weights: Weights, grid: number, most: number): Promise<DescriptorNet> {
-    const net = new DescriptorNet(device, weights, grid, most);
+  static async create(device: GPUDevice, weights: Weights, grid: number, most: number, room?: Room): Promise<DescriptorNet> {
+    const net = new DescriptorNet(device, weights, grid, most, room);
     await net.program.build();
     return net;
   }

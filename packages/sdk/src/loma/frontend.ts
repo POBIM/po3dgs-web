@@ -5,7 +5,7 @@ import { decodeKeypoints, type Detections } from "./keypoints";
 import { mutualMatches, normalizedKeypoints } from "./matches";
 import { MatcherNet } from "./matcher";
 import { loadModels } from "./models";
-import { DescriptorNet, DetectorNet, uploadWeights, type Weights } from "./net";
+import { DescriptorNet, DetectorNet, Room, uploadWeights, type Weights } from "./net";
 import { detectorSize, resizeRgba } from "./preprocess";
 import { DESCRIPTOR_SIDE, descriptorTaps } from "./taps";
 import { DESCRIPTOR_LENGTH, type LomaFeatures, type LomaMatches, type RgbaImage } from "./types";
@@ -24,7 +24,7 @@ export interface LomaOptions {
   signal?: AbortSignal;
 }
 
-/** Photos in two sizes, such as upright and wide, take turns; each size needs 700 MB on the GPU. */
+/** Photos in two sizes, such as upright and wide, take turns. */
 const KEPT_SIZES = 2;
 /** Keypoints of a photo that the matcher has room for from the start, as many as the mapper uses. */
 const MATCHED = 2048;
@@ -38,6 +38,8 @@ export class LomaFrontend {
   /** One for each size of photos: their shaders are made for it. */
   private readonly detectors = new Map<string, Promise<DetectorNet>>();
   private descriptor: Promise<DescriptorNet> | null = null;
+  /** The detectors and the descriptor work one after the other, in the same memory. */
+  private readonly room = new Room();
   private matcher: { room: number; net: Promise<MatcherNet> } | null = null;
 
   private constructor(
@@ -119,7 +121,7 @@ export class LomaFrontend {
 
   private detectorFor(width: number, height: number): Promise<DetectorNet> {
     const key = `${width}x${height}`;
-    const net = this.detectors.get(key) ?? DetectorNet.create(this.gpu.device, this.held(), width, height);
+    const net = this.detectors.get(key) ?? DetectorNet.create(this.gpu.device, this.held(), width, height, this.room);
     this.detectors.delete(key);
     this.detectors.set(key, net); // the last one used is the last one in the map
     if (this.detectors.size > KEPT_SIZES) {
@@ -131,7 +133,7 @@ export class LomaFrontend {
   }
 
   private descriptorNet(): Promise<DescriptorNet> {
-    return (this.descriptor ??= DescriptorNet.create(this.gpu.device, this.held(), this.held().grid, this.cap));
+    return (this.descriptor ??= DescriptorNet.create(this.gpu.device, this.held(), this.held().grid, this.cap, this.room));
   }
 
   /** Its memory grows with the square of the keypoints, so it only has room for as many as came so far. */

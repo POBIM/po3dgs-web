@@ -158,24 +158,28 @@ ${storage(3, "b", VEC, c)}
 }`;
 }
 
-/** 3x3 convolution with a ReLU of RGBA bytes, normalized first. */
-export function imageConvolution(w: number, h: number, c: number, mean: readonly number[], std: readonly number[]): string {
+/** Large maps are worked off in strips of rows, so that they need little memory: `strip.x` is the first one. */
+const STRIP = (binding: number) => `@group(0) @binding(${binding}) var<uniform> strip: vec4u;`;
+
+/** 3x3 convolution with a ReLU of RGBA bytes, normalized first: `rows` rows of the result from the strip's first on. */
+export function imageConvolution(w: number, h: number, rows: number, c: number, mean: readonly number[], std: readonly number[]): string {
   const vec = (v: readonly number[]) => `vec4f(${v.join(", ")}, ${v === std ? 1 : 0})`;
   return `enable f16;
 ${storage(0, "w", MAT, c * 9)}
 ${storage(1, "a", "u32", w * h)}
-${storage(2, "y", VEC, padded(w * h) * c, "read_write")}
+${storage(2, "y", VEC, padded(w * rows) * c, "read_write")}
 ${storage(3, "b", VEC, c)}
+${STRIP(4)}
 @compute @workgroup_size(8, 4, 2) fn main(@builtin(global_invocation_id) id: vec3u) {
   let c = id.x; let x = id.y * 4u; let y0 = id.z * 2u;
-  if (c >= ${c}u || x >= ${w}u || y0 >= ${h}u) { return; }
+  if (c >= ${c}u || x >= ${w}u || y0 >= ${rows}u) { return; }
   ${lines(9, (k) => `let k${k} = w[c * 9u + ${k}u];`, " ")}
   ${lines(8, (k) => `var o${k} = b[c];`, " ")}
   ${lines(6, (i) => `let x${i} = x + ${i}u - 1u; let in${i} = x${i} < ${w}u; let c${i} = min(x${i}, ${w - 1}u);`)}
   ${lines(
     4,
     (r) => `{
-    let row = y0 + ${r}u - 1u; let inside = row < ${h}u; let first = min(row, ${h - 1}u) * ${w}u;
+    let row = strip.x + y0 + ${r}u - 1u; let inside = row < ${h}u; let first = min(row, ${h - 1}u) * ${w}u;
     ${lines(6, (i) => `let p${i} = select(${VEC}(), ${VEC}((vec4f(unpack4x8unorm(a[first + c${i}]).rgb, 0) - ${vec(mean)}) / ${vec(std)}), inside && in${i});`)}
     ${range(2)
       .filter((j) => r >= j && r - j < 3)
@@ -183,20 +187,22 @@ ${storage(3, "b", VEC, c)}
       .join("\n    ")}
   }`
   )}
-  ${lines(8, (k) => `if (x + ${k % 4}u < ${w}u && y0 + ${k >> 2}u < ${h}u) { y[((y0 + ${k >> 2}u) * ${w}u + x + ${k % 4}u) * ${c}u + c] = max(o${k}, ${VEC}()); }`)}
+  ${lines(8, (k) => `if (x + ${k % 4}u < ${w}u && y0 + ${k >> 2}u < ${rows}u) { y[((y0 + ${k >> 2}u) * ${w}u + x + ${k % 4}u) * ${c}u + c] = max(o${k}, ${VEC}()); }`)}
 }`;
 }
 
-/** 2x2 maximum, stride 2; an odd last row or column is left out. */
-export function maxPool(w: number, h: number, c: number): string {
-  const [ow, oh] = [w >> 1, h >> 1];
+/** 2x2 maximum, stride 2; an odd last row or column is left out. With `into`, a strip of a map of so many rows. */
+export function maxPool(w: number, h: number, c: number, into?: number): string {
+  const [ow, oh] = [w >> 1, into ?? h >> 1];
   return `enable f16;
 ${storage(0, "a", VEC, padded(w * h) * c)}
 ${storage(1, "y", VEC, padded(ow * oh) * c, "read_write")}
+${into ? STRIP(2) : "const strip = vec4u();"}
 @compute @workgroup_size(8, 4, 2) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${oh}u) { return; }
+  let row = strip.x / 2u + id.z;
+  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${h >> 1}u || row >= ${oh}u) { return; }
   let at = (id.z * ${2 * w}u + id.y * 2u) * ${c}u + id.x;
-  y[(id.z * ${ow}u + id.y) * ${c}u + id.x] = max(max(a[at], a[at + ${c}u]), max(a[at + ${w * c}u], a[at + ${(w + 1) * c}u]));
+  y[(row * ${ow}u + id.y) * ${c}u + id.x] = max(max(a[at], a[at + ${c}u]), max(a[at + ${w * c}u], a[at + ${(w + 1) * c}u]));
 }`;
 }
 
@@ -212,14 +218,15 @@ ${storage(1, "y", VEC, c, "read_write")}
 const cells = (name: string, at: string, from: number, to: number) =>
   `let ${name}s = clamp((f32(${at}) + 0.5) * ${from / to} - 0.5, 0.0, ${from - 1}.0); let ${name}0 = u32(${name}s); let ${name}1 = min(${name}0 + 1u, ${from - 1}u); let ${name}f = ${name}s - f32(${name}0);`;
 
-/** Bilinear resize. */
-export function resize(w: number, h: number, c: number, ow: number, oh: number): string {
+/** Bilinear resize; with `rows`, so many rows of the result as a strip. */
+export function resize(w: number, h: number, c: number, ow: number, oh: number, rows?: number): string {
   return `enable f16;
 ${storage(0, "a", VEC, padded(w * h) * c)}
-${storage(1, "y", VEC, padded(ow * oh) * c, "read_write")}
+${storage(1, "y", VEC, padded(ow * (rows ?? oh)) * c, "read_write")}
+${rows ? STRIP(2) : "const strip = vec4u();"}
 @compute @workgroup_size(8, 4, 2) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${oh}u) { return; }
-  ${cells("x", "id.y", w, ow)} ${cells("y", "id.z", h, oh)}
+  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${rows ?? oh}u) { return; }
+  ${cells("x", "id.y", w, ow)} ${cells("y", "(strip.x + id.z)", h, oh)}
   let fx = f16(xf); let fy = f16(yf); let top = y0 * ${w}u; let low = y1 * ${w}u;
   y[(id.z * ${ow}u + id.y) * ${c}u + id.x] =
     (a[(top + x0) * ${c}u + id.x] * (1h - fx) + a[(top + x1) * ${c}u + id.x] * fx) * (1h - fy) +
@@ -227,20 +234,25 @@ ${storage(1, "y", VEC, padded(ow * oh) * c, "read_write")}
 }`;
 }
 
-/** The detector's last layer: one 32-bit logit per pixel, added to the enlarged logits of the stage before. */
-export function logits(w: number, h: number, c: number, fromW: number, fromH: number): string {
+/**
+ * The detector's last layer: one 32-bit logit per pixel, added to the enlarged logits of the stage
+ * before. The map is a strip of `rows` rows, of which those from `strip.y` to `strip.z` count.
+ */
+export function logits(w: number, h: number, rows: number, c: number, fromW: number, fromH: number): string {
   return `enable f16;
 ${storage(0, "w", MAT, c)}
-${storage(1, "a", VEC, padded(w * h) * c)}
+${storage(1, "a", VEC, padded(w * rows) * c)}
 ${storage(2, "y", "f32", w * h, "read_write")}
 ${storage(3, "b", VEC, 1)}
 ${storage(4, "r", VEC, padded(fromW * fromH))}
+${STRIP(5)}
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${w}u || id.y >= ${h}u) { return; }
-  ${cells("x", "id.x", fromW, w)} ${cells("y", "id.y", fromH, h)}
+  let row = strip.x + id.y;
+  if (id.x >= ${w}u || row < strip.y || row >= strip.z) { return; }
+  ${cells("x", "id.x", fromW, w)} ${cells("y", "row", fromH, h)}
   let at = id.y * ${w}u + id.x; var s = b[0];
   for (var i = 0u; i < ${c}u; i++) { s += w[i] * a[at * ${c}u + i]; }
-  y[at] = f32(s.x) + mix(mix(f32(r[y0 * ${fromW}u + x0].x), f32(r[y0 * ${fromW}u + x1].x), xf), mix(f32(r[y1 * ${fromW}u + x0].x), f32(r[y1 * ${fromW}u + x1].x), xf), yf);
+  y[row * ${w}u + id.x] = f32(s.x) + mix(mix(f32(r[y0 * ${fromW}u + x0].x), f32(r[y0 * ${fromW}u + x1].x), xf), mix(f32(r[y1 * ${fromW}u + x0].x), f32(r[y1 * ${fromW}u + x1].x), xf), yf);
 }`;
 }
 
@@ -287,9 +299,6 @@ fn half(m: mat4x4f) -> ${MAT} { return ${MAT}(${VEC}(m[0]), ${VEC}(m[1]), ${VEC}
   ${lines(36, (k) => `y[${k * blocks}u + at] = half(${sum(points[k % 6], (j) => `r${Math.floor(k / 6) * 3 + j}`)});`)}
 }`;
 }
-
-/** Rows of tiles are worked off in strips, so that the 36 sums need little memory: `strip.x` is the first. */
-const STRIP = (binding: number) => `@group(0) @binding(${binding}) var<uniform> strip: vec4u;`;
 
 /** 6x6 pixels of each tile to 36 sums. `tiles`: room for tiles in the buffer. */
 export function winogradIn(w: number, h: number, c: number, tiles: number): string {
