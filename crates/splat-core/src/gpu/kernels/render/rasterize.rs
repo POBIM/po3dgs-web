@@ -60,12 +60,13 @@ pub fn rasterize_kernel(
     let tile_id = tile_loc_x + tile_loc_y * u.tile_bw;
     let inside = pix_x < u.img_w && pix_y < u.img_h;
 
-    // Workgroup-shared splat batch + bookkeeping. The bwd-only `load_gid`
-    // gets a comptime-tiny size when `bwd_info=false` so we don't pay
-    // 1 KiB of static shared mem on the forward-only variant.
+    // Workgroup-shared splat batch + bookkeeping. `peak` is the largest weight
+    // that any pixel of the tile gives each splat of the batch, in 1/65535 and
+    // plus one, 0 for none. The buffers hear of it once per tile and splat:
+    // with a write per pixel this kernel took three times as long on an RTX
+    // 4060. The bwd-only `peak` gets a comptime-tiny size when `bwd_info=false`.
     let mut local_batch = Shared::<[batch::Quad]>::new_slice(comptime![(TILE_SIZE * batch::quads(eval3d)) as usize]);
-    let mut load_gid =
-        Shared::new_slice(comptime![if bwd_info { TILE_SIZE } else { 1u32 }] as usize);
+    let peak = Shared::<[Atomic<u32>]>::new_slice(comptime![if bwd_info { TILE_SIZE } else { 1u32 }] as usize);
     let num_done_atomic = Shared::<[Atomic<u32>]>::new_slice(1usize);
     let max_useful_isect = Shared::<[Atomic<u32>]>::new_slice(1usize);
     let mut range = Shared::new_slice(2usize);
@@ -82,8 +83,11 @@ pub fn rasterize_kernel(
     let range_lo = workgroup_uniform_load(&range[0]);
     let range_hi = workgroup_uniform_load(&range[1]);
 
-    if comptime![bwd_info] && local_idx == 0u32 {
-        Atomic::store(&max_useful_isect[0], range_lo);
+    if comptime![bwd_info] {
+        if local_idx == 0u32 {
+            Atomic::store(&max_useful_isect[0], range_lo);
+        }
+        Atomic::store(&peak[local_idx as usize], 0u32);
     }
 
     let mut t_acc = 1.0f32;
@@ -114,9 +118,6 @@ pub fn rasterize_kernel(
         }
         if local_idx < remaining {
             batch::load(&mut local_batch, projected, local_idx, compact_gid, eval3d);
-            if comptime![bwd_info] {
-                load_gid[local_idx as usize] = global_from_compact_gid[compact_gid as usize];
-            }
         }
         sync_cube();
 
@@ -162,11 +163,9 @@ pub fn rasterize_kernel(
                 } else {
                     let vis = alpha_eff * t_acc;
                     if comptime![bwd_info] {
-                        let gid = load_gid[t as usize] as usize;
-                        visible[gid] = 1.0f32;
-                        let w_q = (clamp(vis, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32) as u32;
-                        if w_q > Atomic::load(&peak_weight_q[gid]) {
-                            Atomic::fetch_max(&peak_weight_q[gid], w_q);
+                        let w_q = (clamp(vis, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32) as u32 + 1u32;
+                        if w_q > Atomic::load(&peak[t as usize]) {
+                            Atomic::fetch_max(&peak[t as usize], w_q);
                         }
                         if comptime![track_entropy] {
                             if vis > 1.0e-7f32 {
@@ -191,6 +190,17 @@ pub fn rasterize_kernel(
         }
         if !was_done && done {
             Atomic::fetch_add(&num_done_atomic[0], 1u32);
+        }
+        if comptime![bwd_info] {
+            // Every thread looks after the splat that it loaded.
+            sync_cube();
+            let w_q = Atomic::load(&peak[local_idx as usize]);
+            if w_q > 0u32 {
+                let gid = global_from_compact_gid[compact_gid as usize] as usize;
+                visible[gid] = 1.0f32;
+                Atomic::fetch_max(&peak_weight_q[gid], w_q - 1u32);
+                Atomic::store(&peak[local_idx as usize], 0u32);
+            }
         }
         batch_start += TILE_SIZE;
     }
