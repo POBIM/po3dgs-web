@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useJobLog } from "../../lib/job-log";
 import { readCssVar } from "../../lib/theme";
-import { useT } from "../../lib/use-studio";
+import { useStudio, useT } from "../../lib/use-studio";
+import { activityOf, runningStep } from "./activity";
 import { fitRect } from "./format";
 import { syncPhotoCache, ThumbCanvas, useDecodedPhoto } from "./photo-cache";
 
@@ -122,14 +123,7 @@ export function FramesView({ follow, framePick, onPickFrame, onResumeFollow }: F
   const selectedMask = log.masks.get(selected);
   const maskTint = useMaskTint(selectedMask?.mask ?? null);
 
-  if (photos.length === 0) {
-    return (
-      <div className="process-waiting-box" role="status">
-        <span className="spinner" aria-hidden="true" />
-        <span>{t("proc.frames.waiting")}</span>
-      </div>
-    );
-  }
+  if (photos.length === 0) return <TakingPhotos />;
 
   const totalRows = photos.length;
   const startRow = Math.max(0, Math.floor(viewport.scrollTop / ROW_H) - OVERSCAN);
@@ -239,6 +233,50 @@ export function FramesView({ follow, framePick, onPickFrame, onResumeFollow }: F
       </div>
     </div>
   );
+}
+
+/** Before all photos are there: how many a video has given so far, and the newest of them. */
+function TakingPhotos() {
+  const t = useT();
+  const log = useJobLog();
+  const lifecycle = useStudio((s) => s.lifecycle);
+  const url = useObjectUrl(log.frame);
+  const running = runningStep(log.steps);
+  const taking = lifecycle === "sfm" && running?.step === "frames" ? running : null;
+  const share = taking && taking.total > 0 ? Math.min(1, taking.done / taking.total) : 0;
+  const activity = (lifecycle === "sfm" && activityOf(log, t)) || t("proc.frames.waiting");
+  return (
+    <div className="process-taking">
+      <div className="process-media-stage">
+        {url && <img className="process-taking-picture" src={url} alt={t("proc.frames.newest")} decoding="async" />}
+      </div>
+      <div className="process-taking-info">
+        <strong>{activity}</strong>
+        <div
+          className="process-progress-track"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(share * 100)}
+          aria-label={activity}
+        >
+          <div className="process-progress-fill" style={{ width: `${share * 100}%` }} />
+        </div>
+        {taking && <p>{t("proc.frames.taking")}</p>}
+      </div>
+    </div>
+  );
+}
+
+function useObjectUrl(blob: Blob | null): string | null {
+  const [shown, setShown] = useState<{ blob: Blob; url: string } | null>(null);
+  useEffect(() => {
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    setShown({ blob, url });
+    return () => URL.revokeObjectURL(url);
+  }, [blob]);
+  return blob && shown ? shown.url : null;
 }
 
 interface FrameRowProps {

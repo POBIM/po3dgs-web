@@ -2,6 +2,8 @@
 import type { ExtractRequest, ExtractResponse } from "./extract.worker";
 import { extractBySeeking } from "./seek";
 import type { Sampling } from "./select";
+import { reportTaking } from "./taking";
+import type { PipelineListener } from "../pipeline";
 import { workerName } from "../resources/names";
 
 export type { Sampling } from "./select";
@@ -21,6 +23,8 @@ export interface VideoExtractOptions {
   signal?: AbortSignal;
   /** Progress callback `(stage, 0..1)`. */
   onProgress?: (stage: string, progress: number) => void;
+  /** The step `frames` and its newest photos. */
+  onEvents?: PipelineListener;
   /** Tells, before the photos are taken, how many there will be. */
   onSampling?: (sampling: Sampling) => void;
 }
@@ -39,7 +43,7 @@ type Extracted = Omit<Extract<ExtractResponse, { type: "result" }>, "type">;
 /** Null when WebCodecs cannot take the file. */
 function extractInWorker(
   req: ExtractRequest,
-  onPhoto: (done: number, total: number) => void,
+  onPhoto: (done: number, total: number, picture: Blob) => void,
   { signal, onSampling }: VideoExtractOptions
 ): Promise<Extracted | null> {
   return new Promise((resolve, reject) => {
@@ -53,7 +57,7 @@ function extractInWorker(
     signal?.addEventListener("abort", abort, { once: true });
     worker.onerror = (err) => settle(() => reject(new Error(err.message || "The video worker stopped")));
     worker.onmessage = ({ data }: MessageEvent<ExtractResponse>) => {
-      if (data.type === "progress") onPhoto(data.photos, data.slots);
+      if (data.type === "progress") onPhoto(data.photos, data.slots, data.picture);
       else if (data.type === "sampling") onSampling?.(data.sampling);
       else if (data.type === "result") settle(() => resolve(data));
       else if (data.type === "unsupported") settle(() => resolve(null));
@@ -81,12 +85,16 @@ export async function extractSharpFramesFromVideo(
     candidates: Math.min(Math.max(Math.round(options.candidates ?? 10), 1), 50),
     jpegQuality: Math.min(Math.max(options.jpegQuality ?? 0.95, 0.5), 1),
   };
-  const onPhoto = (done: number, total: number) =>
+  const taking = reportTaking(options.onEvents);
+  const onPhoto = (done: number, total: number, picture: Blob) => {
     onProgress?.(`Taking photos from the video ${done}/${total}…`, done / total);
+    taking.taken(done, total, picture);
+  };
   onProgress?.("Reading the video…", 0);
 
   const { photos, durationSec, width, height, dropped } =
     (await extractInWorker(req, onPhoto, options)) ?? (await extractBySeeking(req, onPhoto, signal, options.onSampling));
+  taking.end();
   if (photos.length < 2) throw new Error("The video is too short to build a model from.");
   const files = photos.map(
     (photo, i) => new File([photo], `frame_${String(i + 1).padStart(4, "0")}.jpg`, { type: "image/jpeg" })

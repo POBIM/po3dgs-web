@@ -64,6 +64,13 @@ export type PipelineEvent =
   | { type: "photos"; photos: File[] }
   /** Sent at the start of a step, while it goes on, and once with `finished` at its end. */
   | { type: "step"; step: PipelineStep; done: number; total: number; finished: boolean }
+  /** The newest photo taken from a video, now and then: `photos` comes when all are taken. */
+  | { type: "frame"; picture: Blob }
+  /**
+   * How far something is loaded that a step waits for, in bytes, or in photos for `photos`: the model
+   * that finds people and sky, the one that matches photos, and the photos on their way to the training.
+   */
+  | { type: "loading"; what: "masks" | "matcher" | "photos"; done: number; total: number }
   /** What is left out of a photo: `removed` and `sky` are shares of it, `mask` is null when nothing is. */
   | { type: "mask"; photo: number; mask: Blob | null; removed: number; sky: number }
   /** `kept` features place the cameras; all `count` of them may become points at the end. */

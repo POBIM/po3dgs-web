@@ -66,7 +66,17 @@ class Bitmap {
     this.width = this.height = 0;
   }
 }
+class VideoDecoder {
+  state = "unconfigured";
+  configure() {
+    this.state = "configured";
+  }
+  close() {
+    this.state = "closed";
+  }
+}
 Object.assign(globalThis, {
+  VideoDecoder,
   GPUQueue,
   GPUBuffer,
   GPUTexture,
@@ -150,9 +160,26 @@ const reading = (patch: Partial<ThreadUsage> = {}): ThreadUsage => ({
   wasm: { trainer: 0, mapper: 0 },
   script: null,
   photos: 0,
+  video: false,
   ...patch,
 });
 const machine = { cores: 8, memory: 16 * 1024 ** 3, pressure: null };
+
+test("while a video is decoded nobody knows how busy the GPU is", () => {
+  assert.equal(usage.read().video, false);
+  const [front, back] = [new VideoDecoder(), new VideoDecoder()];
+  front.configure();
+  back.configure();
+  front.close();
+  assert.equal(usage.read().video, true);
+  back.close();
+  assert.equal(usage.read().video, false);
+
+  const page = new Thread(reading({}));
+  const video = new Thread(reading({ video: true }));
+  assert.equal(makeSample([page, video], [0, 1000], machine).gpu.busy, null);
+  assert.equal(makeSample([page], [0, 1000], machine).gpu.busy, 0);
+});
 
 test("overlapping work of two threads keeps the GPU busy once", () => {
   assert.equal(covered([[0, 10], [5, 15], [40, 60]], 2, 50), 13 + 10);

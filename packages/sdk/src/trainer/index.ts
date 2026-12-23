@@ -73,17 +73,17 @@ export interface PhotoPipelineOptions {
   onSampling?: (sampling: Sampling) => void;
 }
 
-type CaptureSettings<T> = Omit<T, "maxDim" | "roomBytes" | "signal" | "onProgress" | "onSampling">;
+type CaptureSettings<T> = Omit<T, "maxDim" | "roomBytes" | "signal" | "onProgress" | "onEvents" | "onSampling">;
 
 /** The least long edge of the pictures of a 360 degree capture: the cameras are placed with them too. */
 const CAPTURE_MIN_DIM = 1280;
 
 /** The options for taking the pictures, which is `share` of the whole, and those for all that follows. */
 async function inTwoParts(options: PhotoPipelineOptions, share: number) {
-  const { maxDim = DEFAULT_MAX_DIM, photoMemory = PHOTO_MEMORY, signal, onProgress, onSampling } = options;
+  const { maxDim = DEFAULT_MAX_DIM, photoMemory = PHOTO_MEMORY, signal, onProgress, onEvents, onSampling } = options;
   const roomBytes = pictureRoom(photoMemory, await borrowLink((link) => link.call("photoStorage", [])));
   return [
-    { maxDim: Math.max(CAPTURE_MIN_DIM, maxDim), roomBytes, signal, onSampling, onProgress: (stage: string, p: number) => onProgress?.(stage, p * share) },
+    { maxDim: Math.max(CAPTURE_MIN_DIM, maxDim), roomBytes, signal, onEvents, onSampling, onProgress: (stage: string, p: number) => onProgress?.(stage, p * share) },
     { ...options, onProgress: (stage: string, p: number) => onProgress?.(stage, share + p * (1 - share)) },
   ] as const;
 }
@@ -202,7 +202,10 @@ export class GaussianTrainer {
       config: trainConfig,
       photoMemory,
       signal,
-      onPhoto: (done, total) => onProgress?.(`Loading photo ${done}/${total}…`, 0.95 + (0.05 * done) / total),
+      onPhoto: (done, total) => {
+        onProgress?.(`Loading photo ${done}/${total}…`, 0.95 + (0.05 * done) / total);
+        onEvents?.([{ type: "loading", what: "photos", done, total }]);
+      },
     });
     onProgress?.("Ready to train", 1);
     return { trainer, sfm };
@@ -211,13 +214,14 @@ export class GaussianTrainer {
   /** A video to a trainer: takes sharp photos from the clip, then goes on as with photos. */
   static async createFromVideo(
     videoFile: File,
-    options: PhotoPipelineOptions & { video?: Omit<VideoExtractOptions, "signal" | "onProgress" | "onSampling"> } = {}
+    options: PhotoPipelineOptions & { video?: Omit<VideoExtractOptions, "signal" | "onProgress" | "onEvents" | "onSampling"> } = {}
   ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
-    const { video, signal, onProgress, onSampling } = options;
+    const { video, signal, onProgress, onEvents, onSampling } = options;
     const share = 0.06;
     const { files, dropped } = await extractSharpFramesFromVideo(videoFile, {
       ...video,
       signal,
+      onEvents,
       onSampling,
       onProgress: (stage, p) => onProgress?.(stage, p * share),
     });

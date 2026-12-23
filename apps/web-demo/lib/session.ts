@@ -12,6 +12,7 @@ import {
   downloadBytes,
   initWebGpu,
   mapOfSaved,
+  previewVideo,
   readSplats,
   recognizePhotos,
   recognizeVideo,
@@ -57,7 +58,8 @@ export interface StagedInput {
   files: File[];
   label: string;
   totalBytes: number;
-  thumbUrl: string | null;
+  /** Undefined while the picture is still made. */
+  thumbUrl: string | null | undefined;
 }
 
 /** Form values, kept as typed so that a half-typed number is not rewritten. */
@@ -136,6 +138,8 @@ const CLOUD_MS = 2000;
 const CLOUD_SHARE = 0.03;
 const SPEED_WINDOW_MS = 1000;
 const PHOTO = /\.(jpe?g|png|webp)$/i;
+/** What an Insta360 records, before its app has stitched it. */
+const INSTA360_RAW = /\.insv$/i;
 
 type ColmapFiles = Pick<SfmReconstruction, "camerasBin" | "imagesBin" | "points3dBin">;
 
@@ -433,6 +437,10 @@ class StudioSession {
   };
 
   stageVideo = async (file: File): Promise<void> => {
+    if (INSTA360_RAW.test(file.name)) {
+      this.stage(null, this.t("import.insta360_raw"));
+      return;
+    }
     await this.stageRead(async () => {
       const seen = await recognizeVideo(file);
       return {
@@ -442,9 +450,14 @@ class StudioSession {
         files: [file],
         label: file.name,
         totalBytes: file.size,
-        thumbUrl: null,
+        thumbUrl: undefined,
       };
     });
+    const isStaged = () => this.state.staged?.files[0] === file;
+    if (!isStaged()) return;
+    const picture = await previewVideo(file).catch(() => null);
+    // The camera may have been corrected in the meantime, or another file chosen.
+    if (isStaged()) this.set({ staged: { ...this.state.staged!, thumbUrl: picture && URL.createObjectURL(picture) } });
   };
 
   stageColmap = (files: File[]): void => {
@@ -463,7 +476,7 @@ class StudioSession {
 
   stageDropped = (files: File[]): void => {
     if (files.length === 0) return;
-    const video = files.find((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv|osv)$/i.test(f.name));
+    const video = files.find((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv|osv|insv)$/i.test(f.name));
     if (video) void this.stageVideo(video);
     else if (files.some((f) => /^(cameras|images|points3d)\.(bin|txt)$/i.test(f.name))) this.stageColmap(files);
     else void this.stagePhotos(files);
@@ -481,7 +494,7 @@ class StudioSession {
       await this.prepare(staged.label, "COLMAP load", async (signal) => {
         this.set({ source: "colmap" });
         this.log(`Parsing COLMAP folder (${staged.files.length} files)…`);
-        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal });
+        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal, onPhoto: this.photoLoaded });
       });
       return;
     }
@@ -532,6 +545,8 @@ class StudioSession {
     });
   };
 
+  private photoLoaded = (done: number, total: number): void => jobLog.add([{ type: "loading", what: "photos", done, total }]);
+
   /** Says how many photos a video gives, and why when they are fewer than the settings ask for. */
   private sampled({ durationSec, askedFps, fps, photos, limit }: Sampling): void {
     const seconds = Math.round(durationSec);
@@ -574,7 +589,7 @@ class StudioSession {
           training: [],
           refines: [],
         });
-        return GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal });
+        return GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal, onPhoto: this.photoLoaded });
       });
     } catch (err) {
       this.fail(this.t("error.open"), err);

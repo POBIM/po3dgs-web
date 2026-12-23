@@ -504,6 +504,12 @@
   max-width: 420px;
 }
 
+.process-stage-empty-box strong {
+  display: block;
+  margin-bottom: 4px;
+  color: #fff;
+}
+
 /* ==================== SPLIT LAYOUT (FRAMES & PAIRS) ==================== */
 
 .process-split {
@@ -767,6 +773,40 @@
 .process-info-grid dd.process-weak {
   color: var(--warn);
   font-weight: 600;
+}
+
+.process-taking {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+}
+
+.process-taking-picture {
+  position: absolute;
+  inset: 4px;
+  width: calc(100% - 8px);
+  height: calc(100% - 8px);
+  object-fit: contain;
+}
+
+.process-taking-info {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.process-taking-info p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
 }
 
 .process-waiting-box {

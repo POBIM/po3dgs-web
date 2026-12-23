@@ -39,7 +39,7 @@ export function ImportPage() {
       <input
         ref={video}
         type="file"
-        accept="video/*,.osv"
+        accept="video/*,.osv,.insv"
         hidden
         onChange={(e) => take(e.currentTarget, ([file]) => studio.stageVideo(file))}
       />
@@ -199,10 +199,14 @@ function StagedCard({ staged }: { staged: StagedInput }) {
   return (
     <div className="card staged-card">
       <div className="staged-top">
-        {staged.thumbUrl && (
-          <div className="staged-thumb">
-            {/* eslint-disable-next-line @next/next/no-img-element -- a local file, not a served image */}
-            <img src={staged.thumbUrl} alt="" />
+        {staged.thumbUrl !== null && (
+          <div className={`staged-thumb${staged.camera === "normal" ? "" : " staged-thumb-360"}`}>
+            {staged.thumbUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element -- a local file, not a served image
+              <img src={staged.thumbUrl} alt={t("import.staged.preview")} />
+            ) : (
+              <span className="small muted">{t("import.staged.preview_loading")}</span>
+            )}
           </div>
         )}
         <div className="staged-info">

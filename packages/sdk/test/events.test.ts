@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { beforeEach, mock, test } from "node:test";
 import type { PipelineEvent } from "../src/pipeline.ts";
 import { PipelineReporter, type PairSource } from "../src/sfm/events.ts";
+import { reportTaking } from "../src/video/taking.ts";
 
 let clock = 0;
 let sent: PipelineEvent[][] = [];
@@ -135,4 +136,28 @@ test("a map goes out at once, moved and not copied, after what came before it", 
   assert.ok(event.type === "map" && event.map === map);
   assert.deepEqual(moved[1], [map.photos, map.poses, map.fov, map.points, map.colors, map.k].map((a) => a.buffer));
   assert.equal(new Set(moved[1]).size, 6, "a buffer can move only once");
+});
+
+test("taking photos from a video is a step like the others, with a picture a second at most", () => {
+  const messages: PipelineEvent[][] = [];
+  let now = 0;
+  const taking = reportTaking((events) => messages.push(events), () => now);
+  const picture = (n: number) => new Blob([String(n)]);
+  const [a, b, c] = [picture(1), picture(2), picture(3)];
+  taking.taken(1, 40, a);
+  now = 600;
+  taking.taken(2, 40, b);
+  now = 1000;
+  taking.taken(3, 40, c);
+  taking.end();
+  const step = (done: number, total: number, finished = false) => ({ type: "step", step: "frames", done, total, finished });
+  assert.deepEqual(messages, [
+    [step(0, 0)],
+    [step(1, 40), { type: "frame", picture: a }],
+    [step(2, 40)],
+    [step(3, 40), { type: "frame", picture: c }],
+    [step(3, 40, true)],
+  ]);
+  assert.equal((messages[3][1] as { picture: Blob }).picture, c);
+  reportTaking(undefined).taken(1, 2, a);
 });

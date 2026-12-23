@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /** Finds people, vehicles, animals and the sky in photos, so that cameras and model leave them out. */
+import { workerName } from "../resources/names";
 import type { MaskedPhoto, MaskRequest, MaskResponse } from "./mask.worker";
 import { MaskUnsupportedError, type MaskTargets } from "./types";
 
@@ -41,7 +42,7 @@ export class MaskMaker {
   static create({ modelUrl, targets, wasmUrl, maxDim = 1920, signal, onProgress }: MaskOptions): Promise<MaskMaker> {
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
-      const worker = new Worker(new URL("./mask.worker.ts", import.meta.url), { type: "module" });
+      const worker = new Worker(new URL("./mask.worker.ts", import.meta.url), { type: "module", name: workerName("masks") });
       const maker = new MaskMaker(worker);
       const fail = (reason: unknown) => {
         maker.end(reason);

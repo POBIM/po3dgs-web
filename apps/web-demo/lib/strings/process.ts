@@ -42,6 +42,15 @@ export const processStrings = {
   "proc.step.completion": ["เติมจุด 3 มิติ", "Complete points"],
   "proc.step.export": ["ส่งออก", "Export"],
 
+  // What goes on where the strip does not tell
+  "proc.now.reading": ["กำลังอ่านไฟล์…", "Reading the file…"],
+  "proc.now.frames": ["กำลังดึงภาพจากวิดีโอ {0}/{1}", "Taking photos from the video {0}/{1}"],
+  "proc.now.masks": ["กำลังโหลดโมเดลหาคนและฟ้า {0}/{1} MB", "Loading the model that finds people and sky {0}/{1} MB"],
+  "proc.now.matcher": ["กำลังโหลดโมเดลจับคู่ภาพ {0}/{1} MB", "Loading the model that matches photos {0}/{1} MB"],
+  "proc.now.preparing": ["กำลังเตรียมรูปภาพ…", "Preparing the photos…"],
+  "proc.now.photos": ["กำลังส่งรูปเข้าตัวเทรน {0}/{1}", "Loading photos for training {0}/{1}"],
+  "proc.now.training": ["กำลังเตรียมเทรน…", "Preparing the training…"],
+
   // Pair pass names
   "proc.pass.coarse": ["หยาบ 2K", "coarse 2K"],
   "proc.pass.radius": ["รัศมี 2K", "radius 2K"],
@@ -49,6 +58,11 @@ export const processStrings = {
 
   // Frames view
   "proc.frames.waiting": ["กำลังรอรูปภาพ…", "Waiting for photos…"],
+  "proc.frames.taking": [
+    "แต่ละช่วงของวิดีโอจะเลือกภาพที่คมที่สุดหนึ่งภาพ ครบแล้วจะหาจุดเด่นในภาพและวางกล้องต่อ",
+    "The sharpest picture of each moment is kept. Once all are there, the cameras are placed.",
+  ],
+  "proc.frames.newest": ["ภาพล่าสุดที่ดึงได้", "Newest photo"],
   "proc.frames.count": ["{0} ภาพ · ถอด feature แล้ว {1}", "{0} images · {1} with features"],
   "proc.frames.stamped": ["ถอด feature แล้ว", "Features extracted"],
   "proc.frames.points": ["{0} จุด", "{0} points"],

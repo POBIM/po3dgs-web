@@ -35,7 +35,7 @@ export interface LensResult {
 
 export type LensResponse =
   | { type: "sampling"; sampling: Sampling }
-  | { type: "progress"; done: number; total: number }
+  | { type: "progress"; done: number; total: number; picture: Blob }
   | { type: "result"; result: LensResult }
   | { type: "error"; message: string; code?: CameraProblem };
 
@@ -98,7 +98,7 @@ async function takeMoments({ file, ...req }: LensRequest): Promise<LensResult> {
       const [front, back] = await Promise.all(picked.item.map(draw));
       made.push({ ...picked, item: [front, back] });
       waiting--;
-      post({ type: "progress", done: 2 * made.length, total: 2 * sampling.slots });
+      post({ type: "progress", done: 2 * made.length, total: 2 * sampling.slots, picture: front });
     });
     task.catch(() => undefined);
     writing = task;

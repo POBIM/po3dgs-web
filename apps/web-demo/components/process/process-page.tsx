@@ -1,9 +1,10 @@
 import { PIPELINE_STEPS, type PipelineStep } from "@po3dgs/web-sdk";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useJobLog, type StepTiming } from "../../lib/job-log";
-import { studio, type JobLifecycle } from "../../lib/session";
+import { studio, type JobLifecycle, type StudioState } from "../../lib/session";
 import { useStudio, useT } from "../../lib/use-studio";
 import { SceneView } from "../viewer3d/scene-view";
+import { activityOf } from "./activity";
 import { fmtSplatsCompact, formatDuration } from "./format";
 import { FramesView } from "./frames-view";
 import { PairsView } from "./pairs-view";
@@ -29,9 +30,10 @@ function stepLabelKey(step: PipelineStep) {
   return `proc.step.${step}` as const;
 }
 
-/** The steps of this job. Most jobs leave nothing out of their photos. */
-function stepsOf(steps: readonly StepTiming[]): readonly PipelineStep[] {
-  return steps.some((s) => s.step === "masks") ? PIPELINE_STEPS : PIPELINE_STEPS.filter((step) => step !== "masks");
+/** The steps of this job. Most jobs leave nothing out of their photos, and only videos have to be cut into photos. */
+function stepsOf(steps: readonly StepTiming[], source: StudioState["source"]): readonly PipelineStep[] {
+  const seen = (step: PipelineStep) => steps.some((s) => s.step === step);
+  return PIPELINE_STEPS.filter((step) => seen(step) || (step !== "masks" && (step !== "frames" || source === "video")));
 }
 
 /** Decide which view matches what the job is currently doing when Follow is on. */
@@ -136,6 +138,7 @@ function ActiveProcess() {
   const t = useT();
   const log = useJobLog();
   const lifecycle = useStudio((s) => s.lifecycle);
+  const source = useStudio((s) => s.source);
   const sfm = useStudio((s) => s.sfm);
   const model = useStudio((s) => s.model);
 
@@ -206,7 +209,7 @@ function ActiveProcess() {
   }, []);
 
   const showStepStrip =
-    (lifecycle === "sfm" || log.steps.length > 0) && (!hasTraining || activeTab !== "3d");
+    ((lifecycle === "sfm" && source !== "colmap") || log.steps.length > 0) && (!hasTraining || activeTab !== "3d");
 
   const lowCoverage =
     sfm !== null &&
@@ -336,6 +339,7 @@ function JobHeader({
   const log = useJobLog();
   const lifecycle = useStudio((s) => s.lifecycle);
   const scene = useStudio((s) => s.scene);
+  const source = useStudio((s) => s.source);
   const sfmPct = useStudio((s) => s.sfmPct);
   const sfm = useStudio((s) => s.sfm);
   const model = useStudio((s) => s.model);
@@ -359,7 +363,7 @@ function JobHeader({
         if (s.ended !== null) progressSum += 1;
         else if (s.total > 0) progressSum += Math.min(1, s.done / s.total);
       }
-      pct = Math.min(99, Math.round((progressSum / stepsOf(log.steps).length) * 100));
+      pct = Math.min(99, Math.round((progressSum / stepsOf(log.steps, source).length) * 100));
     }
   }
 
@@ -462,6 +466,8 @@ function JobHeader({
       });
     }
   } else {
+    const activity = lifecycle === "sfm" ? activityOf(log, t) : null;
+    if (activity) segments.push({ key: "now", node: <span className="process-telemetry-value">{activity}</span> });
     if (camerasPlaced > 0 || photosCount > 0) {
       segments.push({
         key: "cams",
@@ -599,6 +605,7 @@ function StepStrip() {
   const t = useT();
   const log = useJobLog();
   const lifecycle = useStudio((s) => s.lifecycle);
+  const source = useStudio((s) => s.source);
 
   const byStep = useMemo(() => {
     const map = new Map<PipelineStep, StepTiming>();
@@ -609,7 +616,7 @@ function StepStrip() {
 
   return (
     <div className="process-steps" role="list" aria-label={t("proc.log.steps")}>
-      {stepsOf(log.steps).map((step, idx) => {
+      {stepsOf(log.steps, source).map((step, idx) => {
         const timing = byStep.get(step);
         let status: "waiting" | "running" | "done" | "failed" = "waiting";
         let detail = "";
@@ -649,7 +656,9 @@ function StepStrip() {
 function Live3DStage({ onOpenFrame }: { onOpenFrame: (photo: number) => void }) {
   const t = useT();
   const log = useJobLog();
+  const lifecycle = useStudio((s) => s.lifecycle);
   const model = useStudio((s) => s.model);
+  const activity = lifecycle === "sfm" ? activityOf(log, t) : null;
 
   const latestTrain = log.training.at(-1) ?? null;
   const splatCount = model?.splats ?? latestTrain?.splats ?? log.splats?.count ?? null;
@@ -675,7 +684,10 @@ function Live3DStage({ onOpenFrame }: { onOpenFrame: (photo: number) => void }) 
 
       {!badge && (
         <div className="process-stage-empty">
-          <div className="process-stage-empty-box">{t("proc.live.waiting")}</div>
+          <div className="process-stage-empty-box">
+            {activity && <strong>{activity}</strong>}
+            {t("proc.live.waiting")}
+          </div>
         </div>
       )}
     </div>
@@ -686,6 +698,7 @@ function LogSidePanel({ onClose }: { onClose: () => void }) {
   const t = useT();
   const log = useJobLog();
   const lifecycle = useStudio((s) => s.lifecycle);
+  const source = useStudio((s) => s.source);
   const messages = useStudio((s) => s.log);
 
   const byStep = useMemo(() => {
@@ -713,7 +726,7 @@ function LogSidePanel({ onClose }: { onClose: () => void }) {
 
       {log.steps.length > 0 && (
         <div className="process-log-steps">
-          {stepsOf(log.steps).map((step) => {
+          {stepsOf(log.steps, source).map((step) => {
             const timing = byStep.get(step);
             let mark: "pending" | "active" | "done" | "failed" = "pending";
             let meta = t("proc.log.waiting");

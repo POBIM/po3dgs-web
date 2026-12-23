@@ -18,7 +18,8 @@ export interface ResourceSample {
   gpu: {
     /**
      * Share of the time since the last sample in which the GPU had work of this app waiting or
-     * running, 0 to 1. The GPU itself can be less busy, while the browser prepares that work.
+     * running, 0 to 1. The GPU itself can be less busy, while the browser prepares that work. Null
+     * while a video is decoded, because that work cannot be measured.
      */
     busy: number | null;
     /** Bytes in GPU buffers and textures the app holds. */
