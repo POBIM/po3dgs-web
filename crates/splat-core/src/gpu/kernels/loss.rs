@@ -6,6 +6,29 @@ use burn::cubecl::frontend::CompilationArg;
 use burn::cubecl::frontend::IndexMutExpand;
 use burn::cubecl::prelude::*;
 
+// The loss kernels keep what belongs together side by side in workgroup memory: a graphics
+// card takes as long to read one number there as two or four.
+type Pair<F> = Vector<F, Const<2>>;
+type Quad<F> = Vector<F, Const<4>>;
+
+#[cube]
+fn pair<F: Float>(a: F, b: F) -> Pair<F> {
+    let mut v = Pair::<F>::empty();
+    v.insert(0usize, a);
+    v.insert(1usize, b);
+    v
+}
+
+#[cube]
+fn quad<F: Float>(a: F, b: F, c: F, d: F) -> Quad<F> {
+    let mut v = Quad::<F>::empty();
+    v.insert(0usize, a);
+    v.insert(1usize, b);
+    v.insert(2usize, c);
+    v.insert(3usize, d);
+    v
+}
+
 /// 11-tap Gaussian weights at sigma = 1.5, normalised to sum to 1.
 /// Called from `comptime!` so it runs once per kernel build, baking each
 /// weight as an f32 literal into the generated kernel.
@@ -63,24 +86,31 @@ fn read_pred<F: Float>(pred: &Tensor<F>, c: u32, y: u32, x: u32, oob: bool, cn: 
     select(oob, F::cast_from(0.0_f32), v)
 }
 
-/// Sum of `value` over the 16x16 forward tile. A shared-memory tree
-/// rather than plane ops: WGSL only allows subgroup builtins in
-/// one-dimensional workgroups, and this kernel's is 2D.
+/// Turns the four numbers of each thread, at `buf[rank]`, into their sums over the 16x16
+/// forward tile, at `buf[0]` for thread 0. In shared memory rather than with plane ops: WGSL
+/// only allows subgroup builtins in one-dimensional workgroups, and this kernel's is 2D. First
+/// each row, then the rows: every further step would be one more wait for the slowest thread.
 #[cube]
-fn tile_sum<F: Float>(buf: &mut Shared<[F]>, value: F) -> F {
-    let tid = UNIT_POS_Y * BLOCK_X + UNIT_POS_X;
-    buf[tid as usize] = value;
+fn tile_sums<F: Float>(buf: &mut Shared<[Quad<F>]>) {
     sync_cube();
-    #[unroll]
-    for s in 0u32..8u32 {
-        let stride = 128u32 >> s;
-        if tid < stride {
-            let other = buf[(tid + stride) as usize];
-            buf[tid as usize] += other;
+    if UNIT_POS_X == 0u32 {
+        let row = UNIT_POS_Y * BLOCK_X;
+        let mut sum = buf[row as usize];
+        #[unroll]
+        for i in 1..BLOCK_X {
+            sum += buf[(row + i) as usize];
         }
-        sync_cube();
+        buf[row as usize] = sum;
     }
-    buf[0]
+    sync_cube();
+    if UNIT_POS == 0u32 {
+        let mut sum = buf[0];
+        #[unroll]
+        for i in 1..BLOCK_Y {
+            sum += buf[(i * BLOCK_X) as usize];
+        }
+        buf[0] = sum;
+    }
 }
 
 /// Number of forward tiles across the image; partial sums are laid out
@@ -132,7 +162,9 @@ fn read_gt<F: Float>(gt_packed: &Tensor<u32>, c: u32, y: u32, x: u32, oob: bool,
     (select(oob, zero, gt_c), select(oob, zero, gt_a))
 }
 
-/// Map a tile-local position offset by `halo` to global image coords.
+/// Map a tile-local position offset by `halo` to global image coords. Outside the image on any
+/// side they are `(0, 0)`: a read there must stay within its buffer, since what lies behind the
+/// end may be NaN, which a weight of 0 does not remove.
 #[cube]
 fn coords(
     tile_y0: u32,
@@ -145,11 +177,9 @@ fn coords(
 ) -> (u32, u32, bool) {
     let total_y = tile_y0 + local_y;
     let total_x = tile_x0 + local_x;
-    let oob_under = total_y < halo || total_x < halo;
+    let oob = total_y < halo || total_x < halo || total_y >= h + halo || total_x >= w + halo;
     let zero = u32::cast_from(0u32);
-    let gy = select(oob_under, zero, total_y - halo);
-    let gx = select(oob_under, zero, total_x - halo);
-    (gy, gx, oob_under || gy >= h || gx >= w)
+    (select(oob, zero, total_y - halo), select(oob, zero, total_x - halo), oob)
 }
 
 #[cube]
@@ -325,8 +355,12 @@ pub fn image_loss_forward_kernel<F: Float>(
     let in_bounds = pix_x < w && pix_y < h;
     let tile_id = CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X;
 
-    // One buffer for every sum: a browser may offer 16 KiB of workgroup memory.
-    let mut sums = Shared::<[F]>::new_slice((BLOCK_X * BLOCK_Y) as usize);
+    let thread_rank = UNIT_POS_Y * BLOCK_X + UNIT_POS_X;
+
+    // The blurred rows of a colour: x, x^2, y and y^2 here, xy in a buffer of its own. The sums
+    // of the tile are added up here as well, since a browser may offer no more than 16 KiB of
+    // workgroup memory.
+    let mut x_conv = Shared::<[Quad<F>]>::new_slice((SHARED_Y * BLOCK_X) as usize);
 
     // Detail row, only launched by a reduced forward with a detail weight.
     if detail_row > 0u32 {
@@ -335,10 +369,11 @@ pub fn image_loss_forward_kernel<F: Float>(
             if in_bounds {
                 v = detail_loss_at::<F>(pred, gt_packed, pix_y, pix_x, h, w, cn, mask);
             }
-            let total = tile_sum::<F>(&mut sums, v);
+            x_conv[thread_rank as usize] = Quad::<F>::new(v);
+            tile_sums::<F>(&mut x_conv);
             if UNIT_POS == 0u32 {
                 partials[(detail_row * num_tiles(h, w) + tile_id) as usize] =
-                    total * F::cast_from(detail_weight);
+                    x_conv[0].extract(0usize) * F::cast_from(detail_weight);
             }
             terminate!();
         }
@@ -363,10 +398,11 @@ pub fn image_loss_forward_kernel<F: Float>(
             }
         }
         if reduce {
-            let total = tile_sum::<F>(&mut sums, v);
+            x_conv[thread_rank as usize] = Quad::<F>::new(v);
+            tile_sums::<F>(&mut x_conv);
             if UNIT_POS == 0u32 {
                 partials[(3u32 * num_tiles(h, w) + tile_id) as usize] =
-                    total * F::cast_from(alpha_weight);
+                    x_conv[0].extract(0usize) * F::cast_from(alpha_weight);
             }
         } else if in_bounds {
             loss_map[((pix_y * w + pix_x) * cn + 3u32) as usize] = v;
@@ -374,18 +410,14 @@ pub fn image_loss_forward_kernel<F: Float>(
         terminate!();
     }
 
-    // Tile + halo of (pred, gt_eff_c) interleaved as 2 floats. cubecl's
-    // WGSL backend over-counts shared memory by 2x (it reports double the
-    // bytes actually declared in WGSL), so this kernel has to stay under
-    // ~half the real Apple Metal threadgroup budget. gt_a was previously
-    // carried here too; the mask=true path now re-reads it at the centre.
-    let mut s_tile = Shared::new_slice((SHARED_Y * SHARED_X * 2) as usize);
-    let mut x_conv = Shared::new_slice((SHARED_Y * BLOCK_X * 5) as usize);
+    // Tile + halo of (pred, gt_eff_c).
+    let mut s_tile = Shared::<[Pair<F>]>::new_slice((SHARED_Y * SHARED_X) as usize);
+    let mut xy_conv = Shared::<[F]>::new_slice((SHARED_Y * BLOCK_X) as usize);
 
-    let thread_rank = UNIT_POS_Y * BLOCK_X + UNIT_POS_X;
     let threads = BLOCK_X * BLOCK_Y;
     let tile_size = SHARED_Y * SHARED_X;
     let mut err = F::cast_from(0.0_f32);
+    let mut losses = Quad::<F>::new(F::cast_from(0.0_f32));
     // No barrier is needed between two colours: s_tile is last read before the second barrier,
     // and x_conv only written after the next load's one.
     for c in 0u32..3u32 {
@@ -415,16 +447,15 @@ pub fn image_loss_forward_kernel<F: Float>(
                 } else {
                     gt_c
                 };
-                let base = ((local_y * SHARED_X + local_x) * 2u32) as usize;
-                s_tile[base] = pv;
-                s_tile[base + 1] = gt_eff;
+                s_tile[tid as usize] = pair::<F>(pv, gt_eff);
             }
         }
         sync_cube();
 
         let centre = ((UNIT_POS_Y + HALO) * SHARED_X + (UNIT_POS_X + HALO)) as usize;
-        let p1 = s_tile[centre * 2];
-        let p2 = s_tile[centre * 2 + 1];
+        let own = s_tile[centre];
+        let p1 = own.extract(0usize);
+        let p2 = own.extract(1usize);
 
         // Horizontal 11-tap blur over (pred, gt_eff_c) -> 5 sums per pixel.
         let lx = UNIT_POS_X + HALO;
@@ -432,71 +463,52 @@ pub fn image_loss_forward_kernel<F: Float>(
         for pass in 0u32..2u32 {
             let ly = UNIT_POS_Y + pass * BLOCK_Y;
             if ly < SHARED_Y {
-                let mut sum_x = F::cast_from(0.0_f32);
-                let mut sum_x2 = F::cast_from(0.0_f32);
-                let mut sum_y = F::cast_from(0.0_f32);
-                let mut sum_y2 = F::cast_from(0.0_f32);
-                let mut sum_xy = F::cast_from(0.0_f32);
+                let row = ly * SHARED_X + lx;
+                // x, y and x^2, y^2 and xy.
+                let own = s_tile[row as usize];
+                let wc = Pair::<F>::new(gw::<F>(5u32));
+                let mut sums = own * wc;
+                let mut squares = own * own * wc;
+                let mut products = own.extract(0usize) * own.extract(1usize) * gw::<F>(5u32);
                 #[unroll]
                 for d in 1u32..6u32 {
-                    let w_d = gw::<F>(comptime![5u32 - d]);
-                    let il = (ly * SHARED_X + (lx - d)) as usize;
-                    let ir = (ly * SHARED_X + (lx + d)) as usize;
-                    let xl = s_tile[il * 2];
-                    let yl = s_tile[il * 2 + 1];
-                    let xr = s_tile[ir * 2];
-                    let yr = s_tile[ir * 2 + 1];
-                    sum_x += (xl + xr) * w_d;
-                    sum_x2 += (xl * xl + xr * xr) * w_d;
-                    sum_y += (yl + yr) * w_d;
-                    sum_y2 += (yl * yl + yr * yr) * w_d;
-                    sum_xy += (xl * yl + xr * yr) * w_d;
+                    let w_d = Pair::<F>::new(gw::<F>(comptime![5u32 - d]));
+                    let left = s_tile[(row - d) as usize];
+                    let right = s_tile[(row + d) as usize];
+                    sums += (left + right) * w_d;
+                    squares += (left * left + right * right) * w_d;
+                    products += (left.extract(0usize) * left.extract(1usize)
+                        + right.extract(0usize) * right.extract(1usize))
+                        * gw::<F>(comptime![5u32 - d]);
                 }
-                let ic = (ly * SHARED_X + lx) as usize;
-                let xc = s_tile[ic * 2];
-                let yc = s_tile[ic * 2 + 1];
-                let wc = gw::<F>(5u32);
-                sum_x += xc * wc;
-                sum_x2 += xc * xc * wc;
-                sum_y += yc * wc;
-                sum_y2 += yc * yc * wc;
-                sum_xy += xc * yc * wc;
-                let base = ((ly * BLOCK_X + UNIT_POS_X) * 5) as usize;
-                x_conv[base] = sum_x;
-                x_conv[base + 1] = sum_x2;
-                x_conv[base + 2] = sum_y;
-                x_conv[base + 3] = sum_y2;
-                x_conv[base + 4] = sum_xy;
+                let at = (ly * BLOCK_X + UNIT_POS_X) as usize;
+                x_conv[at] = quad::<F>(
+                    sums.extract(0usize),
+                    squares.extract(0usize),
+                    sums.extract(1usize),
+                    squares.extract(1usize),
+                );
+                xy_conv[at] = products;
             }
         }
         sync_cube();
 
         // Vertical 11-tap blur, then derive SSIM and emit L1 + SSIM loss.
-        let ly = UNIT_POS_Y + HALO;
-        let lx = UNIT_POS_X;
-        let mut out0 = F::cast_from(0.0_f32);
-        let mut out1 = F::cast_from(0.0_f32);
-        let mut out2 = F::cast_from(0.0_f32);
-        let mut out3 = F::cast_from(0.0_f32);
-        let mut out4 = F::cast_from(0.0_f32);
+        let at = (UNIT_POS_Y + HALO) * BLOCK_X + UNIT_POS_X;
+        let mut out = x_conv[at as usize] * Quad::<F>::new(gw::<F>(5u32));
+        let mut out4 = xy_conv[at as usize] * gw::<F>(5u32);
         #[unroll]
         for d in 1u32..6u32 {
             let w_d = gw::<F>(comptime![5u32 - d]);
-            let bt = (((ly - d) * BLOCK_X + lx) * 5) as usize;
-            let bb = (((ly + d) * BLOCK_X + lx) * 5) as usize;
-            out0 += (x_conv[bt] + x_conv[bb]) * w_d;
-            out1 += (x_conv[bt + 1] + x_conv[bb + 1]) * w_d;
-            out2 += (x_conv[bt + 2] + x_conv[bb + 2]) * w_d;
-            out3 += (x_conv[bt + 3] + x_conv[bb + 3]) * w_d;
-            out4 += (x_conv[bt + 4] + x_conv[bb + 4]) * w_d;
+            let above = (at - d * BLOCK_X) as usize;
+            let below = (at + d * BLOCK_X) as usize;
+            out += (x_conv[above] + x_conv[below]) * Quad::<F>::new(w_d);
+            out4 += (xy_conv[above] + xy_conv[below]) * w_d;
         }
-        let bc = ((ly * BLOCK_X + lx) * 5) as usize;
-        let wc = gw::<F>(5u32);
-        out0 += x_conv[bc] * wc;
-        out1 += x_conv[bc + 1] * wc;
-        out2 += x_conv[bc + 2] * wc;
-        out3 += x_conv[bc + 3] * wc;
-        out4 += x_conv[bc + 4] * wc;
+        let out0 = out.extract(0usize);
+        let out1 = out.extract(1usize);
+        let out2 = out.extract(2usize);
+        let out3 = out.extract(3usize);
 
         let mut loss_out = F::cast_from(0.0_f32);
         if in_bounds {
@@ -578,14 +590,23 @@ pub fn image_loss_forward_kernel<F: Float>(
             loss_out = loss_v;
         }
         if reduce {
-            // Weighted per-tile sum; the host adds up the tiles. Keeps the
-            // per-pixel map off memory entirely.
-            let total = tile_sum::<F>(&mut sums, loss_out);
-            if UNIT_POS == 0u32 {
-                partials[(c * num_tiles(h, w) + tile_id) as usize] = total * F::cast_from(rgb_weight);
-            }
+            losses = quad::<F>(losses.extract(1usize), losses.extract(2usize), loss_out, losses.extract(3usize));
         } else if in_bounds {
             loss_map[((pix_y * w + pix_x) * cn + c) as usize] = loss_out;
+        }
+    }
+    if reduce {
+        // Weighted per-tile sums; the host adds up the tiles. Keeps the
+        // per-pixel map off memory entirely.
+        // The last colour's rows are read until here.
+        sync_cube();
+        x_conv[thread_rank as usize] = losses;
+        tile_sums::<F>(&mut x_conv);
+        if UNIT_POS == 0u32 {
+            let sums = x_conv[0] * Quad::<F>::new(F::cast_from(rgb_weight));
+            partials[tile_id as usize] = sums.extract(0usize);
+            partials[(num_tiles(h, w) + tile_id) as usize] = sums.extract(1usize);
+            partials[(2u32 * num_tiles(h, w) + tile_id) as usize] = sums.extract(2usize);
         }
     }
     if growth {
@@ -1329,8 +1350,10 @@ pub fn image_loss_backward_stash_kernel<F: Float>(
         terminate!();
     }
 
-    let mut s_part = Shared::new_slice((SHARED_Y * SHARED_X * 3) as usize);
-    let mut x_conv = Shared::new_slice((SHARED_Y * BLOCK_X * 3) as usize);
+    // Fours for both would need 17 KiB, and a browser may offer 16.
+    let mut s_part = Shared::<[Quad<F>]>::new_slice((SHARED_Y * SHARED_X) as usize);
+    let mut x_conv = Shared::<[Pair<F>]>::new_slice((SHARED_Y * BLOCK_X) as usize);
+    let mut x_conv2 = Shared::<[F]>::new_slice((SHARED_Y * BLOCK_X) as usize);
     let thread_rank = UNIT_POS_Y * BLOCK_X + UNIT_POS_X;
     let threads = BLOCK_X * BLOCK_Y;
     let tile_size = SHARED_Y * SHARED_X;
@@ -1361,11 +1384,11 @@ pub fn image_loss_backward_stash_kernel<F: Float>(
             let mut tile_active = F::cast_from(0.0_f32);
             let group_active = plane_max(active);
             if UNIT_POS_PLANE == 0 {
-                s_part[PLANE_POS as usize] = group_active;
+                s_part[PLANE_POS as usize] = Quad::<F>::new(group_active);
             }
             sync_cube();
             for group in 0u32..threads / PLANE_DIM {
-                tile_active = F::max(tile_active, s_part[group as usize]);
+                tile_active = F::max(tile_active, s_part[group as usize].extract(0usize));
             }
             let active_thresh = if window_mask {
                 F::cast_from(0.4_f32)
@@ -1395,65 +1418,49 @@ pub fn image_loss_backward_stash_kernel<F: Float>(
                 F::cast_from(0.0_f32),
                 chain_at::<F>(dl_dpartials, c, gy, gx, h, w, F::cast_from(rgb_weight)),
             );
-            let base = ((local_y * SHARED_X + local_x) * 3u32) as usize;
             let at = stash_offset + c * 3u32 * plane + p;
-            s_part[base] = stash[at as usize] * chain;
-            s_part[base + 1] = stash[(at + plane) as usize] * chain;
-            s_part[base + 2] = stash[(at + 2u32 * plane) as usize] * chain;
+            s_part[tid as usize] = quad::<F>(
+                stash[at as usize] * chain,
+                stash[(at + plane) as usize] * chain,
+                stash[(at + 2u32 * plane) as usize] * chain,
+                F::cast_from(0.0_f32),
+            );
         }
     }
     sync_cube();
 
-    let lx_b = UNIT_POS_X + HALO;
     #[unroll]
     for pass in 0u32..2u32 {
         let ly_b = UNIT_POS_Y + pass * BLOCK_Y;
         if ly_b < SHARED_Y {
-            let mut a0 = F::cast_from(0.0_f32);
-            let mut a1 = F::cast_from(0.0_f32);
-            let mut a2 = F::cast_from(0.0_f32);
+            let row = ly_b * SHARED_X + UNIT_POS_X + HALO;
+            let mut sums = s_part[row as usize] * Quad::<F>::new(gw::<F>(5u32));
             #[unroll]
             for d in 1u32..6u32 {
-                let w_d = gw::<F>(comptime![5u32 - d]);
-                let il = ((ly_b * SHARED_X + (lx_b - d)) * 3u32) as usize;
-                let ir = ((ly_b * SHARED_X + (lx_b + d)) * 3u32) as usize;
-                a0 += (s_part[il] + s_part[ir]) * w_d;
-                a1 += (s_part[il + 1] + s_part[ir + 1]) * w_d;
-                a2 += (s_part[il + 2] + s_part[ir + 2]) * w_d;
+                sums += (s_part[(row - d) as usize] + s_part[(row + d) as usize])
+                    * Quad::<F>::new(gw::<F>(comptime![5u32 - d]));
             }
-            let ic = ((ly_b * SHARED_X + lx_b) * 3u32) as usize;
-            let wc = gw::<F>(5u32);
-            a0 += s_part[ic] * wc;
-            a1 += s_part[ic + 1] * wc;
-            a2 += s_part[ic + 2] * wc;
-            let base = ((ly_b * BLOCK_X + UNIT_POS_X) * 3u32) as usize;
-            x_conv[base] = a0;
-            x_conv[base + 1] = a1;
-            x_conv[base + 2] = a2;
+            let at = (ly_b * BLOCK_X + UNIT_POS_X) as usize;
+            x_conv[at] = pair::<F>(sums.extract(0usize), sums.extract(1usize));
+            x_conv2[at] = sums.extract(2usize);
         }
     }
     sync_cube();
 
     if pix_x < w && pix_y < h {
-        let ly = UNIT_POS_Y + HALO;
-        let lx = UNIT_POS_X;
-        let mut s0 = F::cast_from(0.0_f32);
-        let mut s1 = F::cast_from(0.0_f32);
-        let mut s2 = F::cast_from(0.0_f32);
+        let at = (UNIT_POS_Y + HALO) * BLOCK_X + UNIT_POS_X;
+        let mut sums = x_conv[at as usize] * Pair::<F>::new(gw::<F>(5u32));
+        let mut s2 = x_conv2[at as usize] * gw::<F>(5u32);
         #[unroll]
         for d in 1u32..6u32 {
             let w_d = gw::<F>(comptime![5u32 - d]);
-            let bt = (((ly - d) * BLOCK_X + lx) * 3u32) as usize;
-            let bb = (((ly + d) * BLOCK_X + lx) * 3u32) as usize;
-            s0 += (x_conv[bt] + x_conv[bb]) * w_d;
-            s1 += (x_conv[bt + 1] + x_conv[bb + 1]) * w_d;
-            s2 += (x_conv[bt + 2] + x_conv[bb + 2]) * w_d;
+            let above = (at - d * BLOCK_X) as usize;
+            let below = (at + d * BLOCK_X) as usize;
+            sums += (x_conv[above] + x_conv[below]) * Pair::<F>::new(w_d);
+            s2 += (x_conv2[above] + x_conv2[below]) * w_d;
         }
-        let bc = ((ly * BLOCK_X + lx) * 3u32) as usize;
-        let wc = gw::<F>(5u32);
-        s0 += x_conv[bc] * wc;
-        s1 += x_conv[bc + 1] * wc;
-        s2 += x_conv[bc + 2] * wc;
+        let s0 = sums.extract(0usize);
+        let s1 = sums.extract(1usize);
 
         let bg_c = if composite {
             if c == 0u32 {

@@ -17,7 +17,22 @@ const flags = new Set(process.argv.slice(2));
 const PACKAGES = [
   { name: "splat-wasm", out: "packages/sdk/pkg", crates: ["splat-core", "splat-wasm"] },
   { name: "pomap-wasm", out: "packages/sdk/pkg-pomap", crates: ["pomap-core", "pomap-wasm"] },
+  { name: "pomap-wasm", out: "packages/sdk/pkg-pomap-threads", crates: ["pomap-core", "pomap-wasm"], threads: true },
 ];
+
+/** Most memory of the build with threads: what 32 bits reach. The browser only reserves it. */
+const MAX_MEMORY = 2 ** 32;
+
+/** For memory that workers share. The standard library has to be built for it as well, for which Cargo asks a nightly Rust or this switch. */
+function threadSettings() {
+  const link = ["--shared-memory", `--max-memory=${MAX_MEMORY}`, "--import-memory", ...["__wasm_init_tls", "__tls_size", "__tls_align", "__tls_base"].map((name) => `--export=${name}`)];
+  const flags = ["--cfg", 'getrandom_backend="wasm_js"', "-C", "target-feature=+simd128,+atomics,+bulk-memory", ...link.flatMap((arg) => ["-C", `link-arg=${arg}`])];
+  return {
+    args: ["--", "-Z", "build-std=panic_abort,std"],
+    // Its own folder, or Cargo would build everything again whenever the flags change.
+    env: { CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f"), RUSTC_BOOTSTRAP: "1", CARGO_TARGET_DIR: join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "threads") },
+  };
+}
 
 /** Every file that can change the output, in a fixed order. Tests and examples cannot. */
 function* sources(path) {
@@ -64,28 +79,33 @@ function withoutNames(module) {
 
 const dev = flags.has("--dev");
 if (flags.has("--key")) {
-  console.log(PACKAGES.map((p) => keyOf(p.crates, dev)).join("-"));
+  console.log([...new Set(PACKAGES.map((p) => keyOf(p.crates, dev)))].join("-"));
   process.exit(0);
 }
 
-for (const { name, out, crates } of PACKAGES) {
+for (const { name, out, crates, threads } of PACKAGES) {
   const key = keyOf(crates, dev);
   const stamp = join(root, out, ".source-key");
   if (!flags.has("--force") && existsSync(stamp) && readFileSync(stamp, "utf8") === key) {
-    console.log(`${name}: up to date`);
+    console.log(`${out}: up to date`);
     continue;
   }
   const start = performance.now();
   const args = ["build", `crates/${name}`, "--target", "web", "--out-dir", `../../${out}`];
-  const result = spawnSync("wasm-pack", [...args, ...(dev ? ["--dev"] : ["--release", "--no-opt"])], {
+  const extra = threads ? threadSettings() : { args: [], env: {} };
+  const result = spawnSync("wasm-pack", [...args, ...(dev ? ["--dev"] : ["--release", "--no-opt"]), ...extra.args], {
     cwd: root,
+    env: { ...process.env, ...extra.env },
     stdio: "inherit",
   });
   if (result.error?.code === "ENOENT") {
     console.error("wasm-pack is missing. Install it with: cargo install wasm-pack");
     process.exit(1);
   }
-  if (result.status !== 0) process.exit(result.status ?? 1);
+  if (result.status !== 0) {
+    if (threads) console.error("The build with threads needs the source of the standard library: rustup component add rust-src");
+    process.exit(result.status ?? 1);
+  }
   if (!dev) {
     const path = join(root, out, `${name.replace("-", "_")}_bg.wasm`);
     writeFileSync(path, withoutNames(readFileSync(path)));
@@ -94,5 +114,5 @@ for (const { name, out, crates } of PACKAGES) {
   writeFileSync(join(root, out, "licenses.json"), JSON.stringify(crateLicenses(root, name)));
   // wasm-pack empties the folder, so the stamp only exists after a build that succeeded.
   writeFileSync(stamp, key);
-  console.log(`${name}: built in ${((performance.now() - start) / 1000).toFixed(0)} s`);
+  console.log(`${out}: built in ${((performance.now() - start) / 1000).toFixed(0)} s`);
 }

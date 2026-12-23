@@ -74,14 +74,18 @@ function startMapper(setup: SfmSetup, { signal, onProgress, onEvents }: SfmOptio
   const output = new Promise<SfmOutput>((resolve, reject) => {
     signal?.throwIfAborted();
     const worker = new Worker(new URL("./sfm.worker.ts", import.meta.url), { type: "module", name: workerName("mapper") });
+    // While the worker waits for a thread it cannot tell that the thread has failed.
+    const alarm = new BroadcastChannel(setup.alarm);
     const settle = (act: () => void) => {
       signal?.removeEventListener("abort", abort);
+      alarm.close();
       worker.terminate();
       act();
     };
     const abort = () => settle(() => reject(signal?.reason));
     signal?.addEventListener("abort", abort, { once: true });
     worker.onerror = (err) => settle(() => reject(new Error(err.message || "The camera worker stopped")));
+    alarm.onmessage = ({ data }: MessageEvent<string>) => settle(() => reject(new Error(data)));
     worker.onmessage = ({ data }: MessageEvent<SfmResponse>) => {
       if (data.type === "progress") {
         if (begun) onProgress?.(data.stage, data.progress);
@@ -148,6 +152,7 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
       lomaModelUrl: options.lomaModelUrl,
       denseFeatures: options.denseFeatures ?? 16384,
       events: options.onEvents !== undefined,
+      alarm: `po3dgs-mapper-${Math.random().toString(36).slice(2)}`,
     },
     options
   );

@@ -3,6 +3,7 @@
 //! Resamples a SIMPLE_RADIAL photo to the ideal pinhole image the desktop trains on.
 use crate::scene::Sensor;
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 
 /// `rgba` (row-major, 8 bits a channel) of `sensor`'s size without its radial distortion. The
 /// camera of the result is [`Sensor::without_distortion`]. Pixels whose source lies outside the
@@ -17,7 +18,7 @@ pub fn rgba(sensor: &Sensor, rgba: &[u8]) -> Result<Vec<u8>> {
         return Ok(rgba.to_vec());
     }
     let mut out = vec![0u8; rgba.len()];
-    for (row, line) in out.chunks_exact_mut(w * 4).enumerate() {
+    out.par_chunks_exact_mut(w * 4).enumerate().for_each(|(row, line)| {
         for (column, pixel) in line.chunks_exact_mut(4).enumerate() {
             let nx = (column as f64 + 0.5 - cx) / f;
             let ny = (row as f64 + 0.5 - cy) / f;
@@ -30,7 +31,7 @@ pub fn rgba(sensor: &Sensor, rgba: &[u8]) -> Result<Vec<u8>> {
                 sample(rgba, w, h, u - 0.5, v - 0.5, pixel);
             }
         }
-    }
+    });
     Ok(out)
 }
 

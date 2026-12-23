@@ -22,6 +22,7 @@ use burn::cubecl;
 use burn::cubecl::cube;
 use burn::cubecl::prelude::*;
 
+use crate::rendering::kernels::batch::entry_id;
 use crate::rendering::kernels::helpers::{
     ALPHA_CUTOFF_BAND, ALPHA_CUTOFF_MID, TILE_WIDTH, alpha_cutoff_weight,
     alpha_cutoff_weight_deriv,
@@ -150,6 +151,7 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
     #[comptime] eval3d: bool,
     #[comptime] lens: [u32; 9],
     #[comptime] sub_stride: u32,
+    #[comptime] tagged: bool,
 ) {
     let (tile_id, tile_origin_x, tile_origin_y) = tile_origin(u.tile_bw);
     let tile_x = tile_id % u.tile_bw;
@@ -210,6 +212,7 @@ pub fn rasterize_backwards_kernel<A: AtomicAddF32>(
             range_lo,
             num_splats_in_tile,
             batch_idx,
+            tagged,
         );
         let ray_splat = if comptime![eval3d] { read_ray_splat(projected, compact_gid) } else { RaySplat::zero() };
         let grad = accumulate_grads_for_batch(
@@ -355,13 +358,14 @@ fn load_splat_for_batch(
     range_lo: u32,
     num_splats_in_tile: u32,
     batch_idx: u32,
+    #[comptime] tagged: bool,
 ) -> (u32, Splat, bool) {
     let splat_offset = batch_idx * SPLAT_BATCH + UNIT_POS;
     let mut compact_gid = 0u32;
     let mut splat = Splat::zero();
     let mut splat_active = false;
     if splat_offset < num_splats_in_tile {
-        compact_gid = compact_gid_from_isect[(range_lo + splat_offset) as usize];
+        compact_gid = entry_id(compact_gid_from_isect[(range_lo + splat_offset) as usize], tagged);
         splat = read_projected_splat(projected, compact_gid);
         splat_active = true;
     }

@@ -36,42 +36,97 @@ export interface Dense {
   batch?: number;
   /** Stores the outputs in sets of this many groups: first all pixels of the first set, and so on. */
   set?: number;
-  rows?: number;
 }
 
+/** What one invocation makes of a matrix product. */
+export interface Tile {
+  /** 8 or 16. */
+  rows: number;
+  /** Groups of four columns, where the product has an even number of them. */
+  columns: number;
+  /** Sums up in 32 bits. */
+  wide: boolean;
+}
+
+/**
+ * A product spends its time on reading, and a larger tile makes more of each number read. NVIDIA has
+ * the registers for the largest one and computes with 32 bits as fast as with 16; Apple has neither.
+ */
+export const tileFor = (vendor: string | undefined): Tile =>
+  vendor === "nvidia" ? { rows: 16, columns: 2, wide: true } : { rows: 8, columns: 2, wide: false };
+
+/** Invocations of a workgroup along the columns and the rows, for `outputs` groups of columns. */
+const PRODUCT = 32;
+const columnsOf = (outputs: number, tile: Tile) => (outputs % tile.columns ? 1 : tile.columns);
+const across = (outputs: number, tile: Tile) => Math.min(outputs / columnsOf(outputs, tile), 8);
+/** Workgroups along the columns and the rows of a product. */
+export const productGroups = (outputs: number, count: number, tile: Tile): [number, number] => [
+  outputs / columnsOf(outputs, tile) / across(outputs, tile),
+  count / tile.rows / (PRODUCT / across(outputs, tile)),
+];
+
+/**
+ * Numbers of a tile: the two halves of 128 bits as four of them each, as one read of 128 bits costs
+ * as much as one of 64; and `add`, s + m v. Chrome on Windows only joins a product and a sum where the shader says `fma`.
+ */
+export const numbers = ({ wide }: Tile) => `alias V = ${wide ? "vec4f" : VEC}; alias M = ${wide ? "mat4x4f" : MAT};
+${wide
+  ? `fn low(v: vec4u) -> V { return V(unpack2x16float(v.x), unpack2x16float(v.y)); }
+fn high(v: vec4u) -> V { return V(unpack2x16float(v.z), unpack2x16float(v.w)); }`
+  : `fn low(v: vec4u) -> V { return bitcast<V>(v.xy); }
+fn high(v: vec4u) -> V { return bitcast<V>(v.zw); }`}
+fn add(s: V, m: M, v: V) -> V { return fma(m[3], V(v.w), fma(m[2], V(v.z), fma(m[1], V(v.y), fma(m[0], V(v.x), s)))); }`;
+
 /** y = relu((a W + b W' + bias + add) * scale): 1x1 convolutions and matrix products. */
-export function dense({ count, inputs, outputs, bias, relu, add, scale = 1, batch = 1, set, rows = ROWS }: Dense): string {
+export function dense({ count, inputs, outputs, bias, relu, add, scale = 1, batch = 1, set }: Dense, tile: Tile): string {
+  const { rows, wide } = tile;
   const pixels = padded(count);
+  const columns = columnsOf(outputs, tile);
   const extra = inputs.length * 2 + 1;
-  const wide = Math.min(outputs, 8);
-  const result = (r: number) => {
-    let v = `s${r}`;
-    if (add) v += ` + r[at + ${r * outputs}u]`;
-    if (scale !== 1) v = `(${v}) * ${scale}h`;
-    return relu ? `max(${v}, ${VEC}())` : v;
+  const x = across(outputs, tile);
+  const each = (line: (r: number, c: number) => string) => lines(rows * columns, (k) => line(Math.floor(k / columns), k % columns), " ");
+  const result = (r: number, c: number) => {
+    let v = `s${r}_${c}`;
+    if (add) v += ` + V(r[at + ${r * outputs + c}u])`;
+    if (scale !== 1) v = `(${v}) * ${scale}`;
+    if (relu) v = `max(${v}, V())`;
+    return wide ? `${VEC}(${v})` : v;
   };
+  const product = (k: number, i: number) => `{
+    let first = (id.z * ${pixels}u + row) * ${k / 2}u; let block = (id.z * ${outputs}u + col) * ${2 * k}u;
+    for (var i = 0u; i < ${k / 2}u; i++) {
+      let m = block + i * 4u; let at = first + i;
+      ${lines(columns, (c) => `let m${c} = ${matrix(i, 2 * c * k)}; let n${c} = ${matrix(i, 2 * c * k + 2)};`, " ")}
+      ${lines(rows, (r) => `{ let v = a${i}[at + ${(r * k) / 2}u]; let v0 = low(v); let v1 = high(v); ${lines(columns, (c) => `s${r}_${c} = add(add(s${r}_${c}, m${c}, v0), n${c}, v1);`, " ")} }`)}
+    }
+  }`;
+  const matrix = (i: number, at: number) => `M(low(w${i}[m + ${at}u]), high(w${i}[m + ${at}u]), low(w${i}[m + ${at + 1}u]), high(w${i}[m + ${at + 1}u]))`;
+  /** An input with an odd number of groups: four numbers at a time. */
+  const odd = (k: number, i: number) => `{
+    let first = (id.z * ${pixels}u + row) * ${k}u; let block = (id.z * ${outputs}u + col) * ${k}u;
+    for (var i = 0u; i < ${k}u; i++) {
+      let at = first + i;
+      ${lines(columns, (c) => `let h${c} = w${i}[block + ${c * k}u + i]; let m${c} = M(V(h${c}[0]), V(h${c}[1]), V(h${c}[2]), V(h${c}[3]));`, " ")}
+      ${lines(rows, (r) => `{ let v = V(a${i}[at + ${r * k}u]); ${lines(columns, (c) => `s${r}_${c} = add(s${r}_${c}, m${c}, v);`, " ")} }`)}
+    }
+  }`;
+  const place = (c: number) => (set ? `(((col + ${c}u) / ${set}u) * ${pixels}u + row) * ${set}u + (col + ${c}u) % ${set}u` : `at + ${c}u`);
   return `enable f16;
-${inputs.map((k, i) => `${storage(2 * i, `w${i}`, MAT, batch * outputs * k)} ${storage(2 * i + 1, `a${i}`, VEC, batch * pixels * k)}`).join("\n")}
+${numbers(tile)}
+${inputs.map((k, i) => `${k % 2 ? storage(2 * i, `w${i}`, MAT, batch * outputs * k) : storage(2 * i, `w${i}`, "vec4u", batch * outputs * k * 2)}
+${k % 2 ? storage(2 * i + 1, `a${i}`, VEC, batch * pixels * k) : storage(2 * i + 1, `a${i}`, "vec4u", (batch * pixels * k) / 2)}`).join("\n")}
 ${storage(2 * inputs.length, "y", VEC, batch * pixels * outputs, "read_write")}
 ${bias ? storage(extra, "b", VEC, outputs) : ""}
 ${add ? storage(extra + (bias ? 1 : 0), "r", VEC, pixels * outputs) : ""}
-@compute @workgroup_size(${wide}, ${64 / wide}) fn main(@builtin(global_invocation_id) id: vec3u) {
-  let row = id.y * ${rows}u;
-  if (row >= ${pixels}u || id.x >= ${outputs}u) { return; }
-  ${lines(rows, (r) => `var s${r} = ${bias ? "b[id.x]" : `${VEC}()`};`, " ")}
-  ${inputs
-    .map(
-      (k, i) => `{
-    let first = (id.z * ${pixels}u + row) * ${k}u; let block = (id.z * ${outputs}u + id.x) * ${k}u;
-    for (var i = 0u; i < ${k}u; i++) {
-      let m = w${i}[block + i]; let at = first + i;
-      ${lines(rows, (r) => `s${r} += m * a${i}[at + ${r * k}u];`, " ")}
-    }
-  }`
-    )
-    .join("\n  ")}
-  let at = ${set ? `((id.x / ${set}u) * ${pixels}u + row) * ${set}u + id.x % ${set}u` : `(id.z * ${pixels}u + row) * ${outputs}u + id.x`};
-  ${lines(rows, (r) => `y[at + ${r * (set ?? outputs)}u] = ${result(r)};`, " ")}
+@compute @workgroup_size(${x}, ${PRODUCT / x}) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let row = id.y * ${rows}u; let col = id.x * ${columns}u;
+  if (row >= ${pixels}u || col >= ${outputs}u) { return; }
+  ${lines(columns, (c) => `let b${c} = ${bias ? `V(b[col + ${c}u])` : "V()"};`, " ")}
+  ${each((r, c) => `var s${r}_${c} = b${c};`)}
+  ${inputs.map((k, i) => (k % 2 ? odd : product)(k, i)).join("\n  ")}
+  let at = (id.z * ${pixels}u + row) * ${outputs}u + col;
+  ${lines(columns, (c) => `let to${c} = ${place(c)};`, " ")}
+  ${each((r, c) => `y[to${c} + ${r * (set ?? outputs)}u] = ${result(r, c)};`)}
 }`;
 }
 
@@ -95,7 +150,7 @@ ${storage(3, "b", VEC, c)}
     ${lines(8, (i) => `let p${i} = select(${VEC}(), a[first + c${i}], inside && in${i});`, " ")}
     ${range(high)
       .filter((j) => r >= j && r - j < 5)
-      .map((j) => lines(4, (i) => `o${j * 4 + i} += ${lines(5, (k) => `k${(r - j) * 5 + k} * p${i + k}`, " + ")};`, " "))
+      .map((j) => lines(4, (i) => `o${j * 4 + i} = ${range(5).reduce((sum, k) => `fma(k${(r - j) * 5 + k}, p${i + k}, ${sum})`, `o${j * 4 + i}`)};`, " "))
       .join("\n    ")}
   }`
   )}
@@ -103,24 +158,28 @@ ${storage(3, "b", VEC, c)}
 }`;
 }
 
-/** 3x3 convolution with a ReLU of RGBA bytes, normalized first. */
-export function imageConvolution(w: number, h: number, c: number, mean: readonly number[], std: readonly number[]): string {
+/** Large maps are worked off in strips of rows, so that they need little memory: `strip.x` is the first one. */
+const STRIP = (binding: number) => `@group(0) @binding(${binding}) var<uniform> strip: vec4u;`;
+
+/** 3x3 convolution with a ReLU of RGBA bytes, normalized first: `rows` rows of the result from the strip's first on. */
+export function imageConvolution(w: number, h: number, rows: number, c: number, mean: readonly number[], std: readonly number[]): string {
   const vec = (v: readonly number[]) => `vec4f(${v.join(", ")}, ${v === std ? 1 : 0})`;
   return `enable f16;
 ${storage(0, "w", MAT, c * 9)}
 ${storage(1, "a", "u32", w * h)}
-${storage(2, "y", VEC, padded(w * h) * c, "read_write")}
+${storage(2, "y", VEC, padded(w * rows) * c, "read_write")}
 ${storage(3, "b", VEC, c)}
+${STRIP(4)}
 @compute @workgroup_size(8, 4, 2) fn main(@builtin(global_invocation_id) id: vec3u) {
   let c = id.x; let x = id.y * 4u; let y0 = id.z * 2u;
-  if (c >= ${c}u || x >= ${w}u || y0 >= ${h}u) { return; }
+  if (c >= ${c}u || x >= ${w}u || y0 >= ${rows}u) { return; }
   ${lines(9, (k) => `let k${k} = w[c * 9u + ${k}u];`, " ")}
   ${lines(8, (k) => `var o${k} = b[c];`, " ")}
   ${lines(6, (i) => `let x${i} = x + ${i}u - 1u; let in${i} = x${i} < ${w}u; let c${i} = min(x${i}, ${w - 1}u);`)}
   ${lines(
     4,
     (r) => `{
-    let row = y0 + ${r}u - 1u; let inside = row < ${h}u; let first = min(row, ${h - 1}u) * ${w}u;
+    let row = strip.x + y0 + ${r}u - 1u; let inside = row < ${h}u; let first = min(row, ${h - 1}u) * ${w}u;
     ${lines(6, (i) => `let p${i} = select(${VEC}(), ${VEC}((vec4f(unpack4x8unorm(a[first + c${i}]).rgb, 0) - ${vec(mean)}) / ${vec(std)}), inside && in${i});`)}
     ${range(2)
       .filter((j) => r >= j && r - j < 3)
@@ -128,20 +187,22 @@ ${storage(3, "b", VEC, c)}
       .join("\n    ")}
   }`
   )}
-  ${lines(8, (k) => `if (x + ${k % 4}u < ${w}u && y0 + ${k >> 2}u < ${h}u) { y[((y0 + ${k >> 2}u) * ${w}u + x + ${k % 4}u) * ${c}u + c] = max(o${k}, ${VEC}()); }`)}
+  ${lines(8, (k) => `if (x + ${k % 4}u < ${w}u && y0 + ${k >> 2}u < ${rows}u) { y[((y0 + ${k >> 2}u) * ${w}u + x + ${k % 4}u) * ${c}u + c] = max(o${k}, ${VEC}()); }`)}
 }`;
 }
 
-/** 2x2 maximum, stride 2; an odd last row or column is left out. */
-export function maxPool(w: number, h: number, c: number): string {
-  const [ow, oh] = [w >> 1, h >> 1];
+/** 2x2 maximum, stride 2; an odd last row or column is left out. With `into`, a strip of a map of so many rows. */
+export function maxPool(w: number, h: number, c: number, into?: number): string {
+  const [ow, oh] = [w >> 1, into ?? h >> 1];
   return `enable f16;
 ${storage(0, "a", VEC, padded(w * h) * c)}
 ${storage(1, "y", VEC, padded(ow * oh) * c, "read_write")}
+${into ? STRIP(2) : "const strip = vec4u();"}
 @compute @workgroup_size(8, 4, 2) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${oh}u) { return; }
+  let row = strip.x / 2u + id.z;
+  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${h >> 1}u || row >= ${oh}u) { return; }
   let at = (id.z * ${2 * w}u + id.y * 2u) * ${c}u + id.x;
-  y[(id.z * ${ow}u + id.y) * ${c}u + id.x] = max(max(a[at], a[at + ${c}u]), max(a[at + ${w * c}u], a[at + ${(w + 1) * c}u]));
+  y[(row * ${ow}u + id.y) * ${c}u + id.x] = max(max(a[at], a[at + ${c}u]), max(a[at + ${w * c}u], a[at + ${(w + 1) * c}u]));
 }`;
 }
 
@@ -157,14 +218,15 @@ ${storage(1, "y", VEC, c, "read_write")}
 const cells = (name: string, at: string, from: number, to: number) =>
   `let ${name}s = clamp((f32(${at}) + 0.5) * ${from / to} - 0.5, 0.0, ${from - 1}.0); let ${name}0 = u32(${name}s); let ${name}1 = min(${name}0 + 1u, ${from - 1}u); let ${name}f = ${name}s - f32(${name}0);`;
 
-/** Bilinear resize. */
-export function resize(w: number, h: number, c: number, ow: number, oh: number): string {
+/** Bilinear resize; with `rows`, so many rows of the result as a strip. */
+export function resize(w: number, h: number, c: number, ow: number, oh: number, rows?: number): string {
   return `enable f16;
 ${storage(0, "a", VEC, padded(w * h) * c)}
-${storage(1, "y", VEC, padded(ow * oh) * c, "read_write")}
+${storage(1, "y", VEC, padded(ow * (rows ?? oh)) * c, "read_write")}
+${rows ? STRIP(2) : "const strip = vec4u();"}
 @compute @workgroup_size(8, 4, 2) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${oh}u) { return; }
-  ${cells("x", "id.y", w, ow)} ${cells("y", "id.z", h, oh)}
+  if (id.x >= ${c}u || id.y >= ${ow}u || id.z >= ${rows ?? oh}u) { return; }
+  ${cells("x", "id.y", w, ow)} ${cells("y", "(strip.x + id.z)", h, oh)}
   let fx = f16(xf); let fy = f16(yf); let top = y0 * ${w}u; let low = y1 * ${w}u;
   y[(id.z * ${ow}u + id.y) * ${c}u + id.x] =
     (a[(top + x0) * ${c}u + id.x] * (1h - fx) + a[(top + x1) * ${c}u + id.x] * fx) * (1h - fy) +
@@ -172,20 +234,25 @@ ${storage(1, "y", VEC, padded(ow * oh) * c, "read_write")}
 }`;
 }
 
-/** The detector's last layer: one 32-bit logit per pixel, added to the enlarged logits of the stage before. */
-export function logits(w: number, h: number, c: number, fromW: number, fromH: number): string {
+/**
+ * The detector's last layer: one 32-bit logit per pixel, added to the enlarged logits of the stage
+ * before. The map is a strip of `rows` rows, of which those from `strip.y` to `strip.z` count.
+ */
+export function logits(w: number, h: number, rows: number, c: number, fromW: number, fromH: number): string {
   return `enable f16;
 ${storage(0, "w", MAT, c)}
-${storage(1, "a", VEC, padded(w * h) * c)}
+${storage(1, "a", VEC, padded(w * rows) * c)}
 ${storage(2, "y", "f32", w * h, "read_write")}
 ${storage(3, "b", VEC, 1)}
 ${storage(4, "r", VEC, padded(fromW * fromH))}
+${STRIP(5)}
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= ${w}u || id.y >= ${h}u) { return; }
-  ${cells("x", "id.x", fromW, w)} ${cells("y", "id.y", fromH, h)}
+  let row = strip.x + id.y;
+  if (id.x >= ${w}u || row < strip.y || row >= strip.z) { return; }
+  ${cells("x", "id.x", fromW, w)} ${cells("y", "row", fromH, h)}
   let at = id.y * ${w}u + id.x; var s = b[0];
   for (var i = 0u; i < ${c}u; i++) { s += w[i] * a[at * ${c}u + i]; }
-  y[at] = f32(s.x) + mix(mix(f32(r[y0 * ${fromW}u + x0].x), f32(r[y0 * ${fromW}u + x1].x), xf), mix(f32(r[y1 * ${fromW}u + x0].x), f32(r[y1 * ${fromW}u + x1].x), xf), yf);
+  y[row * ${w}u + id.x] = f32(s.x) + mix(mix(f32(r[y0 * ${fromW}u + x0].x), f32(r[y0 * ${fromW}u + x1].x), xf), mix(f32(r[y1 * ${fromW}u + x0].x), f32(r[y1 * ${fromW}u + x1].x), xf), yf);
 }`;
 }
 
@@ -232,9 +299,6 @@ fn half(m: mat4x4f) -> ${MAT} { return ${MAT}(${VEC}(m[0]), ${VEC}(m[1]), ${VEC}
   ${lines(36, (k) => `y[${k * blocks}u + at] = half(${sum(points[k % 6], (j) => `r${Math.floor(k / 6) * 3 + j}`)});`)}
 }`;
 }
-
-/** Rows of tiles are worked off in strips, so that the 36 sums need little memory: `strip.x` is the first. */
-const STRIP = (binding: number) => `@group(0) @binding(${binding}) var<uniform> strip: vec4u;`;
 
 /** 6x6 pixels of each tile to 36 sums. `tiles`: room for tiles in the buffer. */
 export function winogradIn(w: number, h: number, c: number, tiles: number): string {

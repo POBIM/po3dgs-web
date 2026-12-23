@@ -31,7 +31,9 @@ export function packDescriptors(descriptors: Float32Array): Int8Array<ArrayBuffe
     for (let i = at; i < at + DESCRIPTOR; i++) sum += descriptors[i] * descriptors[i];
     const scale = sum > 0 ? 254 / Math.sqrt(sum) : 0;
     for (let i = at; i < at + DESCRIPTOR; i++) {
-      packed[i] = Math.max(-127, Math.min(127, Math.round(descriptors[i] * scale)));
+      // Rounded as a positive number, which is several times as fast as Math.round on some processors.
+      const value = ((descriptors[i] * scale + 256.5) | 0) - 256;
+      packed[i] = value > 127 ? 127 : value < -127 ? -127 : value;
     }
   }
   return packed;
@@ -228,7 +230,10 @@ class Lane {
  */
 export async function matchWithCameras(
   pairs: Uint32Array,
+  /** Asked for again whenever the GPU has let go of a photo. */
   photo: (index: number) => GuidedPhoto,
+  /** Features of a photo. */
+  count: (index: number) => number,
   /** 32 numbers from `PomapSession.completionGeometry`. */
   geometry: (a: number, b: number) => Float32Array,
   /** Verified matches from `PomapSession.completionAnchors`, or none. */
@@ -295,7 +300,7 @@ export async function matchWithCameras(
     }
 
     let features = 0;
-    for (const index of new Set(pairs)) features = Math.max(features, photo(index).rays.length / 4);
+    for (const index of new Set(pairs)) features = Math.max(features, count(index));
     const lanes = [new Lane(device, features), new Lane(device, features)];
 
     /** Submits jobs `from` to `to` before it first waits. */

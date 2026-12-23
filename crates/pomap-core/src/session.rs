@@ -45,7 +45,10 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
-    sync::atomic::Ordering,
+    sync::{
+        atomic::Ordering,
+        mpsc::{Receiver, Sender, channel},
+    },
 };
 use web_time::Instant;
 
@@ -274,10 +277,22 @@ pub struct Session {
     completion_plan: BTreeSet<[u32; 2]>,
     near_edges: BTreeMap<[u32; 2], Edges>,
     completion_edges: BTreeMap<[u32; 2], Edges>,
+    /// Pairs that other threads check at the moment, and where the results come in.
+    checking: BTreeSet<[u32; 2]>,
+    checked: (Sender<Checked>, Receiver<Checked>),
+    /// Checked since [`Session::verified`] was last asked.
+    news: Vec<[usize; 2]>,
     plan_report: serde_json::Value,
     warnings: Vec<String>,
     times: StageTimes,
     live: Option<Rc<RefCell<Live>>>,
+}
+
+/// A pair whose matches [`Session::queue_matches`] took, once its geometry is known.
+struct Checked {
+    key: [u32; 2],
+    matches: Vec<Match>,
+    verification: Result<Verification>,
 }
 
 /// Frame ids are 1-based and follow the order of [`Session::add_image`].
@@ -321,6 +336,9 @@ impl Session {
             completion_plan: BTreeSet::new(),
             near_edges: BTreeMap::new(),
             completion_edges: BTreeMap::new(),
+            checking: BTreeSet::new(),
+            checked: channel(),
+            news: vec![],
             plan_report: serde_json::Value::Null,
             warnings: vec![],
             times: StageTimes::default(),
@@ -555,6 +573,16 @@ impl Session {
     /// `matches` holds `a0, b0, a1, b1, ...`, feature indices of photo `a` and photo `b`, with one
     /// `confidence` (0..1) each. Every feature may appear once. The order does not matter.
     pub fn add_matches(&mut self, a: usize, b: usize, matches: &[u32], confidence: &[f32]) -> Result<usize> {
+        self.queue_matches(a, b, matches, confidence)?;
+        self.collect(true)?;
+        let Verification { label, inliers, .. } = &self.matched([body(a), body(b)])?.verification;
+        Ok(if label == "valid_translation" { inliers.len() } else { 0 })
+    }
+
+    /// [`Session::add_matches`], but where there are more threads the check runs on one of them and
+    /// [`Session::verified`] tells when it is done. A pair without a common motion takes up to a
+    /// hundred times as long as others, and the matcher need not wait for it.
+    pub fn queue_matches(&mut self, a: usize, b: usize, matches: &[u32], confidence: &[f32]) -> Result<()> {
         let started = Instant::now();
         let key = [body(a), body(b)];
         let fine = match self.step {
@@ -564,25 +592,47 @@ impl Session {
         };
         let (plan, done) = if fine { (&self.fine_plan, &self.fine_pairs) } else { (&self.plan, &self.pairs) };
         ensure!(plan.contains(&key), "pair {a}, {b} was not planned");
-        ensure!(!done.contains_key(&key), "pair {a}, {b} already has matches");
+        ensure!(!done.contains_key(&key) && !self.checking.contains(&key), "pair {a}, {b} already has matches");
         let (matches, confidence) = self.accept(a, b, matches, confidence)?;
 
         let (fa, fb) = (&self.features[&key[0]], &self.features[&key[1]]);
         let bearing = |f: &MapFeature| self.scene.sensor(f.sensor)?.bearing(f.u, f.v);
         let rays = matches.iter().map(|m| Ok((bearing(&fa[m.a])?, bearing(&fb[m.b])?))).collect::<Result<Vec<_>>>()?;
         let seed = u64::from(key[0]) << 32 | u64::from(key[1]);
-        let verification = geometry::verify_guided(&rays, Some(&confidence), seed, self.priors.get(&key))?;
-        let inliers = if verification.label == "valid_translation" { verification.inliers.len() } else { 0 };
-        let proposal = if self.temporal.contains(&key) { "loma-temporal-or-frozen" } else { "loma-vocabulary" };
-        let pair = Pair { seed_matches: None, a: key[0], b: key[1], proposal: proposal.into(), matches, verification };
-        if fine {
-            self.fine_pairs.insert(key, pair);
-            self.times.verify_fine += elapsed_ms(started);
-        } else {
-            self.pairs.insert(key, pair);
-            self.times.verify += elapsed_ms(started);
+        let prior = self.priors.get(&key).cloned();
+        let sender = self.checked.0.clone();
+        let check = move || {
+            let verification = geometry::verify_guided(&rays, Some(&confidence), seed, prior.as_ref());
+            // Nobody listens any more when the session is gone.
+            let _ = sender.send(Checked { key, matches, verification });
+        };
+        self.checking.insert(key);
+        if rayon::current_num_threads() > 1 { rayon::spawn(check) } else { check() }
+        *(if fine { &mut self.times.verify_fine } else { &mut self.times.verify }) += elapsed_ms(started);
+        Ok(())
+    }
+
+    /// The pairs of [`Session::queue_matches`] whose check has ended since the last call. With `wait`
+    /// it returns once all have.
+    pub fn verified(&mut self, wait: bool) -> Result<Vec<[usize; 2]>> {
+        self.collect(wait)?;
+        Ok(std::mem::take(&mut self.news))
+    }
+
+    fn collect(&mut self, wait: bool) -> Result<()> {
+        let started = Instant::now();
+        let fine = self.step == Step::FinePairs;
+        while !self.checking.is_empty() {
+            let checked = if wait { self.checked.1.recv().ok() } else { self.checked.1.try_recv().ok() };
+            let Some(Checked { key, matches, verification }) = checked else { break };
+            self.checking.remove(&key);
+            let proposal = if self.temporal.contains(&key) { "loma-temporal-or-frozen" } else { "loma-vocabulary" };
+            let pair = Pair { seed_matches: None, a: key[0], b: key[1], proposal: proposal.into(), matches, verification: verification? };
+            (if fine { &mut self.fine_pairs } else { &mut self.pairs }).insert(key, pair);
+            self.news.push(key.map(|id| id as usize - 1));
         }
-        Ok(inliers)
+        *(if fine { &mut self.times.verify_fine } else { &mut self.times.verify }) += elapsed_ms(started);
+        Ok(())
     }
 
     /// Numbers of a pair that [`Session::add_matches`] or [`Session::add_completion_matches`] took.
@@ -680,6 +730,7 @@ impl Session {
     /// flag is the desktop's, one for the process: other sessions running then stop too.
     pub fn reconstruct(&mut self, progress: impl FnMut(Progress) -> bool + 'static) -> Result<()> {
         ensure!(self.step == Step::Pairs, "reconstruct belongs after plan_pairs and its matches");
+        self.collect(true)?;
         let started = Instant::now();
         let _listening = track_progress(self.scene.frames.len(), COARSE_STAGES, progress);
         let _watching = self.watch();
@@ -764,6 +815,7 @@ impl Session {
     /// `progress` runs on this thread; returning `false` stops the call with an error.
     pub fn refine(&mut self, progress: impl FnMut(Progress) -> bool + 'static) -> Result<()> {
         ensure!(self.step == Step::FinePairs, "refine belongs after plan_fine_pairs and its matches");
+        self.collect(true)?;
         let started = Instant::now();
         if !self.fine_plan.is_empty() {
             let _listening = track_progress(self.scene.frames.len(), FINE_STAGES, progress);

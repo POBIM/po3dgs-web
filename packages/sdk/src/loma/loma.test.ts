@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { decodeKeypoints } from "./keypoints";
 import { mutualMatches, normalizedKeypoints } from "./matches";
 import { DETECTOR_NORMALIZATION, detectorSize, halfBits, halfPlanes, resizeRgba } from "./preprocess";
-import { KERNEL_POINTS, toPixels, toPoints } from "./shaders";
+import { dense, KERNEL_POINTS, padded, productGroups, tileFor, toPixels, toPoints } from "./shaders";
 import { descriptorTaps } from "./taps";
 
 const near = (actual: number, expected: number, tolerance: number) =>
@@ -130,4 +130,17 @@ test("the Winograd shaders' numbers are a 3x3 convolution", () => {
   const products = KERNEL_POINTS.map((row, k) => points[`q${k}`] * row.reduce((sum, v, j) => sum + v * kernel[j], 0));
   const out = run(toPixels(names("p", 6), names("q", 4)), of("p", products));
   for (let k = 0; k < 4; k++) near(out[`q${k}`], kernel.reduce((sum, v, j) => sum + v * pixels[k + j], 0), 1e-6);
+});
+
+test("a product has an invocation for every row and column", () => {
+  for (const tile of [tileFor("nvidia"), tileFor("apple"), tileFor(undefined)]) {
+    for (const outputs of [1, 2, 8, 9, 16, 64, 192, 256, 768, 1024]) {
+      const count = 1370;
+      const [, x, y] = dense({ count, inputs: [16, 3], outputs }, tile).match(/@workgroup_size\((\d+), (\d+)\)/)!.map(Number);
+      const [across, down] = productGroups(outputs, padded(count), tile).map(Math.ceil);
+      const columns = outputs % tile.columns ? 1 : tile.columns;
+      assert.ok(x * across * columns >= outputs && x * (across - 1) * columns < outputs, `${outputs} columns`);
+      assert.ok(y * down * tile.rows >= count && y * (down - 1) * tile.rows < padded(count), `${outputs} columns, rows`);
+    }
+  }
 });

@@ -4,7 +4,7 @@
  * the mapper asks for, place the cameras, match and refine once more around those cameras, then
  * add many more points with the help of the finished cameras.
  */
-import { PomapSession, undistort } from "../../pkg-pomap/pomap_wasm.js";
+import type { PomapSession } from "../../pkg-pomap/pomap_wasm.js";
 import { viewCount, viewName, type ViewPlan } from "../cameras/layout";
 import { joinMasks, lensDisc } from "../cameras/lenses";
 import type { LomaFeatures, LomaMatches } from "../loma";
@@ -15,6 +15,8 @@ import type { CameraPoseExport, SfmStats } from "../types";
 import type { PipelineReporter } from "./events";
 import { focal35mm, focalPixels } from "./exif";
 import { matchWithCameras, packDescriptors } from "./guided";
+import { mapper } from "./mapper";
+import { Shelf } from "./shelf";
 
 /** What finds and matches features: LoMa on the GPU, or SIFT where LoMa cannot run. */
 export interface FeatureFrontend {
@@ -81,6 +83,9 @@ export interface SfmOutput {
 
 export type Report = (stage: string, progress: number) => void;
 
+/** Photos whose descriptors stay in memory between two pairs; most pairs are neighbours in time. */
+const PHOTOS_AT_HAND = 48;
+
 /** Masks of fisheye photos that are joined with the rim at the same time. */
 const MASKS_AT_ONCE = 6;
 
@@ -93,7 +98,7 @@ const STEPS = { extract: 0.1, match: 0.28, map: 0.58, matchFine: 0.72, refine: 0
 async function matchPairs(
   session: PomapSession,
   frontend: FeatureFrontend,
-  features: LomaFeatures[],
+  features: (photo: number) => LomaFeatures,
   pairs: Uint32Array,
   pass: PairPass,
   report: (done: number, total: number) => void,
@@ -104,18 +109,24 @@ async function matchPairs(
   // The GPU works on the next pairs while this thread checks the geometry of the last one. It only
   // gets their work when this thread is free again, so they have to be started a pair earlier.
   const ahead: Promise<LomaMatches>[] = [];
+  // With threads the geometry of a pair is known a little later than its matches.
+  const tell = (all: boolean) => {
+    const checked = session.verified(all);
+    for (let i = 0; i < checked.length; i += 2) events?.pair(session, checked[i], checked[i + 1], pass);
+  };
   for (let k = 0; k < total; k++) {
     while (ahead.length < 3 && k + ahead.length < total) {
       const at = 2 * (k + ahead.length);
-      const task = frontend.match(features[pairs[at]], features[pairs[at + 1]]);
+      const task = frontend.match(features(pairs[at]), features(pairs[at + 1]));
       task.catch(() => undefined);
       ahead.push(task);
     }
     const found = await ahead.shift()!;
-    session.addMatches(pairs[2 * k], pairs[2 * k + 1], found.matches, found.confidence);
-    events?.pair(session, pairs[2 * k], pairs[2 * k + 1], pass);
+    session.queueMatches(pairs[2 * k], pairs[2 * k + 1], found.matches, found.confidence);
+    tell(false);
     report(k + 1, total);
   }
+  tell(true);
 }
 
 /** The features at `rows`, in that order. */
@@ -156,7 +167,7 @@ async function straighten(photo: SfmPhoto, camera: CameraPoseExport, maxDim: num
   ctx.drawImage(bitmap, 0, 0, width, height);
   bitmap.close();
   const s = width / camera.width;
-  const bend = (rgba: Uint8Array) => (camera.k ? undistort(rgba, width, height, camera.fx * s, camera.cx * s, camera.cy * s, camera.k) : rgba);
+  const bend = (rgba: Uint8Array) => (camera.k ? mapper().undistort(rgba, width, height, camera.fx * s, camera.cx * s, camera.cy * s, camera.k) : rgba);
   if (camera.k) {
     const pixels = ctx.getImageData(0, 0, width, height);
     pixels.data.set(bend(new Uint8Array(pixels.data.buffer)));
@@ -207,16 +218,19 @@ export async function reconstruct(
 
   const started = performance.now();
   const { panoramas, lenses: fisheye } = options;
-  const mapper: Record<string, unknown> = { ...frontend.mapperOptions, ...(panoramas && PANORAMA_MAPPER), ...(fisheye && { capture: "dual_fisheye" }) };
+  const settings: Record<string, unknown> = { ...frontend.mapperOptions, ...(panoramas && PANORAMA_MAPPER), ...(fisheye && { capture: "dual_fisheye" }) };
   let disc: PhotoMask | null = null;
-  if (options.fieldOfView) mapper.fallback_fov_deg = options.fieldOfView;
-  const session = new PomapSession(JSON.stringify(mapper));
+  if (options.fieldOfView) settings.fallback_fov_deg = options.fieldOfView;
+  const descriptors = await Shelf.open(Float32Array, PHOTOS_AT_HAND);
+  const dense = await Shelf.open(Int8Array, 0);
+  const session = new (mapper().PomapSession)(JSON.stringify(settings));
   try {
     const lens = panoramas ? "panorama" : fisheye ? "fisheye" : undefined;
     if (events) session.onMap((map: MapSnapshot) => events.map({ ...map, lens }));
     events?.begin("features", photos.length);
-    const features: LomaFeatures[] = [];
-    const dense: Int8Array<ArrayBuffer>[] = [];
+    const found: Omit<LomaFeatures, "descriptors">[] = [];
+    const counts: number[] = [];
+    const features = (photo: number): LomaFeatures => ({ ...found[photo], descriptors: descriptors.get(photo) });
     const extracted = during(STEPS.extract, STEPS.match, "Finding features in photo");
     const extract = async (photo: SfmPhoto) => {
       // The values in the file, as the desktop app reads them, whatever the colour profile.
@@ -252,11 +266,15 @@ export async function reconstruct(
       const mm = panoramas || fisheye ? null : focal35mm(await photos[i].file.slice(0, EXIF_BYTES).arrayBuffer()) ?? options.focal35mm;
       const focal = mm ? focalPixels(mm, f.width, f.height) : undefined;
       session.addImage(photos[i].name, f.width, f.height, f.keypoints, f.scores, f.descriptors, f.rgb, focal);
-      features.push(f);
+      const { descriptors: own, ...rest } = f;
+      found.push(rest);
+      descriptors.add(own as Float32Array<ArrayBuffer>);
       if (f !== all) {
         session.addDenseKeypoints(i, all.keypoints, all.rgb);
-        dense[i] = packDescriptors(all.descriptors);
+        counts[i] = all.count;
       }
+      // One for every photo, so that both have the same numbers.
+      dense.add(f !== all ? packDescriptors(all.descriptors) : new Int8Array(0));
       events?.features(i, all.count, f.count);
       extracted(i + 1, photos.length);
     }
@@ -272,7 +290,7 @@ export async function reconstruct(
     events?.begin("radius");
     await matchPairs(session, frontend, features, session.planFinePairs(), "radius", during(STEPS.matchFine, STEPS.refine, "Matching closer pair"), events);
     await frontend.dispose();
-    features.length = 0;
+    descriptors.clear();
     events?.end();
     events?.begin("refine", photos.length);
     session.refine(mapping(STEPS.refine, STEPS.complete, "Refining cameras"));
@@ -288,7 +306,7 @@ export async function reconstruct(
     const files = new Map(photos.map((p) => [p.name, p]));
     const written = during(STEPS.photos, 1, "Straightening photo");
     const straight: StraightPhoto[] = [];
-    let matching = dense.length > 0;
+    let matching = counts.length > 0;
     const straightened = (async () => {
       for (const lens of lenses) {
         straight.push(await straighten(files.get(lens.name)!, lens, options.photoMaxDim));
@@ -305,7 +323,8 @@ export async function reconstruct(
       try {
         await matchWithCameras(
           pairs,
-          (i) => ({ rays: session.completionRays(i) as Float32Array<ArrayBuffer>, descriptors: dense[i] }),
+          (i) => ({ rays: session.completionRays(i) as Float32Array<ArrayBuffer>, descriptors: dense.get(i) }),
+          (i) => counts[i] ?? 0,
           (a, b) => session.completionGeometry(a, b),
           (a, b) => session.completionAnchors(a, b),
           (a, b, matches, distances, near) => {
@@ -363,5 +382,7 @@ export async function reconstruct(
     }
   } finally {
     session.free();
+    descriptors.clear();
+    dense.clear();
   }
 }

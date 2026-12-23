@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-import { extractSift, matchSift } from "../../pkg-pomap/pomap_wasm.js";
 import type { LomaFeatures, LomaMatches } from "../loma";
+import { mapper } from "./mapper";
 import type { FeatureFrontend } from "./reconstruct";
 
 /** Enough for plain walls; matching on one processor thread gets slow beyond it. */
@@ -20,7 +20,7 @@ export class SiftFrontend implements FeatureFrontend {
     if (!ctx) throw new Error("2D canvas context unavailable");
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(photo, 0, 0, w, h);
-    const found = extractSift(new Uint8Array(ctx.getImageData(0, 0, w, h).data.buffer), w, h, MAX_FEATURES);
+    const found = mapper().extractSift(new Uint8Array(ctx.getImageData(0, 0, w, h).data.buffer), w, h, MAX_FEATURES);
     try {
       const keypoints = found.keypoints();
       for (let i = 0; i < keypoints.length; i += 2) {
@@ -36,7 +36,7 @@ export class SiftFrontend implements FeatureFrontend {
   }
 
   async match(a: LomaFeatures, b: LomaFeatures): Promise<LomaMatches> {
-    const matches = matchSift(a.descriptors, b.descriptors, RATIO);
+    const matches = mapper().matchSift(a.descriptors, b.descriptors, RATIO);
     return { matches, confidence: new Float32Array(matches.length / 2).fill(1) };
   }
 

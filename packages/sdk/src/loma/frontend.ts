@@ -5,7 +5,7 @@ import { decodeKeypoints, type Detections } from "./keypoints";
 import { mutualMatches, normalizedKeypoints } from "./matches";
 import { MatcherNet } from "./matcher";
 import { loadModels } from "./models";
-import { DescriptorNet, DetectorNet, uploadWeights, type Weights } from "./net";
+import { DescriptorNet, DetectorNet, Room, uploadWeights, type Weights } from "./net";
 import { detectorSize, resizeRgba } from "./preprocess";
 import { DESCRIPTOR_SIDE, descriptorTaps } from "./taps";
 import { DESCRIPTOR_LENGTH, type LomaFeatures, type LomaMatches, type RgbaImage } from "./types";
@@ -24,7 +24,7 @@ export interface LomaOptions {
   signal?: AbortSignal;
 }
 
-/** Photos in two sizes, such as upright and wide, take turns; each size needs 700 MB on the GPU. */
+/** Photos in two sizes, such as upright and wide, take turns. */
 const KEPT_SIZES = 2;
 /** Keypoints of a photo that the matcher has room for from the start, as many as the mapper uses. */
 const MATCHED = 2048;
@@ -38,6 +38,8 @@ export class LomaFrontend {
   /** One for each size of photos: their shaders are made for it. */
   private readonly detectors = new Map<string, Promise<DetectorNet>>();
   private descriptor: Promise<DescriptorNet> | null = null;
+  /** The detectors and the descriptor work one after the other, in the same memory. */
+  private readonly room = new Room();
   private matcher: { room: number; net: Promise<MatcherNet> } | null = null;
 
   private constructor(
@@ -80,7 +82,12 @@ export class LomaFrontend {
     // Desktop resizes the detector's image again, not the photo.
     const small = resizeRgba(resized, DESCRIPTOR_SIDE, DESCRIPTOR_SIDE);
     // While the GPU has work, this thread is free.
-    const logits = await this.gpu.run("detect keypoints", async () => (await this.detectorFor(w, h)).run(resized.data));
+    const logits = await this.gpu.run("detect keypoints", async () => {
+      const detector = this.detectorFor(w, h);
+      // Its shaders are ready the sooner; what fails there is told where it is used.
+      void this.descriptorNet().catch(() => undefined);
+      return (await detector).run(resized.data);
+    });
     const detections = decodeKeypoints(logits, w, h, this.cap);
     if (detections.count === 0) return collect(photo, mask, detections, new Float32Array(0));
     const taps = descriptorTaps(detections.points);
@@ -119,7 +126,7 @@ export class LomaFrontend {
 
   private detectorFor(width: number, height: number): Promise<DetectorNet> {
     const key = `${width}x${height}`;
-    const net = this.detectors.get(key) ?? DetectorNet.create(this.gpu.device, this.held(), width, height);
+    const net = this.detectors.get(key) ?? DetectorNet.create(this.gpu.device, this.held(), width, height, this.room);
     this.detectors.delete(key);
     this.detectors.set(key, net); // the last one used is the last one in the map
     if (this.detectors.size > KEPT_SIZES) {
@@ -131,7 +138,7 @@ export class LomaFrontend {
   }
 
   private descriptorNet(): Promise<DescriptorNet> {
-    return (this.descriptor ??= DescriptorNet.create(this.gpu.device, this.held(), this.held().grid, this.cap));
+    return (this.descriptor ??= DescriptorNet.create(this.gpu.device, this.held(), this.held().grid, this.cap, this.room));
   }
 
   /** Its memory grows with the square of the keypoints, so it only has room for as many as came so far. */
@@ -168,20 +175,23 @@ function collect(photo: RgbaImage, mask: Uint8Array | undefined, found: Detectio
     pixels.push(pixel);
     keypoints.push(u, v);
   }
+  const all = kept.length === found.count;
   const features: LomaFeatures = {
     width,
     height,
     count: kept.length,
     keypoints: Float32Array.from(keypoints),
     scores: Float32Array.from(kept, (k) => found.scores[k]),
-    descriptors: new Float32Array(kept.length * DESCRIPTOR_LENGTH),
+    descriptors: all ? descriptors : new Float32Array(kept.length * DESCRIPTOR_LENGTH),
     rgb: new Uint8Array(kept.length * 3),
   };
   kept.forEach((k, i) => {
-    const descriptor = descriptors.subarray(k * DESCRIPTOR_LENGTH, (k + 1) * DESCRIPTOR_LENGTH);
-    if (!descriptor.every(Number.isFinite)) throw new Error("The LoMa descriptor returned invalid values.");
-    features.descriptors.set(descriptor, i * DESCRIPTOR_LENGTH);
+    if (!all) features.descriptors.set(descriptors.subarray(k * DESCRIPTOR_LENGTH, (k + 1) * DESCRIPTOR_LENGTH), i * DESCRIPTOR_LENGTH);
     features.rgb.set(data.subarray(pixels[i] * 4, pixels[i] * 4 + 3), i * 3);
   });
+  // A number less itself is 0, unless it is infinite or none.
+  let invalid = 0;
+  for (let i = 0; i < features.descriptors.length; i++) invalid += features.descriptors[i] - features.descriptors[i];
+  if (invalid !== 0) throw new Error("The LoMa descriptor returned invalid values.");
   return features;
 }

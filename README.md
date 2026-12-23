@@ -52,13 +52,14 @@ Training needs 10 storage buffers per shader, which Chrome and Edge offer on des
 
 ### Camera placement
 
-`pomap-core` is the mapper of the desktop app with the same settings: pair planning, geometric verification, focal length search, a coarse pass over all photos and a second pass with the pairs found around the placed cameras. With the cameras final, up to 16,384 features per photo are matched again on the GPU and become extra points: first within a radius of the place that the verified matches around a feature predict, then along the whole epipolar line. The first step stands in for the desktop's dense pairs, which run LoMa on tiles around the same predictions. The mapper runs on one thread, because static hosts such as GitHub Pages cannot send the headers that shared memory needs. Stitched 360° photos and videos (2:1) and the `.osv` files of the DJI Osmo 360, with both of its fisheye lenses, are placed as on the desktop. Not in the browser version yet: the desktop's dense point step (MVS), and leaving people out of stitched 360° pictures.
+`pomap-core` is the mapper of the desktop app with the same settings: pair planning, geometric verification, focal length search, a coarse pass over all photos and a second pass with the pairs found around the placed cameras. With the cameras final, up to 16,384 features per photo are matched again on the GPU and become extra points: first within a radius of the place that the verified matches around a feature predict, then along the whole epipolar line. The first step stands in for the desktop's dense pairs, which run LoMa on tiles around the same predictions. The mapper runs on up to eight threads, with the same result as on one. The memory that they share needs two headers which static hosts such as GitHub Pages cannot send, so a small service worker (`apps/web-demo/public/isolation.js`) adds them. In Safari, whose workers do not start under it, and in `npm run dev`, which leaves it out, the mapper uses one thread. The descriptors of the photos wait in the browser's own storage and not in memory. Stitched 360° photos and videos (2:1) and the `.osv` files of the DJI Osmo 360, with both of its fisheye lenses, are placed as on the desktop. Not in the browser version yet: the desktop's dense point step (MVS), and leaving people out of stitched 360° pictures.
 
 ## Prerequisites
 
 - Rust toolchain with `wasm32-unknown-unknown` target:
   ```bash
   rustup target add wasm32-unknown-unknown
+  rustup component add rust-src   # the mapper with threads compiles the standard library too
   ```
 - [`wasm-pack`](https://rustwasm.github.io/wasm-pack/)
 - Node.js 20.9+ and npm

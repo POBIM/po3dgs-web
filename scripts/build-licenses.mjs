@@ -96,7 +96,7 @@ function npmPackages() {
 }
 
 function crates() {
-  const listed = ["packages/sdk/pkg", "packages/sdk/pkg-pomap"].flatMap((dir) => json(`${dir}/licenses.json`));
+  const listed = ["packages/sdk/pkg", "packages/sdk/pkg-pomap", "packages/sdk/pkg-pomap-threads"].flatMap((dir) => json(`${dir}/licenses.json`));
   return [...new Map(listed.map((crate) => [`${crate.name} ${crate.version}`, crate])).values()];
 }
 

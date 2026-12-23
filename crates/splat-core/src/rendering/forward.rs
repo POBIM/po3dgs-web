@@ -463,6 +463,9 @@ impl SplatOps for CubeBackend {
                 matches!(pass, RasterPass::ForwardNormalized),
                 project_uniforms.projection.eval3d(),
                 kernels::eval3d::lens(&project_uniforms),
+                kernels::rasterize::BLOCK_SKIP.load(std::sync::atomic::Ordering::Relaxed),
+                crate::gpu::context::subgroups(),
+                kernels::batch::tags_blocks(num_visible_sz),
             );
         });
         let peak_weight = if bwd_info {
