@@ -24,33 +24,37 @@ pub const MAX_PLANES: usize = 32;
 /// Exclusive prefix sum of `value` over the whole cube (`WG = 256` threads).
 /// Returns `(exclusive_prefix, cube_total)`.
 ///
-/// Uses pure shared-memory Hillis-Steele scan with uniform `sync_cube()` barriers
-/// and zero subgroup (`plane_*`) instructions so it validates on every WebGPU browser
-/// and driver without requiring the `subgroups` extension.
+/// In shared memory with uniform `sync_cube()` barriers and no subgroup (`plane_*`)
+/// instructions, so it validates on every WebGPU browser and driver without the `subgroups`
+/// extension. Two steps of 16, rows and then their totals: doubling the distance in eight steps
+/// reads less, but the threads then wait for each other 18 times instead of twice.
 #[cube]
 pub fn cube_exclusive_sum(value: u32) -> (u32, u32) {
     let mut buf = Shared::<[u32]>::new_slice(WG as usize);
-    let tid = UNIT_POS;
-    buf[tid as usize] = value;
+    let mut rows = Shared::<[u32]>::new_slice(16usize);
+    let row = UNIT_POS / 16u32;
+    let col = UNIT_POS % 16u32;
+    buf[UNIT_POS as usize] = value;
     sync_cube();
 
-    let mut offset = 1u32;
-    while offset < WG {
-        let add = if tid >= offset {
-            buf[(tid - offset) as usize]
-        } else {
-            0u32
-        };
-        sync_cube();
-        buf[tid as usize] += add;
-        sync_cube();
-        offset <<= 1u32;
+    let mut before = 0u32;
+    #[unroll]
+    for i in 0u32..15u32 {
+        before += select(i < col, buf[(row * 16u32 + i) as usize], 0u32);
     }
-
-    let inclusive = buf[tid as usize];
-    let total = buf[(WG - 1u32) as usize];
+    if col == 15u32 {
+        rows[row as usize] = before + value;
+    }
     sync_cube();
-    (inclusive - value, total)
+
+    let mut total = 0u32;
+    #[unroll]
+    for r in 0u32..16u32 {
+        let sum = rows[r as usize];
+        before += select(r < row, sum, 0u32);
+        total += sum;
+    }
+    (before, total)
 }
 
 /// Sum of `value` over the whole cube, returned to every thread.
