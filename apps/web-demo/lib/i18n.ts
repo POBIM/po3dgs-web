@@ -191,6 +191,12 @@ const STRINGS = {
     "Uses both fisheye lenses directly, no stitching",
   ],
   "input.lenses": ["2 เลนส์ × {0}px", "2 lenses × {0}px"],
+  "import.staged.preview": ["ภาพตัวอย่างจากกลางวิดีโอ", "A picture from the middle of the video"],
+  "import.staged.preview_loading": ["กำลังโหลดภาพตัวอย่าง…", "Loading a preview…"],
+  "import.insta360_raw": [
+    "ไฟล์ .insv เป็นไฟล์ดิบของ Insta360 ที่ยังไม่ได้ต่อภาพ — ส่งออกเป็นวิดีโอ 360 (2:1) เช่น .mp4 จากแอป Insta360 ก่อน แล้วเลือกไฟล์นั้น",
+    "An .insv file is what an Insta360 records, not stitched yet. Export it as a 360 video (2:1), such as .mp4, in the Insta360 app and choose that file.",
+  ],
   "import.not_erp": [
     "ไฟล์นี้ไม่ใช่ภาพ 360 แบบ 2:1 — ถ้าถ่ายกล้องธรรมดาให้เลือก “กล้องทั่วไป”",
     "This is not a 2:1 360 image; choose “Regular camera” for normal footage",
@@ -198,8 +204,8 @@ const STRINGS = {
   "import.configure": ["ตั้งค่าก่อน →", "Configure →"],
   "import.build_now": ["เริ่มสร้างโมเดล", "Build the model"],
   "import.drop_error": [
-    "กรุณาวางไฟล์วิดีโอ (.mp4/.mov/.webm) หรือรูปภาพอย่างน้อย 2 รูป (.jpg/.png/.webp)",
-    "Please drop a video (.mp4/.mov/.webm) or at least 2 photos (.jpg/.png/.webp)",
+    "กรุณาวางไฟล์วิดีโอ (.mp4/.mov/.webm/.osv) หรือรูปภาพอย่างน้อย 2 รูป (.jpg/.png/.webp)",
+    "Please drop a video (.mp4/.mov/.webm/.osv) or at least 2 photos (.jpg/.png/.webp)",
   ],
 
   // Settings page

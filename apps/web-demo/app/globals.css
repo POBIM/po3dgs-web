@@ -872,6 +872,26 @@ a.btn-subtle {
   flex-shrink: 0;
 }
 
+/* A panorama, or both lenses side by side: twice as wide as high. */
+.staged-thumb-360 {
+  width: 320px;
+  height: 160px;
+}
+
+@media (max-width: 720px) {
+  .staged-top {
+    flex-direction: column;
+  }
+}
+
+.staged-thumb > span {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 8px;
+  text-align: center;
+}
+
 .staged-thumb img {
   width: 100%;
   height: 100%;

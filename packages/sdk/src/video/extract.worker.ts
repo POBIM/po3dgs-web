@@ -4,6 +4,7 @@
  * write those as JPEG photos. Runs in its own worker so the page stays responsive.
  */
 import "../resources/probe";
+import { drawUpright } from "./draw";
 import type { Mp4Video } from "./mp4";
 import { readMp4Video } from "./mp4";
 import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "./select";
@@ -30,17 +31,6 @@ const MAX_OPEN_PHOTOS = 4;
 
 const post = (message: ExtractResponse) => self.postMessage(message);
 const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
-
-/** Draw a decoded frame upright, filling the canvas. */
-function drawUpright(ctx: OffscreenCanvasRenderingContext2D, frame: VideoFrame, rotation: number): void {
-  const { width, height } = ctx.canvas;
-  const sideways = rotation % 180 !== 0;
-  const w = sideways ? height : width;
-  const h = sideways ? width : height;
-  ctx.setTransform(1, 0, 0, 1, width / 2, height / 2);
-  ctx.rotate((rotation * Math.PI) / 180);
-  ctx.drawImage(frame, -w / 2, -h / 2, w, h);
-}
 
 function canvas2d(width: number, height: number, willReadFrequently: boolean): OffscreenCanvasRenderingContext2D {
   const ctx = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently, alpha: false });

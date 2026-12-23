@@ -8,6 +8,7 @@ const { checkPanoramas, looksEquirect, recognizePhotos, recognizeVideo } = await
 const { DEFAULT_VIEWS, planPanoramas, planViews, viewCameras, viewCount, viewName } = await import("../src/cameras/layout.ts");
 const { joinMasks, lensDisc, lensName, lensSharpness, momentsOf, Pairing, planLenses } = await import("../src/cameras/lenses.ts");
 const { DEVICE_PROFILES } = await import("../src/profile.ts");
+const { keyFrameNear, previewVideo } = await import("../src/cameras/preview.ts");
 const { pictureRoom } = await import("../src/resources/room.ts");
 const { planSampling, samplingOf } = await import("../src/video/select.ts");
 
@@ -66,6 +67,17 @@ test("a stitched video is 360, and only exactly 2:1 can be used so", async () =>
   assert.deepEqual(await kind(3840, 2160), ["normal", false]);
   assert.deepEqual(await kind(1080, 1920), ["normal", false]);
   assert.ok(looksEquirect(1280, 640) && !looksEquirect(1278, 639) && !looksEquirect(2200, 1000));
+});
+
+test("the preview takes the frame closest to a moment that needs no other", async () => {
+  const frame = (time: number, key: boolean) => ({ offset: 0, size: 1, time, key });
+  const frames = [frame(0, true), frame(0.9, false), frame(1, true), frame(1.4, false), frame(2, true)];
+  assert.equal(keyFrameNear(frames, 1.4)?.time, 1);
+  assert.equal(keyFrameNear(frames, 9)?.time, 2);
+  assert.equal(keyFrameNear([frame(0, false)], 0), null);
+  // Without a decoder, and for files that are no video, there is none.
+  assert.equal(await previewVideo(video("a.mp4", track(3840, 1920))), null);
+  assert.equal(await previewVideo(new Blob(["no video"])), null);
 });
 
 test("photos are 360 when the first is, and must all have one size", () => {

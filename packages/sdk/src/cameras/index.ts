@@ -12,6 +12,7 @@ import { DEFAULT_VIEWS, type ViewPlan, type ViewSettings } from "./layout";
 import { lensName, momentsOf } from "./lenses";
 
 export { CameraInputError, recognizePhotos, recognizeVideo, type CameraKind, type CameraProblem, type Recognized } from "./detect";
+export { previewVideo } from "./preview";
 export { DEFAULT_VIEWS, planPanoramas, planViews, viewCount, viewName, type PanoramaBudget, type ViewAspect, type ViewLayout, type ViewPlan, type ViewSettings } from "./layout";
 
 interface CaptureOptions {
