@@ -53,7 +53,7 @@ export function makeSample(
   const shares = threads.map((t) => t.share).filter((share) => share !== null);
   const gpus = threads.map((t) => t.usage.gpu).filter((gpu) => gpu !== null);
   // What the GPU does for a thread is not known until that thread answers.
-  const unknown = threads.some((t) => t.silent > 1 && t.usage.gpu && t.usage.gpu.bytes > 0);
+  const unknown = threads.some((t) => t.usage.video || (t.silent > 1 && t.usage.gpu && t.usage.gpu.bytes > 0));
 
   const sum = (bytes: (usage: ThreadUsage) => number) => threads.reduce((total, t) => total + bytes(t.usage), 0);
   const parts = [

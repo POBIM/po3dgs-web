@@ -22,7 +22,7 @@ function once(video: HTMLVideoElement, event: "loadedmetadata" | "seeked", what:
 
 export async function extractBySeeking(
   req: ExtractRequest,
-  onPhoto: (done: number, total: number) => void,
+  onPhoto: (done: number, total: number, picture: Blob) => void,
   signal?: AbortSignal,
   onSampling?: (sampling: Sampling) => void
 ): Promise<{ photos: Blob[]; durationSec: number; width: number; height: number; dropped: number }> {
@@ -74,7 +74,7 @@ export async function extractBySeeking(
       const item = await new Promise<Blob | null>((resolve) => out.canvas.toBlob(resolve, "image/jpeg", req.jpegQuality));
       if (!item) throw new Error("The browser could not write a video frame as JPEG.");
       picked.push({ slot, ...best, item });
-      onPhoto(slot + 1, plan.slots);
+      onPhoto(slot + 1, plan.slots, item);
     }
     const { width, height } = out.canvas;
     const photos = keepSharp(picked).map((p) => p.item);

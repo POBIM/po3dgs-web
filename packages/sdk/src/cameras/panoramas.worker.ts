@@ -37,7 +37,7 @@ export interface PanoramaResult {
 
 export type PanoramaResponse =
   | { type: "sampling"; sampling: Sampling }
-  | { type: "progress"; done: number; total: number }
+  | { type: "progress"; done: number; total: number; picture: Blob }
   | { type: "result"; result: PanoramaResult }
   | { type: "error"; message: string; code?: CameraProblem };
 
@@ -79,7 +79,7 @@ async function fromVideo(req: PanoramaRequest): Promise<PanoramaResult> {
         picked.item.close();
         waiting--;
       }
-      post({ type: "progress", done: made.length, total: sampling.slots });
+      post({ type: "progress", done: made.length, total: sampling.slots, picture: made[made.length - 1].item.small });
     });
     task.catch(() => undefined);
     writing = task;
@@ -136,7 +136,7 @@ async function fromPhotos(req: PanoramaRequest): Promise<PanoramaResult> {
       } finally {
         bitmap.close();
       }
-      post({ type: "progress", done: k + 1, total: taken.length });
+      post({ type: "progress", done: k + 1, total: taken.length, picture: panoramas[k].small });
     }
   } finally {
     projector?.close();

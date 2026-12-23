@@ -21,6 +21,8 @@ export interface ThreadUsage {
   script: number | null;
   /** Bytes of decoded photos. */
   photos: number;
+  /** Whether a video is being decoded. The GPU works for that, too, but no browser tells how much. */
+  video: boolean;
 }
 
 /** Taps at random moments, 25 a second: work that comes in steps would hide from a regular beat. */
@@ -81,11 +83,13 @@ class Usage {
 
   private memories: Array<{ part: "trainer" | "mapper"; memory: WeakRef<WebAssembly.Memory> }> = [];
   private bitmaps: Array<WeakRef<ImageBitmap>> = [];
+  private decoders: Array<WeakRef<VideoDecoder>> = [];
 
   constructor() {
     if (typeof GPUDevice !== "undefined") this.followGpu();
     if (typeof WebAssembly !== "undefined") this.followWasm();
     if (typeof createImageBitmap !== "undefined") this.followBitmaps();
+    if (typeof VideoDecoder !== "undefined") this.followVideo();
   }
 
   /** Measure time for the next few seconds. */
@@ -138,6 +142,7 @@ class Usage {
       wasm,
       script: (performance as { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize ?? null,
       photos: this.photoBytes(),
+      video: this.decoders.some((ref) => ref.deref()?.state === "configured"),
     };
   }
 
@@ -237,6 +242,15 @@ class Usage {
       const result = await instantiateStreaming(source, imports);
       note(result.instance, imports);
       return result;
+    };
+  }
+
+  private followVideo(): void {
+    const { decoders } = this;
+    const { configure } = VideoDecoder.prototype;
+    VideoDecoder.prototype.configure = function (config) {
+      configure.call(this, config);
+      decoders.push(new WeakRef(this));
     };
   }
 

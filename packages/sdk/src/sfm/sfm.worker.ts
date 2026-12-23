@@ -38,7 +38,7 @@ const MAPPER_FEATURES = 2048;
 const report: Report = (stage, progress) => post({ type: "progress", stage, progress });
 
 /** The mapper and its networks; `problem` tells why LoMa cannot be used. */
-async function prepare({ mapping, lomaModelUrl, denseFeatures, alarm }: SfmSetup) {
+async function prepare({ mapping, lomaModelUrl, denseFeatures, events, alarm }: SfmSetup) {
   const pomap = loadMapper(alarm);
   let problem = "";
   const frontend = !lomaModelUrl
@@ -47,8 +47,10 @@ async function prepare({ mapping, lomaModelUrl, denseFeatures, alarm }: SfmSetup
         modelUrl: lomaModelUrl,
         cap: Math.max(MAPPER_FEATURES, denseFeatures),
         minScore: mapping.panoramas && PANORAMA_MIN_SCORE,
-        onProgress: (loaded, total) =>
-          report(`Loading the LoMa matcher ${megabytes(loaded)}/${megabytes(total)} MB…`, 0.1 * (loaded / total)),
+        onProgress: (loaded, total) => {
+          report(`Loading the LoMa matcher ${megabytes(loaded)}/${megabytes(total)} MB…`, 0.1 * (loaded / total));
+          if (events) post({ type: "events", events: [{ type: "loading", what: "matcher", done: loaded, total }] });
+        },
       }).catch((err: unknown) => {
         problem = err instanceof Error ? err.message : String(err);
         return null;

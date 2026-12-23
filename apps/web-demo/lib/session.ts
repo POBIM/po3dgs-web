@@ -481,7 +481,7 @@ class StudioSession {
       await this.prepare(staged.label, "COLMAP load", async (signal) => {
         this.set({ source: "colmap" });
         this.log(`Parsing COLMAP folder (${staged.files.length} files)…`);
-        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal });
+        return GaussianTrainer.createFromColmapFiles(staged.files, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal, onPhoto: this.photoLoaded });
       });
       return;
     }
@@ -532,6 +532,8 @@ class StudioSession {
     });
   };
 
+  private photoLoaded = (done: number, total: number): void => jobLog.add([{ type: "loading", what: "photos", done, total }]);
+
   /** Says how many photos a video gives, and why when they are fewer than the settings ask for. */
   private sampled({ durationSec, askedFps, fps, photos, limit }: Sampling): void {
     const seconds = Math.round(durationSec);
@@ -574,7 +576,7 @@ class StudioSession {
           training: [],
           refines: [],
         });
-        return GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal });
+        return GaussianTrainer.createFromSfm(sfm, { maxDim, config: trainConfig, photoMemory: pictureBytes, signal, onPhoto: this.photoLoaded });
       });
     } catch (err) {
       this.fail(this.t("error.open"), err);

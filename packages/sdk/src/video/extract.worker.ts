@@ -19,7 +19,7 @@ export interface ExtractRequest {
 
 export type ExtractResponse =
   | { type: "sampling"; sampling: Sampling }
-  | { type: "progress"; photos: number; slots: number }
+  | { type: "progress"; photos: number; slots: number; picture: Blob }
   | { type: "unsupported"; reason: string }
   | { type: "result"; photos: Blob[]; durationSec: number; width: number; height: number; dropped: number }
   | { type: "error"; message: string };
@@ -81,7 +81,7 @@ async function extract(req: ExtractRequest, video: Mp4Video, config: VideoDecode
     photos.push(
       ctx.canvas.convertToBlob({ type: "image/jpeg", quality: req.jpegQuality }).then((item) => {
         open--;
-        post({ type: "progress", photos: photos.length - open, slots: plan.slots });
+        post({ type: "progress", photos: photos.length - open, slots: plan.slots, picture: item });
         signal();
         return { ...picked, item };
       })

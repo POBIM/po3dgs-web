@@ -34,9 +34,22 @@ export interface SfmOptions {
   onEvents?: PipelineListener;
 }
 
+/** Whether something is to be left out of the photos. */
+const wantsMasks = ({ masks }: SfmOptions) => masks !== undefined && Object.values(masks.targets).some(Boolean);
+
+/** Share of the whole that the masks are. */
+const MASKS_SHARE = 0.1;
+
+/** The options with progress that goes on from `from` to `to`. */
+const within = (options: SfmOptions, from: number, to: number): SfmOptions => ({
+  ...options,
+  onProgress: (stage, p) => options.onProgress?.(stage, from + p * (to - from)),
+});
+
 /** Adds its mask to each photo. Returns why it could not, and then the photos are used as they are. */
-async function addMasks(photos: SfmPhoto[], { masks, signal, onProgress, onEvents }: SfmOptions): Promise<string | null> {
-  if (!masks || !Object.values(masks.targets).some(Boolean)) return null;
+async function addMasks(photos: SfmPhoto[], options: SfmOptions): Promise<string | null> {
+  const { masks, signal, onProgress, onEvents } = options;
+  if (!masks || !wantsMasks(options)) return null;
   let done = 0;
   const step = (finished: boolean) => onEvents?.([{ type: "step", step: "masks", done, total: photos.length, finished }]);
   step(false);
@@ -45,13 +58,14 @@ async function addMasks(photos: SfmPhoto[], { masks, signal, onProgress, onEvent
       ...masks,
       signal,
       onProgress: (loaded, total) => {
+        onEvents?.([{ type: "loading", what: "masks", done: loaded, total }]);
         if (loaded < total) onProgress?.(`Downloading the model that finds people and sky (${Math.round(loaded / 1e6)}/${Math.round(total / 1e6)} MB)…`, 0);
       },
       onPhoto: (photo, { mask, stats }) => {
         done++;
         onEvents?.([{ type: "mask", photo, mask, removed: stats.removed, sky: stats.sky }]);
         step(false);
-        onProgress?.(`Looking for people and sky in photo ${done}/${photos.length}…`, 0);
+        onProgress?.(`Looking for people and sky in photo ${done}/${photos.length}…`, done / photos.length);
       },
     });
     found.forEach(({ mask }, i) => (photos[i].mask = mask));
@@ -136,8 +150,8 @@ export async function reconstructFromLenses(capture: LensCapture, options: SfmOp
 }
 
 /** The masks of a panorama would have to reach its training views as well, or the two would disagree. */
-const whyNoPanoramaMasks = ({ masks }: SfmOptions) =>
-  masks && Object.values(masks.targets).some(Boolean) ? "this is not possible for stitched 360° pictures yet" : null;
+const whyNoPanoramaMasks = (options: SfmOptions) =>
+  wantsMasks(options) ? "this is not possible for stitched 360° pictures yet" : null;
 
 async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOptions, "panoramas" | "lenses"> = {}): Promise<SfmReconstruction> {
   if (chosen.length < 3) {
@@ -146,6 +160,7 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
   options.signal?.throwIfAborted();
   options.onEvents?.([{ type: "photos", photos: chosen }]);
   const photos: SfmPhoto[] = chosen.map((file) => ({ name: file.name, file }));
+  const share = !camera.panoramas && wantsMasks(options) ? MASKS_SHARE : 0;
   const map = startMapper(
     {
       mapping: { photoMaxDim: options.photoMaxDim ?? 1920, focal35mm: options.focal35mm, fieldOfView: options.fieldOfView, ...camera },
@@ -154,9 +169,9 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
       events: options.onEvents !== undefined,
       alarm: `po3dgs-mapper-${Math.random().toString(36).slice(2)}`,
     },
-    options
+    within(options, share, 1)
   );
-  const problem = camera.panoramas ? whyNoPanoramaMasks(options) : await addMasks(photos, options);
+  const problem = camera.panoramas ? whyNoPanoramaMasks(options) : await addMasks(photos, within(options, 0, share));
   const { photos: straight, ...model } = await map(photos);
   if (problem) model.stats.warnings.unshift(`People and sky were not taken out (${problem}).`);
   const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());

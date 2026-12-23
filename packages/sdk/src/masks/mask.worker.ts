@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import "../resources/probe";
 import { encodeMask } from "./apply";
 import { buildMask, chooseObjects } from "./clean";
 import { MaskNetwork } from "./network";

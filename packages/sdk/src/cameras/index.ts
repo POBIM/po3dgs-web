@@ -5,6 +5,8 @@ import type { PanoramaRequest, PanoramaResult } from "./panoramas.worker";
 import { workerName } from "../resources/names";
 import { PHOTO_MEMORY } from "../resources/room";
 import type { Sampling } from "../video/select";
+import type { PipelineListener } from "../pipeline";
+import { reportTaking } from "../video/taking";
 import { CameraInputError } from "./detect";
 import { DEFAULT_VIEWS, type ViewPlan, type ViewSettings } from "./layout";
 import { lensName, momentsOf } from "./lenses";
@@ -26,6 +28,8 @@ interface CaptureOptions {
   jpegQuality?: number;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
+  /** The step `frames` and its newest pictures. */
+  onEvents?: PipelineListener;
   /** Tells, before the pictures are taken from a video, how many there will be. */
   onSampling?: (sampling: Sampling) => void;
 }
@@ -80,9 +84,10 @@ export interface LensCapture {
   dropped: number;
 }
 
-type WorkerAnswer<T> = { type: "sampling"; sampling: Sampling } | { type: "progress"; done: number; total: number } | { type: "result"; result: T } | { type: "error"; message: string; code?: CameraProblem };
+type WorkerAnswer<T> = { type: "sampling"; sampling: Sampling } | { type: "progress"; done: number; total: number; picture: Blob } | { type: "result"; result: T } | { type: "error"; message: string; code?: CameraProblem };
 
-function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, stage: string, { signal, onProgress, onSampling }: CaptureOptions): Promise<T> {
+function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, stage: string, { signal, onProgress, onEvents, onSampling }: CaptureOptions): Promise<T> {
+  const taking = reportTaking(onEvents);
   return new Promise((resolve, reject) => {
     const settle = (act: () => void) => {
       signal?.removeEventListener("abort", abort);
@@ -93,9 +98,15 @@ function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, st
     signal?.addEventListener("abort", abort, { once: true });
     worker.onerror = (err) => settle(() => reject(new Error(err.message || "The video worker stopped")));
     worker.onmessage = ({ data }: MessageEvent<WorkerAnswer<T>>) => {
-      if (data.type === "progress") onProgress?.(`${stage} ${data.done}/${data.total}…`, data.done / data.total);
+      if (data.type === "progress") {
+        onProgress?.(`${stage} ${data.done}/${data.total}…`, data.done / data.total);
+        taking.taken(data.done, data.total, data.picture);
+      }
       else if (data.type === "sampling") onSampling?.(data.sampling);
-      else if (data.type === "result") settle(() => resolve(data.result));
+      else if (data.type === "result") {
+        taking.end();
+        settle(() => resolve(data.result));
+      }
       else settle(() => reject(data.code ? new CameraInputError(data.code, data.message) : new Error(data.message)));
     };
     worker.postMessage(request);

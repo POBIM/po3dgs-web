@@ -38,6 +38,8 @@ export interface PairSample {
   points: Float32Array;
 }
 
+export type LoadingEvent = Extract<PipelineEvent, { type: "loading" }>;
+
 const MAX_SAMPLES = 240;
 const MAX_TRAINING_POINTS = 2000;
 /** Changes are shown together at most this often, whatever the pipeline sends. */
@@ -53,6 +55,10 @@ const PUBLISH_MS = 120;
 class JobLog {
   photos: readonly File[] = [];
   steps: StepTiming[] = [];
+  /** The newest photo from a video, until `photos` has them all. */
+  frame: Blob | null = null;
+  /** What a step waits for, as it was last heard of. */
+  loading = new Map<LoadingEvent["what"], LoadingEvent>();
   /** By photo. */
   features = new Map<number, { count: number; kept: number }>();
   masks = new Map<number, PhotoMask>();
@@ -97,6 +103,8 @@ class JobLog {
     this.job++;
     this.photos = [];
     this.steps = [];
+    this.frame = null;
+    this.loading = new Map();
     this.features = new Map();
     this.masks = new Map();
     this.pairs = [];
@@ -118,7 +126,11 @@ class JobLog {
   add = (events: PipelineEvent[]): void => {
     const now = performance.now();
     for (const event of events) {
-      if (event.type === "photos") this.photos = event.photos;
+      if (event.type === "photos") {
+        this.photos = event.photos;
+        this.frame = null;
+      } else if (event.type === "frame") this.frame = event.picture;
+      else if (event.type === "loading") this.loading.set(event.what, event);
       else if (event.type === "features") this.features.set(event.photo, { count: event.count, kept: event.kept });
       else if (event.type === "mask") this.masks.set(event.photo, event);
       else if (event.type === "map") this.map = event.map;
