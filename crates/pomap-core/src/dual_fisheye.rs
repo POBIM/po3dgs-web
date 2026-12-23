@@ -946,7 +946,7 @@ mod tests {
             width: 1920,
             height: 1920,
             params: vec![523.16, 523.16, 960., 960., 0.06, 0.002, -0.004, -0.0006],
-            body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3],
+            body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3], known: None,
         };
         let mut frames = Vec::new();
         for i in 0..n {

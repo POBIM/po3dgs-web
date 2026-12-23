@@ -142,11 +142,11 @@ export async function reconstructFromPanoramas(capture: PanoramaCapture, options
 }
 
 /**
- * The same for both lenses of a DJI Osmo 360 from `prepareLenses`. The result holds the round frames
+ * The same for both lenses of a 360 degree camera from `prepareLenses`. The result holds the round frames
  * with their fisheye cameras, and a mask that leaves the dark rim out.
  */
 export async function reconstructFromLenses(capture: LensCapture, options: SfmOptions = {}): Promise<SfmReconstruction> {
-  return place(capture.photos, options, { lenses: { mask: capture.mask } });
+  return place(capture.photos, options, { lenses: { mask: capture.mask, radius: capture.radius, models: capture.models } });
 }
 
 /** The masks of a panorama would have to reach its training views as well, or the two would disagree. */

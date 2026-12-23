@@ -71,7 +71,7 @@ mod tests {
             height: 48,
             params: vec![50., 32., 24., k],
             body_from_sensor_qwxyz: [1., 0., 0., 0.],
-            body_from_sensor_xyz: [0.; 3],
+            body_from_sensor_xyz: [0.; 3], known: None,
         }
     }
 

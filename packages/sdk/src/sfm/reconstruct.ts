@@ -6,6 +6,7 @@
  */
 import type { PomapSession } from "../../pkg-pomap/pomap_wasm.js";
 import { viewCount, viewName, type ViewPlan } from "../cameras/layout";
+import type { LensModel } from "../cameras/insta360";
 import { joinMasks, lensDisc } from "../cameras/lenses";
 import type { LomaFeatures, LomaMatches } from "../loma";
 import { decodeMask, encodeMask, featuresOutsideMask, maskToPixels, pixelsToMask, resizeMask } from "../masks/apply";
@@ -55,7 +56,13 @@ export interface MappingOptions {
   /** The photos are panoramas. */
   panoramas?: PanoramaViews;
   /** The photos are the frames of two fisheye lenses, all of one size: `front_…`, then `back_…`. */
-  lenses?: { mask: Blob };
+  lenses?: {
+    /** White where the lenses see something, a disc of `radius`, as a share of the frame. */
+    mask: Blob;
+    radius: number;
+    /** What the camera says about its lenses, front and back; without it those of a DJI Osmo 360. */
+    models: [LensModel, LensModel] | null;
+  };
 }
 
 /** What the desktop app sets for panoramas (`Options::panoramas` in pomap-core). */
@@ -218,7 +225,7 @@ export async function reconstruct(
 
   const started = performance.now();
   const { panoramas, lenses: fisheye } = options;
-  const settings: Record<string, unknown> = { ...frontend.mapperOptions, ...(panoramas && PANORAMA_MAPPER), ...(fisheye && { capture: "dual_fisheye" }) };
+  const settings: Record<string, unknown> = { ...frontend.mapperOptions, ...(panoramas && PANORAMA_MAPPER), ...(fisheye && { capture: "dual_fisheye", lens_models: fisheye.models }) };
   let disc: PhotoMask | null = null;
   if (options.fieldOfView) settings.fallback_fov_deg = options.fieldOfView;
   const descriptors = await Shelf.open(Float32Array, PHOTOS_AT_HAND);
@@ -255,7 +262,7 @@ export async function reconstruct(
       if (fisheye) {
         // As on the desktop the best are chosen first, and those in the dark rim or on what is to be
         // left out are lost.
-        disc ??= { width: all.width, height: all.height, data: lensDisc(all.width) };
+        disc ??= { width: all.width, height: all.height, data: lensDisc(all.width, fisheye.radius) };
         const { mask } = photos[i];
         const seen = mask ? joinMasks(disc, await decodeMask(mask)) : disc;
         const keep = (from: LomaFeatures) => pick(from, featuresOutsideMask(seen, from.width, from.height, from.keypoints));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { codecString } from "../src/video/mp4.ts";
+import { codecString, wholeHevcConfig } from "../src/video/mp4.ts";
 import { SlotPicker, keepSharp, laplacianVariance, planSampling, type Picked } from "../src/video/select.ts";
 
 test("codec strings follow RFC 6381", () => {
@@ -11,6 +11,21 @@ test("codec strings follow RFC 6381", () => {
   assert.equal(codecString("dvh1", hvcC), "hvc1.1.6.L123.B0");
   assert.equal(codecString("av01", Uint8Array.of(0x81, 0x09, 0x00)), "av01.0.09M.08");
   assert.equal(codecString("mp4v", Uint8Array.of(0)), null);
+});
+
+test("an HEVC record without its profile gets it from the picture settings", () => {
+  // Main 10, level 6.1, with a byte in between that keeps two zeros from being followed by a third.
+  const sps = [0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0xb7, 0xa0];
+  const vps = [0x40, 0x01, 0x0c];
+  const unit = (type: number, bytes: number[]) => [0x80 | type, 0, 1, 0, bytes.length, ...bytes];
+  const record = (known: number[]) => Uint8Array.from([1, ...known, ...Array(9).fill(0xf0), 2, ...unit(32, vps), ...unit(33, sps)]);
+  const whole = [0x02, 0x20, 0, 0, 0, 0xb0, 0, 0, 0, 0, 0, 0xb7];
+  assert.deepEqual(wholeHevcConfig(record(Array(12).fill(0))), record(whole));
+  assert.equal(codecString("hvc1", wholeHevcConfig(record(Array(12).fill(0)))), "hvc1.2.4.L183.B0");
+  const known = record(whole);
+  assert.equal(wholeHevcConfig(known), known);
+  const without = Uint8Array.of(1, ...Array(21).fill(0), 0);
+  assert.equal(wholeHevcConfig(without), without);
 });
 
 test("a flat picture has no sharpness and a checkerboard has plenty", () => {

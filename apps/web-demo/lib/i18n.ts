@@ -155,8 +155,8 @@ const STRINGS = {
     "Drop a video or photo set here",
   ],
   "drop.formats": [
-    "รองรับวิดีโอ .mp4 .mov .webm · รูปภาพ .jpg .png .webp (5 ภาพขึ้นไป) · กล้อง 360° และ .osv ของ DJI Osmo 360 · หรือโฟลเดอร์ COLMAP",
-    "Supports .mp4 .mov .webm video · .jpg .png .webp photos (5 or more) · 360° cameras and .osv of the DJI Osmo 360 · or a COLMAP folder",
+    "รองรับวิดีโอ .mp4 .mov .webm · รูปภาพ .jpg .png .webp (5 ภาพขึ้นไป) · กล้อง 360° รวมไฟล์ดิบ .osv (DJI Osmo 360) และ .insv (Insta360) · หรือโฟลเดอร์ COLMAP",
+    "Supports .mp4 .mov .webm video · .jpg .png .webp photos (5 or more) · 360° cameras, with raw .osv (DJI Osmo 360) and .insv (Insta360) · or a COLMAP folder",
   ],
   "drop.pick_photos": ["เลือกชุดรูปภาพ…", "Upload Photos…"],
   "drop.pick_video": ["เลือกวิดีโอ…", "Upload Video…"],
@@ -186,6 +186,7 @@ const STRINGS = {
   "capture.equirect": ["กล้อง 360° (ภาพต่อแล้ว)", "360° (stitched)"],
   "capture.equirect.hint": ["ภาพ/วิดีโอ 2:1 เช่น Insta360, Theta", "2:1 photos/video, e.g. Insta360, Theta"],
   "capture.osv": ["Osmo 360 (.osv)", "Osmo 360 (.osv)"],
+  "capture.insv": ["Insta360 {0} (.insv)", "Insta360 {0} (.insv)"],
   "capture.osv.hint": [
     "ใช้ภาพเลนส์ fisheye หน้า–หลังโดยตรง ไม่ต้องต่อภาพ",
     "Uses both fisheye lenses directly, no stitching",
@@ -193,10 +194,6 @@ const STRINGS = {
   "input.lenses": ["2 เลนส์ × {0}px", "2 lenses × {0}px"],
   "import.staged.preview": ["ภาพตัวอย่างจากกลางวิดีโอ", "A picture from the middle of the video"],
   "import.staged.preview_loading": ["กำลังโหลดภาพตัวอย่าง…", "Loading a preview…"],
-  "import.insta360_raw": [
-    "ไฟล์ .insv เป็นไฟล์ดิบของ Insta360 ที่ยังไม่ได้ต่อภาพ — ส่งออกเป็นวิดีโอ 360 (2:1) เช่น .mp4 จากแอป Insta360 ก่อน แล้วเลือกไฟล์นั้น",
-    "An .insv file is what an Insta360 records, not stitched yet. Export it as a 360 video (2:1), such as .mp4, in the Insta360 app and choose that file.",
-  ],
   "import.not_erp": [
     "ไฟล์นี้ไม่ใช่ภาพ 360 แบบ 2:1 — ถ้าถ่ายกล้องธรรมดาให้เลือก “กล้องทั่วไป”",
     "This is not a 2:1 360 image; choose “Regular camera” for normal footage",
@@ -204,8 +201,8 @@ const STRINGS = {
   "import.configure": ["ตั้งค่าก่อน →", "Configure →"],
   "import.build_now": ["เริ่มสร้างโมเดล", "Build the model"],
   "import.drop_error": [
-    "กรุณาวางไฟล์วิดีโอ (.mp4/.mov/.webm/.osv) หรือรูปภาพอย่างน้อย 2 รูป (.jpg/.png/.webp)",
-    "Please drop a video (.mp4/.mov/.webm/.osv) or at least 2 photos (.jpg/.png/.webp)",
+    "กรุณาวางไฟล์วิดีโอ (.mp4/.mov/.webm/.osv/.insv) หรือรูปภาพอย่างน้อย 2 รูป (.jpg/.png/.webp)",
+    "Please drop a video (.mp4/.mov/.webm/.osv/.insv) or at least 2 photos (.jpg/.png/.webp)",
   ],
 
   // Settings page
@@ -259,8 +256,8 @@ const STRINGS = {
   "leave_out.animals": ["สัตว์", "Animals"],
   "leave_out.sky": ["ท้องฟ้า", "Sky"],
   "leave_out.osv": [
-    "ไฟล์ .osv: ตัดขอบเลนส์ fisheye ที่มืดออกให้อัตโนมัติ และตัดท้องฟ้าออกตั้งแต่แรกเหมือนแอป desktop",
-    ".osv: the dark fisheye rim is always masked, and the sky is left out from the start, as in the desktop app",
+    "ไฟล์ .osv และ .insv: ตัดขอบเลนส์ fisheye ที่มืดออกให้อัตโนมัติ และตัดท้องฟ้าออกตั้งแต่แรกเหมือนแอป desktop",
+    ".osv and .insv: the dark fisheye rim is always masked, and the sky is left out from the start, as in the desktop app",
   ],
   "leave_out.not_360": [
     "ยังตัดคนหรือท้องฟ้าออกจากภาพ 360° ที่ต่อแล้วไม่ได้ ไฟล์ .osv และภาพจากกล้องทั่วไปทำได้",
@@ -406,6 +403,14 @@ const STRINGS = {
   "error.camera_not-osv": [
     "ไฟล์ .osv นี้ไม่มีวิดีโอจากเลนส์ทั้งสอง",
     "This .osv file does not hold the video of both lenses",
+  ],
+  "error.camera_insv-pair": [
+    "กล้องรุ่นนี้บันทึกแยกไฟล์ละเลนส์ — เลือกพร้อมกันทั้งสองไฟล์ คือไฟล์ที่มี _00_ และ _10_ ในชื่อ",
+    "This camera writes one file for each lens. Choose both together: the one with _00_ and the one with _10_ in its name",
+  ],
+  "error.camera_not-insv": [
+    "อ่านภาพจากเลนส์ทั้งสองในไฟล์ .insv นี้ไม่ได้ — ส่งออกเป็นวิดีโอ 360 (2:1) จากแอป Insta360 แล้วใช้ไฟล์นั้นแทน",
+    "The pictures of both lenses cannot be read from this .insv file. Export it as a 360 video (2:1) in the Insta360 app and use that instead",
   ],
   "error.model_unknown": ["ไฟล์นี้ไม่ใช่โมเดล PLY, SOG หรือ SPZ", "This is not a PLY, SOG or SPZ model"],
   "error.model_unsupported": ["ยังเปิดไฟล์แบบนี้ไม่ได้", "This variant of the file cannot be read yet"],

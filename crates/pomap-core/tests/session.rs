@@ -27,7 +27,7 @@ fn sensor() -> Sensor {
         height: 1920,
         params: vec![FOCAL, 540., 960., K],
         body_from_sensor_qwxyz: [1., 0., 0., 0.],
-        body_from_sensor_xyz: [0.; 3],
+        body_from_sensor_xyz: [0.; 3], known: None,
     }
 }
 

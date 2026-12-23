@@ -306,7 +306,7 @@ mod tests {
 
     fn fisheye(n:u32)->Scene {
         let mut s=scene("pinhole");
-        s.sensors=(1..=2).map(|id|crate::scene::Sensor{id,model:"OPENCV_FISHEYE".into(),width:8,height:8,params:vec![],body_from_sensor_qwxyz: [1.,0.,0.,0.], body_from_sensor_xyz: [0.; 3]}).collect();
+        s.sensors=(1..=2).map(|id|crate::scene::Sensor{id,model:"OPENCV_FISHEYE".into(),width:8,height:8,params:vec![],body_from_sensor_qwxyz: [1.,0.,0.,0.], body_from_sensor_xyz: [0.; 3], known: None}).collect();
         let half=n/2;
         s.frames=(1..=n).map(|id|crate::scene::Frame{id,order:if id<=half {id} else {10000+id},
             views:vec![crate::scene::View{sensor_id:if id<=half {1} else {2},name:String::new(),mask:None}]}).collect();

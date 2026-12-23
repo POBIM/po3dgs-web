@@ -11,6 +11,7 @@ import {
   createProjectStore,
   downloadBytes,
   initWebGpu,
+  lensPair,
   mapOfSaved,
   previewVideo,
   readSplats,
@@ -138,13 +139,13 @@ const CLOUD_MS = 2000;
 const CLOUD_SHARE = 0.03;
 const SPEED_WINDOW_MS = 1000;
 const PHOTO = /\.(jpe?g|png|webp)$/i;
-/** What an Insta360 records, before its app has stitched it. */
-const INSTA360_RAW = /\.insv$/i;
+/** Cameras whose two fisheye pictures are used as they are. */
+const hasTwoLenses = (camera: CameraKind | undefined) => camera === "osv" || camera === "insv";
 
 type ColmapFiles = Pick<SfmReconstruction, "camerasBin" | "imagesBin" | "points3dBin">;
 
 /** Pictures per second of video, as in the desktop app. Every moment of an Osmo 360 gives two. */
-const fpsOf = (camera: CameraKind | undefined) => String(camera === "osv" ? 1 : VIDEO_FPS);
+const fpsOf = (camera: CameraKind | undefined) => String(hasTwoLenses(camera) ? 1 : VIDEO_FPS);
 
 function settingsOf(id: DeviceProfileId, camera?: CameraKind): SettingsForm {
   const p = DEVICE_PROFILES[id];
@@ -363,7 +364,7 @@ class StudioSession {
 
   /** As in the desktop app, the sky of an Osmo 360 is left out unless the user wants it. */
   private leaveOutFor(camera: CameraKind | undefined): MaskTargets {
-    return { ...(camera === "osv" && { sky: true }), ...this.leaveOutChosen };
+    return { ...(hasTwoLenses(camera) && { sky: true }), ...this.leaveOutChosen };
   }
 
   editViews = (views: Partial<ViewSettings>): void => this.set({ views: { ...this.state.views, ...views } });
@@ -408,7 +409,7 @@ class StudioSession {
   /** The pictures come from an ordinary camera, or are stitched 360 degree ones after all. */
   setCamera = (camera: "normal" | "equirect"): void => {
     const { staged } = this.state;
-    if (staged && staged.camera !== "osv") this.stage({ ...staged, camera });
+    if (staged && !hasTwoLenses(staged.camera)) this.stage({ ...staged, camera });
   };
 
   clearStaged = (): void => this.stage(null);
@@ -436,26 +437,25 @@ class StudioSession {
     });
   };
 
-  stageVideo = async (file: File): Promise<void> => {
-    if (INSTA360_RAW.test(file.name)) {
-      this.stage(null, this.t("import.insta360_raw"));
-      return;
-    }
+  /** One video. Of several files only the two of an Insta360 with one for each lens belong together. */
+  stageVideo = async (chosen: File[]): Promise<void> => {
+    const files: File[] = lensPair(chosen) ?? chosen.slice(0, 1);
+    const [file] = files;
     await this.stageRead(async () => {
-      const seen = await recognizeVideo(file);
+      const seen = await recognizeVideo(files);
       return {
         kind: "video",
         camera: seen?.kind ?? "normal",
         seen,
-        files: [file],
+        files,
         label: file.name,
-        totalBytes: file.size,
+        totalBytes: files.reduce((sum, f) => sum + f.size, 0),
         thumbUrl: undefined,
       };
     });
     const isStaged = () => this.state.staged?.files[0] === file;
     if (!isStaged()) return;
-    const picture = await previewVideo(file).catch(() => null);
+    const picture = await previewVideo(files).catch(() => null);
     // The camera may have been corrected in the meantime, or another file chosen.
     if (isStaged()) this.set({ staged: { ...this.state.staged!, thumbUrl: picture && URL.createObjectURL(picture) } });
   };
@@ -476,8 +476,8 @@ class StudioSession {
 
   stageDropped = (files: File[]): void => {
     if (files.length === 0) return;
-    const video = files.find((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv|osv|insv)$/i.test(f.name));
-    if (video) void this.stageVideo(video);
+    const videos = files.filter((f) => f.type.startsWith("video/") || /\.(mp4|mov|webm|m4v|mkv|osv|insv)$/i.test(f.name));
+    if (videos.length > 0) void this.stageVideo(videos);
     else if (files.some((f) => /^(cameras|images|points3d)\.(bin|txt)$/i.test(f.name))) this.stageColmap(files);
     else void this.stagePhotos(files);
   };
@@ -527,8 +527,8 @@ class StudioSession {
       };
       this.log(`Placing the cameras of ${staged.label}…`);
       const { trainer, sfm } =
-        camera === "osv"
-          ? await GaussianTrainer.createFromLenses(files[0], { ...options, capture: { fps: videoFps, maxPhotos: videoFrames } })
+        hasTwoLenses(camera)
+          ? await GaussianTrainer.createFromLenses(files, { ...options, capture: { fps: videoFps, maxPhotos: videoFrames } })
           : camera === "equirect"
             ? await GaussianTrainer.createFromPanoramas(source === "video" ? files[0] : files, {
                 ...options,

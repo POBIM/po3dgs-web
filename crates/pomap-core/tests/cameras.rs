@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // The first four tests are adapted from POMap tests/projection.rs (f4d9086); see NOTICE.
-//! Panoramas with their flat views, and the two lenses of a DJI Osmo 360: whole sessions from
+//! Panoramas with their flat views, and the two lenses of a 360 degree camera: whole sessions from
 //! features to COLMAP files.
 use nalgebra::{UnitQuaternion, Vector3};
 use pomap_core::{
-    Capture, ImageInput, Options, Session,
+    Capture, ImageInput, LensModel, Options, Session,
     colmap::{self, Lens},
     geometry::Pose,
     model::{Model, Observation, Point},
@@ -29,7 +29,7 @@ fn panorama(width: u32) -> Sensor {
         height: width / 2,
         params: vec![],
         body_from_sensor_qwxyz: [1., 0., 0., 0.],
-        body_from_sensor_xyz: [0.; 3],
+        body_from_sensor_xyz: [0.; 3], known: None,
     }
 }
 
@@ -273,18 +273,33 @@ fn a_panorama_capture_becomes_views_for_training() {
 
 #[test]
 fn two_fixed_lenses_are_placed_as_one_camera() {
+    // Not quite the lens that the session starts from.
+    let lens = vec![440., 440., 800., 800., 0.066, 0.0019, -0.0038, -0.0006];
+    place_two_lenses([lens.clone(), lens], None);
+}
+
+#[test]
+fn lenses_with_a_known_model_stay_close_to_it() {
+    // About those of an Insta360 X5: unlike a DJI Osmo 360, and a little beside the middle.
+    let lens = |focal: f64, cx: f64, cy: f64, k1: f64| vec![focal, focal, cx, cy, k1, 0.0243, -0.0091, 0.0005];
+    let model = |cx: f64, cy: f64| LensModel { focal: 0.268, cx, cy, k: [0.0182, 0.0243, -0.0091, 0.0005] };
+    place_two_lenses([lens(429.6, 800., 804.6, 0.0190), lens(430.1, 804.2, 801.4, 0.0175)], Some([model(0.5, 0.5029), model(0.5026, 0.5009)]));
+}
+
+/// Walks with two lenses that see like `lenses` (COLMAP OPENCV_FISHEYE), and has them placed.
+fn place_two_lenses(lenses: [Vec<f64>; 2], lens_models: Option<[LensModel; 2]>) {
     const SIZE: u32 = 1600;
     let (poses, points) = walk(1600);
-    // Not quite the lens that the session starts from, nor quite back to back.
-    let lens = Sensor {
+    let lenses = lenses.map(|params| Sensor {
         id: 1,
         model: "OPENCV_FISHEYE".into(),
         width: SIZE,
         height: SIZE,
-        params: vec![440., 440., 800., 800., 0.066, 0.0019, -0.0038, -0.0006],
+        params,
         body_from_sensor_qwxyz: [1., 0., 0., 0.],
-        body_from_sensor_xyz: [0.; 3],
-    };
+        body_from_sensor_xyz: [0.; 3], known: None,
+    });
+    // Not quite back to back.
     let back_from_front = UnitQuaternion::from_euler_angles(0.02, std::f64::consts::PI - 0.03, -0.01);
     let baseline = Vector3::new(0.002, -0.004, -0.03);
     let back = |front: &Pose| {
@@ -296,7 +311,9 @@ fn two_fixed_lenses_are_placed_as_one_camera() {
     let mut noise = Noise(11);
     let photos: Vec<Vec<(usize, [f32; 2])>> = truth
         .iter()
-        .map(|pose| {
+        .enumerate()
+        .map(|(i, pose)| {
+            let lens = &lenses[i / CAMERAS];
             let seen = points.iter().enumerate().filter_map(|(id, p)| {
                 let ray = pose.transform(*p);
                 // The lens sees 92 degrees to every side.
@@ -311,7 +328,7 @@ fn two_fixed_lenses_are_placed_as_one_camera() {
     // The second half of the points is left to completion.
     let early = |photo: usize| photos[photo].iter().take_while(|(id, _)| *id < 800).count();
 
-    let mut session = Session::new(Options { capture: Capture::DualFisheye, ..Options::default() }).unwrap();
+    let mut session = Session::new(Options { capture: Capture::DualFisheye, lens_models, ..Options::default() }).unwrap();
     for (i, photo) in photos.iter().enumerate() {
         let name = format!("{}_{:06}.jpg", ["front", "back"][i / CAMERAS], i % CAMERAS + 1);
         let keypoints: Vec<f32> = photo.iter().flat_map(|(_, p)| *p).collect();
@@ -380,8 +397,9 @@ fn two_fixed_lenses_are_placed_as_one_camera() {
     assert_eq!((stats.registered_images, stats.pass, stats.quality_passed), (2 * CAMERAS, "fine", true), "{:?}", stats.warnings);
     assert!(stats.num_points > before + 400, "{before} points, then {}", stats.num_points);
     assert!(stats.mean_reproj_error_px < 0.3, "{}", stats.mean_reproj_error_px);
-    for sensor in &stats.sensors {
-        assert!((sensor.params[0] - 440.).abs() < 1.5 && (sensor.params[4] - 0.066).abs() < 4e-3, "{:?}", sensor.params);
+    for (sensor, lens) in stats.sensors.iter().zip(&lenses) {
+        let off = |i: usize| (sensor.params[i] - lens.params[i]).abs();
+        assert!(off(0) < 1.5 && off(2) < 1.5 && off(3) < 1.5 && off(4) < 4e-3, "{:?}, not {:?}", sensor.params, lens.params);
     }
 
     let found: Vec<Pose> = session.model().unwrap().0.poses.values().cloned().collect();

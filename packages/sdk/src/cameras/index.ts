@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-import type { CameraProblem } from "./detect";
 import type { LensRequest, LensResult } from "./lenses.worker";
 import type { PanoramaRequest, PanoramaResult } from "./panoramas.worker";
 import { workerName } from "../resources/names";
@@ -7,12 +6,16 @@ import { PHOTO_MEMORY } from "../resources/room";
 import type { Sampling } from "../video/select";
 import type { PipelineListener } from "../pipeline";
 import { reportTaking } from "../video/taking";
-import { CameraInputError } from "./detect";
+import type { LensModel } from "./insta360";
 import { DEFAULT_VIEWS, type ViewPlan, type ViewSettings } from "./layout";
 import { lensName, momentsOf } from "./lenses";
+import { CameraInputError, type CameraProblem } from "./problems";
 
-export { CameraInputError, recognizePhotos, recognizeVideo, type CameraKind, type CameraProblem, type Recognized } from "./detect";
+export { recognizePhotos, recognizeVideo, type CameraKind, type Recognized } from "./detect";
+export { CameraInputError, type CameraProblem } from "./problems";
+export type { LensModel } from "./insta360";
 export { previewVideo } from "./preview";
+export { isInsv, lensPair } from "./sources";
 export { DEFAULT_VIEWS, planPanoramas, planViews, viewCount, viewName, type PanoramaBudget, type ViewAspect, type ViewLayout, type ViewPlan, type ViewSettings } from "./layout";
 
 interface CaptureOptions {
@@ -69,7 +72,7 @@ export interface PanoramaCapture {
   dropped: number;
 }
 
-/** A capture of a DJI Osmo 360, ready for `reconstructFromLenses`. */
+/** A capture of a camera with two fisheye lenses, ready for `reconstructFromLenses`. */
 export interface LensCapture {
   /** All frames of the front lens in capture order, then those of the back lens. */
   photos: File[];
@@ -80,6 +83,9 @@ export interface LensCapture {
   /** Edge of the square frames, and of those in the file. */
   size: number;
   lensSize: number;
+  /** Radius of what the lenses see, as a share of the frame, and how they see where the file tells it. */
+  radius: number;
+  models: [LensModel, LensModel] | null;
   durationSec: number;
   /** Blurred photos that were left out, of both lenses together. */
   dropped: number;
@@ -159,15 +165,16 @@ export async function preparePanoramas(source: File | File[], options: PanoramaO
 }
 
 /**
- * Takes frames of both lenses from the .osv file of a DJI Osmo 360, always two of one moment. Throws
- * a `CameraInputError` when the file has no two lenses.
+ * Takes frames of both lenses from the .osv file of a DJI Osmo 360 or the .insv file of an Insta360 (or
+ * its two files, one for each lens), always two of one moment. Throws a `CameraInputError` when there
+ * are no two lenses.
  */
-export async function prepareLenses(file: File, options: LensOptions = {}): Promise<LensCapture> {
+export async function prepareLenses(source: File | readonly File[], options: LensOptions = {}): Promise<LensCapture> {
   options.signal?.throwIfAborted();
   options.onProgress?.("Reading the video…", 0);
   const { moments, ...about } = await runWorker<LensResult>(
     new Worker(new URL("./lenses.worker.ts", import.meta.url), { type: "module", name: workerName("video") }),
-    { file, maxMoments: momentsOf(options.maxPhotos ?? 600), ...settings(options, 1) },
+    { files: source instanceof File ? [source] : [...source], maxMoments: momentsOf(options.maxPhotos ?? 600), ...settings(options, 1) },
     "Taking pictures of both lenses",
     options
   );
@@ -178,6 +185,8 @@ export async function prepareLenses(file: File, options: LensOptions = {}): Prom
     mask: about.mask,
     size: about.size,
     lensSize: about.lensSize,
+    radius: about.radius,
+    models: about.models,
     durationSec: about.durationSec,
     dropped: 2 * about.dropped,
   };

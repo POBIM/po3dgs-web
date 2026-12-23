@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT
 /**
- * Frames of both lenses of a DJI Osmo 360, taken at the same moments. The file holds the two round
- * pictures as two video tracks with one clock; nothing is stitched.
+ * Frames of both lenses of a DJI Osmo 360 or an Insta360, taken at the same moments. The round
+ * pictures are in two video tracks with one clock, or side by side in one; nothing is stitched.
  */
 import "../resources/probe";
 import { ANALYSIS_WIDTH, SlotPicker, keepSharp, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
-import { readContainer } from "./container";
 import { decodeTrack, decoderFor, trackDuration } from "./decode";
-import { CameraInputError, lensTracks, type CameraProblem } from "./detect";
-import { Pairing, lensDisc, lensSharpness, planLenses, type LensBudget } from "./lenses";
+import type { LensModel } from "./insta360";
+import { Pairing, lensDisc, lensSharpness, planLenses, usedRadius, type LensBudget } from "./lenses";
+import { CameraInputError, type CameraProblem } from "./problems";
+import { openLenses } from "./sources";
 
 export interface LensRequest {
-  file: File;
+  /** One file, or two of an Insta360 that writes one for each lens. */
+  files: File[];
   budget: LensBudget;
   /** Moments a second, the moments compared for each, and the most moments to take. */
   fps: number;
@@ -28,6 +30,9 @@ export interface LensResult {
   /** Edge of the frames, and of those in the file. */
   size: number;
   lensSize: number;
+  /** Radius of what the lenses see, as a share of the frame, and how they see where the file tells it. */
+  radius: number;
+  models: [LensModel, LensModel] | null;
   durationSec: number;
   /** Blurred moments that were left out. */
   dropped: number;
@@ -48,10 +53,10 @@ function square(size: number): OffscreenCanvasRenderingContext2D {
   return context;
 }
 
-async function maskFile(size: number): Promise<Blob> {
+async function maskFile(size: number, radius: number): Promise<Blob> {
   const context = square(size);
   const pixels = context.createImageData(size, size);
-  lensDisc(size).forEach((value, i) => pixels.data.set([value, value, value, 255], 4 * i));
+  lensDisc(size, radius).forEach((value, i) => pixels.data.set([value, value, value, 255], 4 * i));
   context.putImageData(pixels, 0, 0);
   return context.canvas.convertToBlob({ type: "image/png" });
 }
@@ -59,15 +64,24 @@ async function maskFile(size: number): Promise<Blob> {
 type Moment = [front: VideoFrame, back: VideoFrame];
 const close = (moment: Moment) => moment.forEach((frame) => frame.close());
 
-async function takeMoments({ file, ...req }: LensRequest): Promise<LensResult> {
-  const container = await readContainer(file);
-  const lenses = container && lensTracks(container);
-  if (!lenses) throw new CameraInputError("not-osv", "An OSV file needs two square fisheye video tracks of equal size.");
-  const tracks = lenses.map((i) => container.tracks[i]);
-  const configs = await Promise.all(tracks.map(decoderFor));
-  const lensSize = tracks[0].width;
+/** Both halves of a frame that has the pictures side by side. */
+function halves(frame: VideoFrame, size: number): Moment {
+  const half = (x: number) => new VideoFrame(frame, { visibleRect: { x, y: 0, width: size, height: size } });
+  try {
+    return [half(0), half(size)];
+  } finally {
+    frame.close();
+  }
+}
 
-  const durationSec = Math.min(...tracks.map(trackDuration));
+async function takeMoments({ files, ...req }: LensRequest): Promise<LensResult> {
+  const source = await openLenses(files);
+  if (!source) throw new CameraInputError("not-osv", "An OSV file needs two square fisheye video tracks of equal size.");
+  const { videos, sideBySide, models, size: lensSize } = source;
+  const configs = await Promise.all(videos.map(({ video }) => decoderFor(video)));
+  const radius = usedRadius(models);
+
+  const durationSec = Math.min(...videos.map(({ video }) => trackDuration(video)));
   const wanted = planSampling(durationSec, req.fps, req.candidates, req.maxMoments).slots;
   const { size, moments } = planLenses(lensSize, wanted, req.budget);
   const sampling = planSampling(durationSec, req.fps, req.candidates, moments);
@@ -78,7 +92,7 @@ async function takeMoments({ file, ...req }: LensRequest): Promise<LensResult> {
   analysis.imageSmoothingQuality = "medium";
   const sharpness = (frame: VideoFrame) => {
     analysis.drawImage(frame, 0, 0, ANALYSIS_WIDTH, ANALYSIS_WIDTH);
-    return lensSharpness(analysis.getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_WIDTH).data, ANALYSIS_WIDTH);
+    return lensSharpness(analysis.getImageData(0, 0, ANALYSIS_WIDTH, ANALYSIS_WIDTH).data, ANALYSIS_WIDTH, radius);
   };
   const canvases = [square(size), square(size)];
   const draw = (frame: VideoFrame, lens: number) => {
@@ -106,24 +120,30 @@ async function takeMoments({ file, ...req }: LensRequest): Promise<LensResult> {
 
   const picker = new SlotPicker<Moment>(sampling, close);
   const seconds = (frame: VideoFrame) => frame.timestamp / 1e6;
+  // The weaker lens counts, so that one sharp picture cannot hide a blurred one.
+  const offer = (moment: Moment) => write(picker.offer(seconds(moment[0]), Math.min(...moment.map(sharpness)), moment));
   const pairing = new Pairing<VideoFrame>(
     seconds,
-    // The weaker lens counts, so that one sharp picture cannot hide a blurred one.
-    (front, back) => write(picker.offer(seconds(front), Math.min(sharpness(front), sharpness(back)), [front, back])),
+    (front, back) => offer([front, back]),
     (frame) => frame.close()
   );
   await Promise.all(
-    ([0, 1] as const).map(async (lens) => {
+    videos.map(async ({ file, video }, i) => {
+      const lens = i as 0 | 1;
       const config = configs[lens];
       if (!config) {
-        throw new Error(`This browser cannot decode the ${lensSize}x${lensSize} video of this camera (${tracks[lens].codec}). Try Chrome or Edge on a computer whose graphics chip decodes 10-bit H.265.`);
+        throw new Error(`This browser cannot decode the ${video.width}x${video.height} video of this camera (${video.codec}). Try Chrome or Edge on a computer whose graphics chip decodes 10-bit H.265.`);
       }
       const pool = new SlotPicker<never>(sampling, () => undefined);
       await decodeTrack(
         file,
-        tracks[lens],
+        video,
         config,
-        (frame) => (pool.wants(seconds(frame)) ? pairing.add(lens, frame) : frame.close()),
+        (frame) => {
+          if (!pool.wants(seconds(frame))) frame.close();
+          else if (sideBySide) offer(halves(frame, lensSize));
+          else pairing.add(lens, frame);
+        },
         () => (waiting > 1 ? writing : pairing.ahead(lens))
       );
       pairing.end(lens);
@@ -135,9 +155,11 @@ async function takeMoments({ file, ...req }: LensRequest): Promise<LensResult> {
   const kept = keepSharp(made);
   return {
     moments: kept.map(({ time, item }) => ({ time, frames: item })),
-    mask: await maskFile(size),
+    mask: await maskFile(size, radius),
     size,
     lensSize,
+    radius,
+    models,
     durationSec,
     dropped: made.length - kept.length,
   };

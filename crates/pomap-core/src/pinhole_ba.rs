@@ -172,6 +172,11 @@ fn pixel_cost(r: f64) -> f64 {
     if r <= 2. { 0.5 * r * r } else { 2. * (r - 1.) }
 }
 
+/// How far a lens may turn out to be from what its maker says: guards in front of the lenses change
+/// the scale by 2 to 3 %, and units differ by a little.
+const KNOWN_FOCAL: f64 = 0.05;
+const KNOWN_K1: f64 = 0.02;
+
 const RIG_HUBER: f64 = 12.0;
 const RIG_ROT_SIGMA_DEG: f64 = 0.25;
 
@@ -839,6 +844,11 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
                 if n == 2 {
                     // SIMPLE_RADIAL k sits after f,cx,cy; fisheye k1 after fx,fy,cx,cy.
                     s.params[if s.model == "OPENCV_FISHEYE" { 4 } else { 3 }] += step[offset + 1];
+                }
+                if let Some([focal, k1]) = s.known {
+                    s.params[0] = s.params[0].clamp(focal * (1. - KNOWN_FOCAL), focal * (1. + KNOWN_FOCAL));
+                    s.params[1] = s.params[0];
+                    s.params[4] = s.params[4].clamp(k1 - KNOWN_K1, k1 + KNOWN_K1);
                 }
                 valid &= s.validate().is_ok();
                 let [fx, fy, _, _] = intrinsics(s);

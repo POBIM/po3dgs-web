@@ -113,7 +113,7 @@ pub fn ring_sensors_aspect(
                 height: size,
                 params: vec![focal, focal, width as f64 / 2., size as f64 / 2.],
                 body_from_sensor_qwxyz: [q.w, q.i, q.j, q.k],
-                body_from_sensor_xyz: [0.; 3],
+                body_from_sensor_xyz: [0.; 3], known: None,
             }
         })
         .collect())

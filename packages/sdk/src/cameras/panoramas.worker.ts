@@ -7,8 +7,9 @@ import "../resources/probe";
 import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
 import { readContainer } from "./container";
 import { decodeTrack, decoderFor, trackDuration } from "./decode";
-import { CameraInputError, checkPanoramas, type CameraProblem } from "./detect";
+import { checkPanoramas } from "./detect";
 import { planPanoramas, type PanoramaBudget, type ViewPlan, type ViewSettings } from "./layout";
+import { CameraInputError, type CameraProblem } from "./problems";
 import { PanoramaProjector, type ProjectedPanorama } from "./projector";
 
 export interface PanoramaRequest {

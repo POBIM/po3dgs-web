@@ -87,6 +87,36 @@ const hex = (n: number, width = 0) => n.toString(16).toUpperCase().padStart(widt
 const two = (n: number) => String(n).padStart(2, "0");
 
 /** WebCodecs codec string from the sample entry's configuration record (RFC 6381). */
+/**
+ * The HEVC decoder record with its profile, tier and level. Some cameras (Insta360 X4) leave them out
+ * there; the picture settings (SPS) in the same record have them, too.
+ */
+export function wholeHevcConfig(config: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
+  const KNOWN_BYTES = 12;
+  const SPS = 33;
+  if (config.length < 23 || (config[1] & 0x1f) !== 0) return config;
+  let at = 23;
+  for (let arrays = config[22]; arrays > 0 && at + 3 <= config.length; arrays--) {
+    const type = config[at] & 0x3f;
+    let units = (config[at + 1] << 8) | config[at + 2];
+    at += 3;
+    for (; units > 0 && at + 2 <= config.length; units--) {
+      const length = (config[at] << 8) | config[at + 1];
+      const unit = config.subarray(at + 2, at + 2 + length);
+      at += 2 + length;
+      if (type !== SPS) continue;
+      // A 3 after two zeros only keeps the data from looking like the start of a unit.
+      const plain = unit.filter((byte, i) => !(byte === 3 && i >= 2 && unit[i - 1] === 0 && unit[i - 2] === 0));
+      // Two bytes of header and one of numbers come first.
+      if (plain.length < 3 + KNOWN_BYTES) return config;
+      const whole = config.slice();
+      whole.set(plain.subarray(3, 3 + KNOWN_BYTES), 1);
+      return whole;
+    }
+  }
+  return config;
+}
+
 export function codecString(entry: string, config: Uint8Array | undefined): string | null {
   if (!config) return null;
   switch (entry) {
@@ -234,7 +264,8 @@ export async function readMp4Video(file: Blob): Promise<Mp4Video | null> {
     const configBox = entry && CONFIG_BOXES[entry.type];
     if (!configBox) continue;
     const record = boxes(v, entry.start + 78, entry.end).find((b) => b.type === configBox);
-    const config = record && new Uint8Array(v.buffer, v.byteOffset + record.start, record.end - record.start).slice();
+    const stored = record && new Uint8Array(v.buffer as ArrayBuffer, v.byteOffset + record.start, record.end - record.start).slice();
+    const config = stored && configBox === "hvcC" ? wholeHevcConfig(stored) : stored;
     const codec = codecString(entry.type, config);
     if (!codec) continue;
 

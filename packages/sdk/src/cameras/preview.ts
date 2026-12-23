@@ -4,7 +4,7 @@ import { drawUpright } from "../video/draw";
 import type { Mp4Frame, Mp4Video } from "../video/mp4";
 import { readContainer } from "./container";
 import { decoderFor, trackDuration } from "./decode";
-import { lensTracks } from "./detect";
+import { openLenses } from "./sources";
 
 /** Longest edge of the preview in pixels. */
 const PREVIEW_SIZE = 640;
@@ -36,16 +36,17 @@ async function decodeNear(file: Blob, video: Mp4Video, time: number): Promise<Vi
 }
 
 /**
- * A small JPEG of a moment in the middle of the video; of a DJI Osmo 360 both lenses side by side.
- * Null when the file cannot be read or decoded here.
+ * A small JPEG of a moment in the middle of the video; of a camera with two lenses both pictures side
+ * by side. Null when the file cannot be read or decoded here.
  */
-export async function previewVideo(file: Blob): Promise<Blob | null> {
-  const container = await readContainer(file);
-  if (!container || container.tracks.length === 0) return null;
-  const lenses = lensTracks(container);
-  const tracks = lenses ? lenses.map((i) => container.tracks[i]) : [container.tracks[0]];
+export async function previewVideo(source: File | readonly File[]): Promise<Blob | null> {
+  const files = source instanceof File ? [source] : source;
+  const track = (await readContainer(files[0]))?.tracks[0];
+  if (!track) return null;
+  const videos = (await openLenses(files))?.videos ?? [{ file: files[0], video: track }];
+  const tracks = videos.map(({ video }) => video);
   const middle = trackDuration(tracks[0]) / 2;
-  const decoded = await Promise.all(tracks.map((track) => decodeNear(file, track, middle)));
+  const decoded = await Promise.all(videos.map(({ file, video }) => decodeNear(file, video, middle)));
   const frames = decoded.filter((frame) => frame !== null);
   try {
     if (frames.length < tracks.length) return null;

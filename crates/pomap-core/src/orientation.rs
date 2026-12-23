@@ -1048,7 +1048,7 @@ mod tests {
         let rotation = UnitQuaternion::from_matrix(&r);
         let pose = Pose { rotation, translation: -(rotation * c) };
         assert!((pose.center() - c).norm() < 1e-12);
-        let sensor = Sensor { id: 1, model: "PINHOLE".into(), width: 100, height: 100, params: vec![50.0, 50.0, 50.0, 50.0], body_from_sensor_qwxyz: [1.0, 0.0, 0.0, 0.0], body_from_sensor_xyz: [0.; 3] };
+        let sensor = Sensor { id: 1, model: "PINHOLE".into(), width: 100, height: 100, params: vec![50.0, 50.0, 50.0, 50.0], body_from_sensor_qwxyz: [1.0, 0.0, 0.0, 0.0], body_from_sensor_xyz: [0.; 3], known: None };
         let scene = Scene {
             schema_version: 1,
             kind: "pinhole".into(),
@@ -1070,7 +1070,7 @@ mod tests {
         let half_turn = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), std::f64::consts::PI);
         let down = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::FRAC_PI_2);
         let q = |r: UnitQuaternion<f64>| [r.w, r.i, r.j, r.k];
-        let sensor = |id, r| Sensor { id, model: "OPENCV_FISHEYE".into(), width: 100, height: 100, params: vec![50.0, 50.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0], body_from_sensor_qwxyz: q(r), body_from_sensor_xyz: [0.; 3] };
+        let sensor = |id, r| Sensor { id, model: "OPENCV_FISHEYE".into(), width: 100, height: 100, params: vec![50.0, 50.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0], body_from_sensor_qwxyz: q(r), body_from_sensor_xyz: [0.; 3], known: None };
         let view = |sensor_id| View { sensor_id, name: format!("{sensor_id}"), mask: None };
         let scene = Scene {
             schema_version: 1,

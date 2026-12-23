@@ -6,9 +6,11 @@ import "./resolve-ts.ts";
 const { readContainer, videoFocal35mm } = await import("../src/cameras/container.ts");
 const { checkPanoramas, looksEquirect, recognizePhotos, recognizeVideo } = await import("../src/cameras/detect.ts");
 const { DEFAULT_VIEWS, planPanoramas, planViews, viewCameras, viewCount, viewName } = await import("../src/cameras/layout.ts");
-const { joinMasks, lensDisc, lensName, lensSharpness, momentsOf, Pairing, planLenses } = await import("../src/cameras/lenses.ts");
+const { joinMasks, lensDisc, lensName, lensSharpness, momentsOf, OSMO_RADIUS, Pairing, planLenses, usedRadius } = await import("../src/cameras/lenses.ts");
 const { DEVICE_PROFILES } = await import("../src/profile.ts");
 const { keyFrameNear, previewVideo } = await import("../src/cameras/preview.ts");
+const { radiusAt, readInsta360 } = await import("../src/cameras/insta360.ts");
+const { lensPair, openLenses } = await import("../src/cameras/sources.ts");
 const { pictureRoom } = await import("../src/resources/room.ts");
 const { planSampling, samplingOf } = await import("../src/video/select.ts");
 
@@ -69,6 +71,105 @@ test("a stitched video is 360, and only exactly 2:1 can be used so", async () =>
   assert.ok(looksEquirect(1280, 640) && !looksEquirect(1278, 639) && !looksEquirect(2200, 1000));
 });
 
+// ---- Insta360 ----------------------------------------------------------------------------------
+
+/** Of an X3, from the notes of freeKC/raw360-formats (MIT). */
+const X3_LENSES =
+  "2_1.948170_4627.540_4627.460_2967.480_2999.850_-0.029_-0.038_89.510_0.000000_0.000000_0.000000_0.38808271_1.29547262_-3.96876335_0.00178320_-0.00158561_11904_5952_71_1.948170_4615.530_4615.530_8933.200_2998.620_-0.030_-0.086_89.487_-0.000275_0.000160_-0.026903_0.39306432_1.25673521_-3.90715361_-0.00147705_0.00090004_11904_5952_71_199424";
+
+const le32 = (n: number) => [n & 255, (n >> 8) & 255, (n >> 16) & 255, n >>> 24];
+const varint = (n: number): number[] => (n < 128 ? [n] : [(n & 127) | 128, ...varint(Math.floor(n / 128))]);
+const field = (number: number, value: number | string | number[]) => {
+  if (typeof value === "number") return [...varint(number * 8), ...varint(value)];
+  const body = typeof value === "string" ? [...bytes(value)] : value;
+  return [...varint(number * 8 + 2), ...varint(body.length), ...body];
+};
+/** The trailer of a camera; `listed` like the X4 and later, with a list of the records at the end. */
+function trailer(metadata: number[], listed: boolean) {
+  const other = Array(300).fill(7);
+  const record = (id: number, format: number, body: number[]) => [...body, format, id, ...le32(body.length)];
+  const records = listed
+    ? [...record(1, 1, metadata), 0, 0, 0, ...record(3, 0, other)]
+    : [...record(3, 0, other), ...record(1, 1, metadata)];
+  const entry = (id: number, format: number, length: number, at: number) => [id, format, ...le32(length), ...le32(at)];
+  const list = listed ? record(0, 0, [...entry(3, 0, 300, metadata.length + 9), ...entry(1, 1, metadata.length, 0), ...Array(10).fill(0)]) : [];
+  const size = records.length + list.length + 72;
+  return bytes(records, list, Array(32).fill(0), le32(size), le32(3), "8db42d694ccc418790edff439fe026bf");
+}
+const insv = (name: string, tail: Uint8Array | null, ...moov: Uint8Array[]) =>
+  new File([video("v", ...moov), ...(tail ? [tail as BlobPart] : [])], name);
+const cut = [...field(1, 5952), ...field(2, 5952), ...field(3, 5952), ...field(4, 5952)];
+const metadataOf = (model: string, ...more: number[][]) => [...field(2, model), ...field(27, cut), ...field(54, X3_LENSES), ...more.flat()];
+
+test("an Insta360 tells its model and how its lenses see", async () => {
+  for (const listed of [false, true]) {
+    const info = await readInsta360(insv("a.insv", trailer(metadataOf("Insta360 X3"), listed), track(2880, 2880)));
+    assert.equal(info?.model, "Insta360 X3");
+    const [first, second] = info!.lenses!;
+    // The centre of the calibration's canvas, as a share of the picture.
+    assert.ok(Math.abs(first.cx - 2967.48 / 5952) < 1e-9 && Math.abs(second.cx - (8933.2 - 5952) / 5952) < 1e-9);
+    assert.ok(Math.abs(first.cy - 2999.85 / 5952) < 1e-9);
+    // Mei's model at some angles, against the one of the mapper that is fitted to it.
+    for (const degrees of [5, 30, 60, 90, 100]) {
+      const t = (degrees * Math.PI) / 180;
+      const x = Math.sin(t) / (Math.cos(t) + 1.94817);
+      const r = (4627.5 * x * (1 + 0.38808271 * x ** 2 + 1.29547262 * x ** 4 - 3.96876335 * x ** 6)) / 5952;
+      assert.ok(Math.abs(radiusAt(first, degrees) - r) < 1e-4, `${degrees} degrees: ${radiusAt(first, degrees)} and ${r}`);
+    }
+  }
+  // The newer text with five bends, two of them new, says the same when the new ones are 0.
+  const [, ...rest] = X3_LENSES.split("_");
+  const newer = [rest.slice(0, 19), rest.slice(19, 38)].flatMap((l) => [...l.slice(0, 14), 0, 0, ...l.slice(14, 16), ...Array(6).fill(0), ...l.slice(16)]);
+  const x6 = [...field(2, "Insta360 X6"), ...field(27, cut), ...field(111, ["2", ...newer, "394240"].join("_"))];
+  const [old, now] = [metadataOf("Insta360 X3"), x6].map((m) => readInsta360(insv("a.insv", trailer(m, true), track(8, 8))));
+  assert.deepEqual((await now)?.lenses, (await old)?.lenses);
+  assert.equal(await readInsta360(video("a.mp4", track(3840, 3840))), null);
+  assert.equal(await readInsta360(new Blob(["short"])), null);
+  const unread = await readInsta360(insv("a.insv", trailer(field(2, "Insta360 X9"), true), track(8, 8)));
+  assert.deepEqual([unread?.model, unread?.lenses], ["Insta360 X9", null]);
+});
+
+test("the lenses of an Insta360 are in two tracks, two files, or side by side", async () => {
+  const x5 = insv("a.insv", trailer(metadataOf("Insta360 X5", field(80, 1)), true), track(3840, 3840, 5), track(3840, 3840, 4));
+  const tracks = (await openLenses([x5]))!;
+  assert.deepEqual([tracks.sideBySide, tracks.size, tracks.insta360], [false, 3840, "Insta360 X5"]);
+  assert.deepEqual(tracks.videos.map((v) => v.video.frames.length), [4, 5], "the first track holds the second lens");
+  const straight = insv("a.insv", trailer(metadataOf("Insta360 X9", field(80, 2)), true), track(3840, 3840, 5), track(3840, 3840, 4));
+  assert.deepEqual((await openLenses([straight]))!.videos.map((v) => v.video.frames.length), [5, 4]);
+
+  const first = insv("VID_20231218_150323_00_022.insv", trailer(metadataOf("Insta360 X3"), false), track(2880, 2880, 6));
+  const second = insv("VID_20231218_150323_10_022.insv", null, track(2880, 2880, 4));
+  const other = insv("VID_20231218_150323_10_023.insv", null, track(2880, 2880, 4));
+  assert.deepEqual(lensPair([other, second, first]), [first, second]);
+  assert.equal(lensPair([first, other]), null);
+  const files = (await openLenses([second, first]))!;
+  assert.deepEqual(files.videos.map((v) => v.file), [first, second]);
+  assert.equal(files.models?.length, 2);
+  await assert.rejects(openLenses([insv("VID_1_00_1.insv", trailer(metadataOf("Insta360 X3"), false), track(2880, 2880))]), { code: "insv-pair" });
+
+  const halves = (await openLenses([insv("a.insv", trailer(metadataOf("Insta360 ONE X"), false), track(3840, 1920))]))!;
+  assert.deepEqual([halves.sideBySide, halves.size, halves.videos.length], [true, 1920, 1]);
+
+  const seen = await recognizeVideo([second, first]);
+  assert.deepEqual([seen?.kind, seen?.width, seen?.make, seen?.model], ["insv", 2880, "Insta360", "X3"]);
+  await assert.rejects(recognizeVideo(new File(["no video"], "a.insv")), { code: "not-insv" });
+  // With one lens, or stitched in the camera, it is a video like others.
+  assert.equal((await recognizeVideo(insv("a.insv", null, track(1920, 1080))))?.kind, "normal");
+  const stitched = insv("a.insv", trailer(metadataOf("Insta360 X5", field(129, 6)), true), track(3840, 1920));
+  assert.equal((await recognizeVideo(stitched))?.kind, "equirect");
+  // The same file under another name is a video like any other, as the DJI Osmo 360's.
+  assert.equal((await recognizeVideo(video("a.mp4", track(3840, 3840), track(3840, 3840))))?.kind, "osv");
+});
+
+test("what is used of a lens follows from how it sees", () => {
+  assert.equal(usedRadius(null), OSMO_RADIUS);
+  const lens = { focal: 0.268, cx: 0.5, cy: 0.5, k: [0.018, 0.0243, -0.0091, 0.0005] as [number, number, number, number] };
+  const all = usedRadius([lens, lens]);
+  assert.ok(Math.abs(all - 0.462) < 0.002, `${all}`);
+  assert.ok(Math.abs(usedRadius([lens, { ...lens, cx: 0.51 }]) - (all - 0.01)) < 1e-9);
+  assert.ok(lensDisc(100, 0.3).filter(Boolean).length < lensDisc(100).filter(Boolean).length);
+});
+
 test("the preview takes the frame closest to a moment that needs no other", async () => {
   const frame = (time: number, key: boolean) => ({ offset: 0, size: 1, time, key });
   const frames = [frame(0, true), frame(0.9, false), frame(1, true), frame(1.4, false), frame(2, true)];
@@ -77,7 +178,7 @@ test("the preview takes the frame closest to a moment that needs no other", asyn
   assert.equal(keyFrameNear([frame(0, false)], 0), null);
   // Without a decoder, and for files that are no video, there is none.
   assert.equal(await previewVideo(video("a.mp4", track(3840, 1920))), null);
-  assert.equal(await previewVideo(new Blob(["no video"])), null);
+  assert.equal(await previewVideo(new File(["no video"], "a.mp4")), null);
 });
 
 test("photos are 360 when the first is, and must all have one size", () => {

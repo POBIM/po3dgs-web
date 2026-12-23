@@ -22,6 +22,10 @@ pub struct Sensor {
     /// Position of the sensor optical centre in the body frame (zero for central / single-lens sensors).
     #[serde(default, skip_serializing_if = "is_zero_xyz")]
     pub body_from_sensor_xyz: [f64; 3],
+    /// Of a fisheye lens that its maker has measured: focal length in pixels and k1. An adjustment
+    /// stays close to them, whatever a scene that says little about the lens would have it be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<[f64; 2]>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
