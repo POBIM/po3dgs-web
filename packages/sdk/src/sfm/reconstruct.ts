@@ -154,8 +154,11 @@ function best(f: LomaFeatures, count: number): LomaFeatures {
   };
 }
 
-/** The photo as its camera in the finished model sees it, at most `maxDim` pixels long. */
-async function straighten(photo: SfmPhoto, camera: CameraPoseExport, maxDim: number): Promise<StraightPhoto> {
+/**
+ * The photo as its camera in the finished model sees it, at most `maxDim` pixels long. `rims` holds
+ * the masks made so far: photos of one lens without a mask of their own share theirs.
+ */
+async function straighten(photo: SfmPhoto, camera: CameraPoseExport, maxDim: number, rims: Map<string, Promise<Blob | null>>): Promise<StraightPhoto> {
   const bitmap = await createImageBitmap(photo.file);
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const width = Math.round(bitmap.width * scale);
@@ -177,8 +180,12 @@ async function straighten(photo: SfmPhoto, camera: CameraPoseExport, maxDim: num
 
   // JPEG has no transparency, so the rim without a picture joins what else is not to be used.
   if (!camera.k && !photo.mask) return { name: photo.name, file, mask: null };
-  const own = photo.mask ? resizeMask(await decodeMask(photo.mask), width, height) : { width, height, data: new Uint8Array(width * height).fill(255) };
-  return { name: photo.name, file, mask: await encodeMask(pixelsToMask(bend(maskToPixels(own)), width, height)) };
+  const masked = (own: PhotoMask) => encodeMask(pixelsToMask(bend(maskToPixels(own)), width, height));
+  if (photo.mask) return { name: photo.name, file, mask: await masked(resizeMask(await decodeMask(photo.mask), width, height)) };
+  const lens = [width, height, camera.width, camera.fx, camera.cx, camera.cy, camera.k].join();
+  const rim = rims.get(lens) ?? masked({ width, height, data: new Uint8Array(width * height).fill(255) });
+  rims.set(lens, rim);
+  return { name: photo.name, file, mask: await rim };
 }
 
 /** The files that the cameras of a panorama model describe, in their order. */
@@ -312,10 +319,11 @@ export async function reconstruct(
     const files = new Map(photos.map((p) => [p.name, p]));
     const written = during(STEPS.photos, 1, "Straightening photo");
     const straight: StraightPhoto[] = [];
+    const rims = new Map<string, Promise<Blob | null>>();
     let matching = counts.length > 0;
     const straightened = (async () => {
       for (const lens of lenses) {
-        straight.push(await straighten(files.get(lens.name)!, lens, options.photoMaxDim));
+        straight.push(await straighten(files.get(lens.name)!, lens, options.photoMaxDim, rims));
         if (!matching) written(straight.length, lenses.length);
       }
     })();
