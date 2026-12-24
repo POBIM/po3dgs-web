@@ -20,7 +20,8 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use nalgebra::{Matrix3, Vector3};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Photos that have to see a point of line and of near matches.
 const MINIMUM_BODIES: usize = 3;
@@ -132,14 +133,14 @@ fn add(
     let place = |u: f32, v: f32| (u.to_bits(), v.to_bits());
     let mut taken = vec![false; body.len()];
     if minimum == MINIMUM_NEAR_BODIES {
-        let mut used = BTreeMap::<u32, HashSet<(u32, u32)>>::new();
+        let mut used = BTreeMap::<u32, Vec<(u32, u32)>>::new();
         for o in base.points.iter().flat_map(|p| &p.observations) {
-            used.entry(o.body).or_default().insert(place(o.pixel[0] as f32, o.pixel[1] as f32));
+            used.entry(o.body).or_default().push(place(o.pixel[0] as f32, o.pixel[1] as f32));
         }
-        for (id, used) in &used {
-            for (i, key) in keypoints.get(id).into_iter().flatten().enumerate() {
-                taken[offsets[id] + i] = used.contains(&place(key.u, key.v));
-            }
+        used.par_iter_mut().for_each(|(_, places)| places.sort_unstable());
+        for (id, places) in &used {
+            let Some(keys) = keypoints.get(id) else { continue };
+            taken[offsets[id]..][..keys.len()].par_iter_mut().zip(keys).for_each(|(taken, key)| *taken = places.binary_search(&place(key.u, key.v)).is_ok());
         }
     }
     let sensors: BTreeMap<u32, u32> = scene.frames.iter().map(|f| (f.id, f.views[0].sensor_id)).collect();
@@ -152,26 +153,33 @@ fn add(
         })
         .filter(|&(_, a, b)| !taken[a as usize] && !taken[b as usize])
         .collect();
-    links.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    links.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut tracks = Tracks::new(body);
     let conflicts = links.iter().filter(|&&(_, a, b)| !tracks.link(a as usize, b as usize)).count();
     let mut report = Report { edges: links.len(), conflicts, ..Report::default() };
     drop(links);
 
-    let mut groups = BTreeMap::<usize, Vec<usize>>::new();
+    let mut groups = Vec::new();
     for node in 0..tracks.body.len() {
         let root = root(&mut tracks.parent, node);
         if tracks.members(root).len() >= minimum {
-            groups.entry(root).or_default().push(node);
+            groups.push((root, node));
         }
     }
+    groups.par_sort_unstable();
+    let groups: Vec<_> = groups.chunk_by(|a, b| a.0 == b.0).collect();
     let body = tracks.body;
-    let mut points = Vec::new();
-    let mut scores = Vec::new();
-    for nodes in groups.into_values() {
+    /// How far a track came.
+    enum Found {
+        Mixed,
+        Apart,
+        Unfit,
+        Point(Point, (f64, f64)),
+    }
+    let found = groups.par_iter().map(|nodes| -> Result<Found> {
         let mut colors = [Vec::new(), Vec::new(), Vec::new()];
         let mut observations = Vec::with_capacity(nodes.len());
-        for node in nodes {
+        for &(_, node) in *nodes {
             let id = body[node];
             let feature = node - offsets[&id];
             let key = keypoints[&id][feature];
@@ -184,19 +192,18 @@ fn add(
         let (rgb, spread) = median_rgb_and_mad(&mut colors);
         // Two or three photos that disagree this much on the colour show different things.
         if observations.len() <= MINIMUM_BODIES && spread > 65 {
-            continue;
+            return Ok(Found::Mixed);
         }
-        report.tracks += 1;
         let Some(xyz) = mapper::triangulate_observations_with(&base.poses, &observations, MIN_ANGLE_DEG, MAX_ERROR_DEG) else {
-            continue;
+            return Ok(Found::Apart);
         };
-        report.triangulated += 1;
         let point = Point { id: 0, xyz, rgb, observations };
-        if let Some(score) = quality(&point, &base.poses, minimum) {
-            points.push(point);
-            scores.push(score);
-        }
-    }
+        Ok(quality(&point, &base.poses, minimum).map_or(Found::Unfit, |score| Found::Point(point, score)))
+    });
+    let found: Vec<Found> = found.collect::<Result<_>>()?;
+    report.tracks = found.iter().filter(|f| !matches!(f, Found::Mixed)).count();
+    report.triangulated = found.iter().filter(|f| matches!(f, Found::Unfit | Found::Point(..))).count();
+    let (points, scores): (Vec<_>, Vec<_>) = found.into_iter().filter_map(|f| if let Found::Point(point, score) = f { Some((point, score)) } else { None }).unzip();
     report.passed = points.len();
 
     let keep = deduplicate(&base.points, &points, &scores);
@@ -303,7 +310,7 @@ fn deduplicate(base: &[Point], points: &[Point], scores: &[(f64, f64)]) -> Vec<b
     let original = x_index(base);
     let index = x_index(points);
     let mut blocked: Vec<bool> = points
-        .iter()
+        .par_iter()
         .zip(scores)
         .map(|(p, &(radius, _))| {
             nearby(&original, p.xyz.x, radius).iter().any(|&(_, j)| (base[j].xyz - p.xyz).norm() <= radius)

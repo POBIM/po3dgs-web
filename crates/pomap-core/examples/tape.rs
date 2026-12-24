@@ -81,6 +81,12 @@ fn main() -> Result<()> {
     let mut session = Session::new(Options::default())?;
     let (mut spent, mut pairs) = (BTreeMap::<&str, (usize, f64)>::new(), vec![]);
     let list = args.iter().any(|a| a == "--pairs");
+    // The recording build may have placed the photos a little differently, and so planned other pairs.
+    let mut unplanned = 0;
+    let mut planned = |done: Result<()>| match done {
+        Err(e) if e.to_string().ends_with("was not planned") => Ok(unplanned += 1),
+        done => done,
+    };
     while let Some((name, a)) = tape.next()? {
         let started = Instant::now();
         match name {
@@ -98,7 +104,7 @@ fn main() -> Result<()> {
             }
             "addDenseKeypoints" => session.add_dense_keypoints(a[0].index(), a[1].floats(), a[2].bytes())?,
             "planPairs" => drop(session.plan_pairs()?),
-            "addMatches" if !list => session.queue_matches(a[0].index(), a[1].index(), a[2].words(), a[3].floats())?,
+            "addMatches" if !list => planned(session.queue_matches(a[0].index(), a[1].index(), a[2].words(), a[3].floats()))?,
             "addMatches" => {
                 let inliers = session.add_matches(a[0].index(), a[1].index(), a[2].words(), a[3].floats())?;
                 pairs.push((started.elapsed().as_secs_f64() * 1e3, a[0].index(), a[1].index(), a[3].floats().len(), inliers));
@@ -109,7 +115,7 @@ fn main() -> Result<()> {
             "planCompletion" => drop(session.plan_completion()?),
             "addCompletionMatches" => {
                 let near = a[4].json().as_bool().context("near")?;
-                session.add_completion_matches(a[0].index(), a[1].index(), a[2].words(), a[3].floats(), near)?;
+                planned(session.add_completion_matches(a[0].index(), a[1].index(), a[2].words(), a[3].floats(), near).map(drop))?;
             }
             "complete" => drop(session.complete()?),
             _ => bail!("unknown call {name}"),
@@ -119,6 +125,9 @@ fn main() -> Result<()> {
     }
     for (name, (calls, seconds)) in &spent {
         println!("{name:<22} {calls:>5} calls {seconds:>8.2} s");
+    }
+    if unplanned > 0 {
+        println!("{unplanned} pairs of the recording were not planned");
     }
     if list {
         pairs.sort_by(|a, b| b.0.total_cmp(&a.0));

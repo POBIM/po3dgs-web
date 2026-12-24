@@ -64,6 +64,19 @@ fn jacobians_fixed_offset(
         j * pose.rotation.to_rotation_matrix().matrix(),
     ))
 }
+/// How a point misses a ray and the derivative by the point, without memory of its own.
+pub(crate) fn point_jacobian(pose: &Pose, point: Vector3<f64>, measured: Vector3<f64>, sensor_offset: Vector3<f64>) -> Option<(Vector2<f64>, Matrix2x3<f64>)> {
+    jacobians_fixed_offset(pose, point, measured, sensor_offset).map(|(residual, _, jp)| (residual, jp))
+}
+/// The residual of [`point_jacobian`] alone.
+pub(crate) fn residual(pose: &Pose, point: Vector3<f64>, measured: Vector3<f64>, sensor_offset: Vector3<f64>) -> Option<Vector2<f64>> {
+    let x = pose.rotation * point + pose.translation - sensor_offset;
+    let norm = x.norm();
+    if norm < 1e-10 || x.dot(&measured) <= 0. || !norm.is_finite() {
+        return None;
+    }
+    Some(tangent(measured) * (x / norm - measured))
+}
 fn cost(r: f64) -> f64 {
     let h = 0.003;
     if r <= h {
@@ -90,13 +103,7 @@ fn objective_with_offsets(model: &Model, offsets: &BTreeMap<u32, Vector3<f64>>) 
     // Per-observation costs into one flat array in parallel, then summed in observation order,
     // so the total does not depend on the worker count.
     let mut costs: Vec<Option<f64>> = vec![None; model.points.iter().map(|p| p.observations.len()).sum()];
-    let mut slices = Vec::with_capacity(model.points.len());
-    let mut rest = costs.as_mut_slice();
-    for p in &model.points {
-        let (head, tail) = rest.split_at_mut(p.observations.len());
-        slices.push(head);
-        rest = tail;
-    }
+    let slices = for_points(&model.points, &mut costs);
     model.points.par_iter().zip(slices).for_each(|(p, out)| {
         for (o, cost_out) in p.observations.iter().zip(out.iter_mut()) {
             if let Some(pose) = model.poses.get(&o.body) {
@@ -120,10 +127,48 @@ pub struct Iteration {
     pub damping: f64,
     pub accepted: bool,
 }
+#[derive(Default)]
 struct PointBlock {
     inverse: Matrix3<f64>,
     gradient: Vector3<f64>,
     cross: Vec<(usize, CrossBlock)>,
+}
+/// What a step of an adjustment moves in a model. A step is tried on the model itself and taken
+/// back if it does not help: a copy of the model would copy the observations of all points too.
+struct Moved {
+    poses: BTreeMap<u32, Pose>,
+    points: Vec<Vector3<f64>>,
+}
+impl Moved {
+    fn of(model: &Model) -> Self {
+        Self { poses: model.poses.clone(), points: model.points.par_iter().map(|p| p.xyz).collect() }
+    }
+    fn restore(self, model: &mut Model) {
+        model.poses = self.poses;
+        model.points.par_iter_mut().zip(self.points).for_each(|(p, xyz)| p.xyz = xyz);
+    }
+}
+/// The points move by what the cameras' `step` leaves of their own gradients.
+fn move_points(model: &mut Model, blocks: &[PointBlock], step: &DVector<f64>) {
+    model.points.par_iter_mut().zip(blocks).for_each(|(p, b)| {
+        let mut gradient = b.gradient;
+        for (offset, cross) in &b.cross {
+            gradient += cross.tr_mul(step.rows(*offset, cross.nrows()));
+        }
+        p.xyz -= b.inverse * gradient;
+    });
+}
+/// Splits `all` into a slice for the observations of every point.
+fn for_points<'a, T>(points: &[crate::model::Point], all: &'a mut [T]) -> Vec<&'a mut [T]> {
+    let mut rest = all;
+    points
+        .iter()
+        .map(|p| {
+            let (head, tail) = std::mem::take(&mut rest).split_at_mut(p.observations.len());
+            rest = tail;
+            head
+        })
+        .collect()
 }
 /// A camera (or calibration) x point block, at most 6 x 3, stored inline: the Schur elimination
 /// walks these for every point and camera row, and separate heap matrices cost cache misses.
@@ -182,27 +227,39 @@ fn eliminate(
     }
 }
 pub(crate) use crate::solver::spd_solve;
+/// The members of each camera row block, in point order: counted, then filled, in flat arrays. They
+/// follow from the observations, so all iterations of an adjustment share them.
+struct RowBlocks {
+    count: Vec<u32>,
+    start: Vec<usize>,
+    /// Point, and which of its cross blocks.
+    members: Vec<(u32, u8)>,
+}
+impl RowBlocks {
+    fn of(blocks: &[PointBlock], dimension: usize) -> Self {
+        let mut count = vec![0u32; dimension];
+        for block in blocks {
+            for (offset, _) in &block.cross { count[*offset] += 1; }
+        }
+        let mut start = vec![0usize; dimension + 1];
+        for o in 0..dimension { start[o + 1] = start[o] + count[o] as usize; }
+        let mut fill = start.clone();
+        let mut members = vec![(0u32, 0u8); start[dimension]];
+        for (point, block) in blocks.iter().enumerate() {
+            for (cross, (offset, _)) in block.cross.iter().enumerate() {
+                members[fill[*offset]] = (point as u32, cross as u8);
+                fill[*offset] += 1;
+            }
+        }
+        Self { count, start, members }
+    }
+}
 // Each worker owns a range of one camera's rows, so no locks or floating-point reductions are needed.
 /// Differs from POMap: only the block lower triangle of `a` is eliminated, about half the work.
 /// `spd_solve` never reads above the diagonal, so the step keeps the same bits; the blocks above
 /// the diagonal are left as assembled and must not be used.
-fn eliminate_parallel(a: &mut DMatrix<f64>, rhs: &mut DVector<f64>, blocks: &[PointBlock]) {
-    // Members of each camera row block, in point order: counted, then filled, in flat arrays.
+fn eliminate_parallel(a: &mut DMatrix<f64>, rhs: &mut DVector<f64>, blocks: &[PointBlock], RowBlocks { count, start, members }: &RowBlocks) {
     let dimension = a.ncols();
-    let mut count = vec![0u32; dimension];
-    for block in blocks {
-        for (offset, _) in &block.cross { count[*offset] += 1; }
-    }
-    let mut start = vec![0usize; dimension + 1];
-    for o in 0..dimension { start[o + 1] = start[o] + count[o] as usize; }
-    let mut fill = start.clone();
-    let mut members = vec![(0u32, 0u8); start[dimension]];
-    for (point, block) in blocks.iter().enumerate() {
-        for (cross, (offset, _)) in block.cross.iter().enumerate() {
-            members[fill[*offset]] = (point as u32, cross as u8);
-            fill[*offset] += 1;
-        }
-    }
     // One task per row block; a block with many more members (the shared calibration rows see
     // every point) is split by column ranges, so it does not set the critical path. Each element
     // of `a` still belongs to one task and receives its terms in point order. Columns end at the
@@ -293,28 +350,26 @@ struct AngularTerm {
 /// Normal equations of the angular BA: point blocks in point order; `a` and `rhs` receive the
 /// camera blocks. Each camera block receives its observations' terms in point order, as the
 /// serial accumulation did, so cameras are summed in parallel and the result is bit-identical.
+/// `terms` and `blocks` keep their memory from one iteration to the next.
+#[allow(clippy::too_many_arguments)]
 fn assemble_angular(model: &Model, offsets: &BTreeMap<u32, Vector3<f64>>, layout: &BTreeMap<u32, (usize, usize)>, second_basis: nalgebra::Matrix3x2<f64>,
-    lambda: f64, a: &mut DMatrix<f64>, rhs: &mut DVector<f64>) -> Result<Vec<PointBlock>> {
-    let total = model.points.iter().map(|p| p.observations.len()).sum();
-    let mut terms = vec![AngularTerm::default(); total];
-    let mut slices = Vec::with_capacity(model.points.len());
-    let mut rest = terms.as_mut_slice();
-    for p in &model.points {
-        let (head, tail) = rest.split_at_mut(p.observations.len());
-        slices.push(head);
-        rest = tail;
-    }
-    let blocks = model.points.par_iter().zip(slices).map(|(p, out)| -> Result<PointBlock> {
+    lambda: f64, a: &mut DMatrix<f64>, rhs: &mut DVector<f64>, terms: &mut Vec<AngularTerm>, blocks: &mut Vec<PointBlock>) -> Result<()> {
+    terms.resize(model.points.iter().map(|p| p.observations.len()).sum(), AngularTerm::default());
+    blocks.resize_with(model.points.len(), PointBlock::default);
+    let slices = for_points(&model.points, terms);
+    model.points.par_iter().zip(slices).zip(blocks).try_for_each(|((p, out), PointBlock { inverse, gradient, cross })| -> Result<()> {
         let mut c = Matrix3::zeros();
-        let mut gradient = Vector3::zeros();
-        let mut cross = Vec::with_capacity(p.observations.len());
+        *gradient = Vector3::zeros();
+        cross.clear();
+        cross.reserve_exact(p.observations.len());
         for (o, slot) in p.observations.iter().zip(out.iter_mut()) {
+            *slot = AngularTerm::default();
             let Some(pose) = model.poses.get(&o.body) else { continue };
             let offset = offsets.get(&o.sensor).copied().unwrap_or_else(Vector3::zeros);
             let (r, jc, jp) = jacobians_fixed_offset(pose, p.xyz, o.ray, offset).context("invalid BA observation")?;
             let weight = if r.norm() > 0.003 { 0.003 / r.norm() } else { 1. };
             c += weight * jp.transpose() * jp;
-            gradient += weight * jp.transpose() * r;
+            *gradient += weight * jp.transpose() * r;
             if let Some(&(offset, n)) = layout.get(&o.body) {
                 let mut camera = jc;
                 if n == 5 {
@@ -331,9 +386,9 @@ fn assemble_angular(model: &Model, offsets: &BTreeMap<u32, Vector3<f64>>, layout
         for i in 0..3 {
             c[(i, i)] += lambda * c[(i, i)].max(1e-8);
         }
-        let inverse = c.cholesky().context("singular point block")?.inverse();
-        Ok(PointBlock { inverse, gradient, cross })
-    }).collect::<Result<Vec<_>>>()?;
+        *inverse = c.cholesky().context("singular point block")?.inverse();
+        Ok(())
+    })?;
     let dimension = a.nrows();
     let mut by_camera = vec![Vec::new(); dimension];
     for (i, t) in terms.iter().enumerate() {
@@ -363,7 +418,7 @@ fn assemble_angular(model: &Model, offsets: &BTreeMap<u32, Vector3<f64>>, layout
             }
         }
     }
-    Ok(blocks)
+    Ok(())
 }
 pub fn optimize(
     model: &mut Model,
@@ -407,24 +462,25 @@ fn optimize_with_offsets(
             && model.poses[&model.first].rotation.angle() < 1e-9,
         "first gauge pose must be identity"
     );
-    let mut owned = BTreeSet::new();
-    for p in &model.points {
-        let mut bodies = BTreeSet::new();
+    model.points.par_iter().try_for_each(|p| {
         ensure!(
             p.xyz.iter().all(|x| x.is_finite()) && p.observations.len() >= 2,
             "invalid BA point"
         );
-        for o in &p.observations {
+        for (i, o) in p.observations.iter().enumerate() {
             ensure!(
                 model.poses.contains_key(&o.body)
-                    && bodies.insert(o.body)
-                    && owned.insert((o.body, o.sensor, o.feature))
+                    && p.observations[..i].iter().all(|before| before.body != o.body)
                     && o.ray.iter().all(|x| x.is_finite())
                     && (o.ray.norm() - 1.).abs() < 1e-8,
                 "invalid or conflicting BA track"
             );
         }
-    }
+        Ok(())
+    })?;
+    let mut owned: Vec<_> = model.points.iter().flat_map(|p| &p.observations).map(|o| (o.body, o.sensor, o.feature)).collect();
+    owned.par_sort_unstable();
+    ensure!(owned.par_windows(2).all(|two| two[0] != two[1]), "invalid or conflicting BA track");
     let mut layout = BTreeMap::new();
     let mut dimension = 0;
     for &id in model.poses.keys() {
@@ -446,6 +502,7 @@ fn optimize_with_offsets(
     let mut history = Vec::new();
     let mut current = objective_with_offsets(model, offsets);
     ensure!(current.is_finite(), "invalid initial BA depth/state");
+    let (mut terms, mut blocks, mut rows) = (Vec::new(), Vec::new(), None);
     for iteration in 0..iterations {
         // Added to POMap: a sign of life, and the moment a caller can ask to stop.
         eprintln!("{}", serde_json::json!({"stage":"ba_iteration","iteration":iteration,"of":iterations}));
@@ -456,11 +513,11 @@ fn optimize_with_offsets(
         let mut a = DMatrix::<f64>::zeros(dimension, dimension);
         let mut rhs = DVector::<f64>::zeros(dimension);
         let second_basis = tangent(model.poses[&model.second].translation.normalize()).transpose();
-        let blocks = assemble_angular(model, offsets, &layout, second_basis, lambda, &mut a, &mut rhs)?;
+        assemble_angular(model, offsets, &layout, second_basis, lambda, &mut a, &mut rhs, &mut terms, &mut blocks)?;
         for i in 0..dimension {
             a[(i, i)] += lambda * a[(i, i)].max(1e-8);
         }
-        eliminate_parallel(&mut a, &mut rhs, &blocks);
+        eliminate_parallel(&mut a, &mut rhs, &blocks, rows.get_or_insert_with(|| RowBlocks::of(&blocks, dimension)));
         let Some(step) = spd_solve(a, &rhs) else {
             lambda *= 10.;
             if lambda > 1e12 {
@@ -472,9 +529,9 @@ fn optimize_with_offsets(
             lambda *= 10.;
             continue;
         }
-        let mut candidate = model.clone();
+        let before = Moved::of(model);
         for (&id, &(offset, n)) in &layout {
-            let pose = candidate.poses.get_mut(&id).unwrap();
+            let pose = model.poses.get_mut(&id).unwrap();
             let omega = Vector3::new(step[offset], step[offset + 1], step[offset + 2]);
             pose.rotation = UnitQuaternion::from_scaled_axis(omega) * pose.rotation;
             if n == 5 {
@@ -486,18 +543,8 @@ fn optimize_with_offsets(
                     Vector3::new(step[offset + 3], step[offset + 4], step[offset + 5]);
             }
         }
-        candidate
-            .points
-            .par_iter_mut()
-            .zip(&blocks)
-            .for_each(|(p, b)| {
-                let mut gradient = b.gradient;
-                for (offset, cross) in &b.cross {
-                    gradient += cross.tr_mul(step.rows(*offset, cross.nrows()));
-                }
-                p.xyz -= b.inverse * gradient;
-            });
-        let trial = objective_with_offsets(&candidate, offsets);
+        move_points(model, &blocks, &step);
+        let trial = objective_with_offsets(model, offsets);
         let accepted = trial.is_finite() && trial < current;
         history.push(Iteration {
             iteration,
@@ -508,13 +555,13 @@ fn optimize_with_offsets(
         });
         if accepted {
             let improvement = current - trial;
-            *model = candidate;
             current = trial;
             lambda = (lambda / 3.).max(1e-12);
             if improvement < 1e-12f64.max(SETTLED * current) || step.norm() < 1e-9 {
                 break;
             }
         } else {
+            before.restore(model);
             lambda *= 10.;
             if lambda > 1e12 {
                 break;
@@ -593,7 +640,7 @@ mod parallel_tests {
                 .unwrap();
             let mut actual = initial.clone();
             let mut right = initial_rhs.clone();
-            pool.install(|| eliminate_parallel(&mut actual, &mut right, &blocks));
+            pool.install(|| eliminate_parallel(&mut actual, &mut right, &blocks, &RowBlocks::of(&blocks, dimension)));
             // Only the lower triangle is eliminated, and only it is read by the solver.
             assert_eq!(actual.lower_triangle(), expected.lower_triangle());
             assert_eq!(right, expected_rhs);

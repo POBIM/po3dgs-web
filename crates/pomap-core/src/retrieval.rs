@@ -214,7 +214,7 @@ pub fn plan(
 
     // 2. Centered VLAD-64 global descriptors.
     let per_body = (TRAINING_TOTAL / m.max(1)).clamp(16, 128);
-    let samples: Vec<[f32; D]> = ids.iter().zip(&counts).flat_map(|(id, &n)| {
+    let samples: Vec<[f32; D]> = ids.par_iter().zip(&counts).flat_map_iter(|(id, &n)| {
         units(id).step_by((n / per_body).max(1)).take(per_body)
     }).collect();
     let (similar, words) = if samples.len() >= K {
