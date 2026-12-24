@@ -287,12 +287,12 @@ fn step_meta(
 }
 
 mod kernels {
-    use crate::gpu::is_finite_f32;
-    use crate::rendering::kernels::{sh::sh_basis, types::Vec3A};
+    use crate::gpu::{Quad, is_finite_f32, quad};
+    use crate::rendering::kernels::{sh::{sh_basis, sh_basis_all}, types::Vec3A};
     use burn::cubecl;
     use burn::cubecl::{cube, prelude::*};
 
-    /// Element `j` of the gradient row `c`. With `color`, `grad` holds
+    /// Element `j` of the gradient row `c`; the rows start `stride` numbers apart. With `color`, `grad` holds
     /// `v_color` rows and the SH coefficient gradient is rebuilt from the
     /// splat's view direction, as the projection backward would write it.
     #[cube]
@@ -305,7 +305,7 @@ mod kernels {
         j: u32,
         camera: Vec3A,
         eval: u32,
-        #[comptime] width: u32,
+        stride: u32,
         #[comptime] color: bool,
     ) -> f32 {
         let mut g = 0.0f32;
@@ -322,7 +322,7 @@ mod kernels {
                 }
             }
         } else {
-            let raw = grad[(c * width + j) as usize];
+            let raw = grad[(c * stride + j) as usize];
             if is_finite_f32(raw) {
                 g = raw;
             }
@@ -391,6 +391,7 @@ mod kernels {
         rows: u32,
         beta2: f32,
         time: u32,
+        stride: u32,
         #[comptime] width: u32,
         #[comptime] color: bool,
         #[comptime] selective: bool,
@@ -438,7 +439,7 @@ mod kernels {
                         let mut acc = 0.0f32;
                         #[unroll]
                         for j in 0..width {
-                            let g = gradient(grad, means, c, row0 + row, j, camera, eval, width, false);
+                            let g = gradient(grad, means, c, row0 + row, j, camera, eval, stride, false);
                             acc += g * g;
                         }
                         acc
@@ -465,8 +466,8 @@ mod kernels {
     #[cube(launch, launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     pub fn sh_step_selective(
-        param: &mut Tensor<f32>,
-        m: &mut Tensor<u32>,
+        param: &mut Tensor<Quad>,
+        m: &mut Tensor<Words>,
         v: &Tensor<u32>,
         grad: &Tensor<f32>,
         inv: &Tensor<u32>,
@@ -518,69 +519,92 @@ mod kernels {
             terminate!();
         }
         let step_ratio_scale = bias1 * inv_denom;
-        let one_minus_b1 = 1.0f32 - beta1;
         let th = hash(time);
         let row_elem_base = global_row * 48u32;
-        let m_word_base = row * 24u32;
+        let basis = sh_basis_all(dir, eval);
+        let color = quad(vc0, vc1, vc2, 0.0f32);
 
-        // Process 2 SH coefficients (6 floats = 3 packed u32 words of `m`) per iter.
-        for kp in 0u32..8u32 {
-            let k0 = kp * 2u32;
-            let k1 = k0 + 1u32;
-            let b0 = if k0 < eval { sh_basis(dir, k0) } else { 0.0f32 };
-            let b1 = if k1 < eval { sh_basis(dir, k1) } else { 0.0f32 };
-            let lr0 = lr * scale[k0 as usize];
-            let lr1 = lr * scale[k1 as usize];
-
-            let g0 = vc0 * b0;
-            let g1 = vc1 * b0;
-            let g2 = vc2 * b0;
-            let g3 = vc0 * b1;
-            let g4 = vc1 * b1;
-            let g5 = vc2 * b1;
-
-            let w0 = (m_word_base + kp * 3u32) as usize;
-            let gi0 = row_elem_base + kp * 6u32;
-
-            // Word 0: (g0, g1)
-            let om0 = m[w0];
-            let pm0 = decode(om0, 0u32);
-            let pm1 = decode(om0, 1u32);
-            let m0 = (if is_finite_f32(pm0) { pm0 } else { 0.0f32 }) * beta1 + one_minus_b1 * g0;
-            let m1 = (if is_finite_f32(pm1) { pm1 } else { 0.0f32 }) * beta1 + one_minus_b1 * g1;
-            m[w0] = encode(m0, hash(gi0 ^ th)) | (encode(m1, hash((gi0 + 1u32) ^ th)) << 16u32);
-            // Bound the bias-corrected Adam ratio to [-100, 100]: exact Adam stays O(1)
-            // (<= ~22 even on 48-channel reduced SH), so only BF16 `v` underflow with
-            // `epsilon = 1e-15` can exceed this and spike SH past f16 range.
-            let d0 = lr0 * clamp(m0 * step_ratio_scale, -100.0f32, 100.0f32);
-            let d1 = lr0 * clamp(m1 * step_ratio_scale, -100.0f32, 100.0f32);
-            if is_finite_f32(d0) { param[gi0 as usize] -= d0; }
-            if is_finite_f32(d1) { param[(gi0 + 1u32) as usize] -= d1; }
-
-            // Word 1: (g2, g3)
-            let om1 = m[w0 + 1];
-            let pm2 = decode(om1, 0u32);
-            let pm3 = decode(om1, 1u32);
-            let m2 = (if is_finite_f32(pm2) { pm2 } else { 0.0f32 }) * beta1 + one_minus_b1 * g2;
-            let m3 = (if is_finite_f32(pm3) { pm3 } else { 0.0f32 }) * beta1 + one_minus_b1 * g3;
-            m[w0 + 1] = encode(m2, hash((gi0 + 2u32) ^ th)) | (encode(m3, hash((gi0 + 3u32) ^ th)) << 16u32);
-            let d2 = lr0 * clamp(m2 * step_ratio_scale, -100.0f32, 100.0f32);
-            let d3 = lr1 * clamp(m3 * step_ratio_scale, -100.0f32, 100.0f32);
-            if is_finite_f32(d2) { param[(gi0 + 2u32) as usize] -= d2; }
-            if is_finite_f32(d3) { param[(gi0 + 3u32) as usize] -= d3; }
-
-            // Word 2: (g4, g5)
-            let om2 = m[w0 + 2];
-            let pm4 = decode(om2, 0u32);
-            let pm5 = decode(om2, 1u32);
-            let m4 = (if is_finite_f32(pm4) { pm4 } else { 0.0f32 }) * beta1 + one_minus_b1 * g4;
-            let m5 = (if is_finite_f32(pm5) { pm5 } else { 0.0f32 }) * beta1 + one_minus_b1 * g5;
-            m[w0 + 2] = encode(m4, hash((gi0 + 4u32) ^ th)) | (encode(m5, hash((gi0 + 5u32) ^ th)) << 16u32);
-            let d4 = lr1 * clamp(m4 * step_ratio_scale, -100.0f32, 100.0f32);
-            let d5 = lr1 * clamp(m5 * step_ratio_scale, -100.0f32, 100.0f32);
-            if is_finite_f32(d4) { param[(gi0 + 4u32) as usize] -= d4; }
-            if is_finite_f32(d5) { param[(gi0 + 5u32) as usize] -= d5; }
+        // Eight numbers at a time: four words of `m`, each a pair, and twice four of `param`.
+        // NVIDIA cards write one number to memory as slowly as four together.
+        #[unroll]
+        for q in 0..6u32 {
+            let at = (row * 6u32 + q) as usize;
+            let old = m[at];
+            let first = row_elem_base + q * 8u32;
+            // The low halves hold the even numbers, the high halves the odd ones.
+            let (m_even, d_even) = sh_moment(old << Words::new(16u32), color, &basis, scale, lr, beta1, step_ratio_scale, comptime![q * 8]);
+            let (m_odd, d_odd) = sh_moment(old & Words::new(0xffff0000u32), color, &basis, scale, lr, beta1, step_ratio_scale, comptime![q * 8 + 1]);
+            let ids = Words::new(first) + every_second();
+            let th = Words::new(th);
+            m[at] = encode4(m_even, hash4(ids ^ th)) | (encode4(m_odd, hash4((ids + Words::new(1u32)) ^ th)) << Words::new(16u32));
+            let at = (first / 4u32) as usize;
+            param[at] = param[at] - quad(d_even.extract(0usize), d_odd.extract(0usize), d_even.extract(1usize), d_odd.extract(1usize));
+            param[at + 1] = param[at + 1] - quad(d_even.extract(2usize), d_odd.extract(2usize), d_even.extract(3usize), d_odd.extract(3usize));
         }
+    }
+
+    type Words = Vector<u32, Const<4>>;
+
+    /// 0, 2, 4, 6.
+    #[cube]
+    fn every_second() -> Words {
+        let mut v = Words::empty();
+        #[unroll]
+        for i in 0..4u32 {
+            v.insert(i as usize, i * 2u32);
+        }
+        v
+    }
+    /// [`hash`] of four numbers.
+    #[cube]
+    fn hash4(v: Words) -> Words {
+        let state = v * Words::new(747796405u32) + Words::new(2891336453u32);
+        let word = ((state >> ((state >> Words::new(28u32)) + Words::new(4u32))) ^ state) * Words::new(277803737u32);
+        (word >> Words::new(22u32)) ^ word
+    }
+    /// [`encode`] of four numbers.
+    #[cube]
+    fn encode4(value: Quad, random: Words) -> Words {
+        let bits = Words::reinterpret(value);
+        let magnitude = bits & Words::new(0x7fffffffu32);
+        let rounded = min((magnitude + (random & Words::new(65535u32))) >> Words::new(16u32), Words::new(0x7f7fu32));
+        let top = bits >> Words::new(16u32);
+        select_many(magnitude.greater_equal(&Words::new(0x7f800000u32)), top, rounded | (top & Words::new(0x8000u32)))
+    }
+    /// `v` where it is finite, else 0.
+    #[cube]
+    fn finite4(v: Quad) -> Quad {
+        let exponent = (Words::reinterpret(v) >> Words::new(23u32)) & Words::new(255u32);
+        select_many(exponent.equal(&Words::new(255u32)), Quad::new(0.0f32), v)
+    }
+    /// The first moments of numbers `first`, `first + 2`, … `first + 6` of an SH row, and what to
+    /// take off them. `old` holds the previous moments in the high halves of its words.
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn sh_moment(
+        old: Words,
+        color: Quad,
+        basis: &Array<f32>,
+        scale: &Tensor<f32>,
+        lr: f32,
+        beta1: f32,
+        ratio: f32,
+        #[comptime] first: u32,
+    ) -> (Quad, Quad) {
+        let mut g = Quad::empty();
+        let mut rate = Quad::empty();
+        #[unroll]
+        for i in 0..4u32 {
+            let k = comptime![((first + 2 * i) / 3) as usize];
+            g.insert(i as usize, color.extract(comptime![((first + 2 * i) % 3) as usize]) * basis[k]);
+            rate.insert(i as usize, lr * scale[k]);
+        }
+        let moment = finite4(Quad::reinterpret(old)) * Quad::new(beta1) + Quad::new(1.0f32 - beta1) * g;
+        // Bound the bias-corrected Adam ratio to [-100, 100]: exact Adam stays O(1)
+        // (<= ~22 even on 48-channel reduced SH), so only BF16 `v` underflow with
+        // `epsilon = 1e-15` can exceed this and spike SH past f16 range.
+        let step = rate * clamp(moment * Quad::new(ratio), Quad::new(-100.0f32), Quad::new(100.0f32));
+        (moment, finite4(step))
     }
 
     #[cube(launch, launch_unchecked)]
@@ -607,6 +631,7 @@ mod kernels {
         bias1: f32,
         bias2: f32,
         time: u32,
+        stride: u32,
         #[comptime] width: u32,
         #[comptime] reduced: bool,
         #[comptime] scale_div: u32,
@@ -653,7 +678,7 @@ mod kernels {
                     active = c != 0u32 && visible[(row0 + row) as usize] > 0.0f32;
                 }
                 if active {
-                    let g = gradient(grad, means, c, row0 + row, j, camera, eval, width, color);
+                    let g = gradient(grad, means, c, row0 + row, j, camera, eval, stride, color);
                     let prev_m = decode(old_m, lane);
                     let safe_m = if is_finite_f32(prev_m) { prev_m } else { 0.0f32 };
                     let mi = safe_m * beta1 + (1.0f32 - beta1) * g;
@@ -829,7 +854,11 @@ fn launch(
     let width = param.shape().as_slice()[1..].iter().product::<usize>();
     let n = rows * width;
     let color = eval > 0;
-    let grad = into_contiguous(grad);
+    // The rows of a gradient may lie apart, as those of the transforms do.
+    let (grad, stride) = match (grad.meta.shape().as_slice(), grad.meta.strides().as_ref()) {
+        (&[_, columns], &[stride, 1]) if columns == width => (grad.clone(), stride),
+        _ => (into_contiguous(grad), width),
+    };
     let inv = into_contiguous(inv);
     let visible = into_contiguous(visible);
     let scale = into_contiguous(scale);
@@ -854,6 +883,7 @@ fn launch(
             rows as u32,
             beta2,
             time,
+            stride as u32,
             width as u32,
             color,
             selective,
@@ -914,6 +944,7 @@ fn launch(
         bias1,
         bias2,
         time,
+        stride as u32,
         width as u32,
         reduced,
         scale_div,

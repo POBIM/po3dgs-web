@@ -9,6 +9,7 @@ pub(crate) mod neighbors;
 pub(crate) mod near;
 pub(crate) mod seed_guard;
 mod policy;
+pub(crate) mod settle;
 pub mod statistics;
 mod surface;
 pub(crate) mod weak_views;

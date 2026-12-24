@@ -162,6 +162,7 @@ pub struct StepReport {
     pub psnr: Option<f64>,
     pub step_ms: f64,
     pub refine: Option<RefineStats>,
+    /// The newest measurement, one step after it was made.
     pub cloud: Option<CloudStats>,
     pub grid: Option<GridBalanceSummary>,
     pub saturation: Option<saturation::Event>,
@@ -188,6 +189,7 @@ pub struct Session {
     samples: Samples,
     /// The loss of the step before one that reports it.
     next_loss: Option<Later<Result<f32>>>,
+    next_cloud: Option<Later<Option<CloudStats>>>,
     cleaned: bool,
     post_pruned: bool,
     distill_stage: u8,
@@ -299,6 +301,7 @@ impl Session {
             view_losses: vec![f32::NAN; n],
             samples: Samples::default(),
             next_loss: None,
+            next_cloud: None,
             cleaned: false,
             post_pruned: false,
             loss: f32::NAN,
@@ -440,7 +443,8 @@ impl Session {
         let (view, photo) = self.next_view(i, factor)?;
         self.trainer.upcoming = self.upcoming();
         let splats = self.splats.take().context("Training stopped after an error")?;
-        let (mut splats, loss) = self.trainer.step(&view, splats, Some(photo)).await?;
+        let (splats, loss) = self.trainer.step(&view, splats, Some(photo)).await?;
+        let mut splats = self.trainer.settle(splats).await;
         self.visits[i] += 1;
 
         let step = self.trainer.step_count;
@@ -524,8 +528,15 @@ impl Session {
         if (step + 1) % every == 0 && !last {
             self.next_loss = Some(Later::start(async move { Ok(loss.into_scalar_async::<f32>().await?) }).await);
         }
-        let cloud = if measure_cloud || last { super::cloud_stats::sample(&splats, step).await } else { None };
-        let grid = cloud.is_some().then_some(self.trainer.grid_balance.as_ref()).flatten()
+        let mut cloud = match self.next_cloud.take() {
+            Some(cloud) => cloud.get().await,
+            None => None,
+        };
+        if measure_cloud || last {
+            let next = super::cloud_stats::sample(&splats, step).await;
+            if last { cloud = next.get().await } else { self.next_cloud = Some(next) }
+        }
+        let grid = (measure_cloud || last).then_some(self.trainer.grid_balance.as_ref()).flatten()
             .and_then(|g| g.summary(step, self.config.growth_stop_iter));
         let num_splats = splats.num_splats();
         self.splats = Some(splats);
