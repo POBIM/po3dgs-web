@@ -39,8 +39,78 @@ export function packDescriptors(descriptors: Float32Array): Int8Array<ArrayBuffe
   return packed;
 }
 
-// One workgroup per feature of photo a. Its 64 lanes share the features of photo b, then merge
-// their best two. `reverse` collects the best partner of every feature of b meanwhile.
+/** Features of a photo that lie next to each other and are left out together. */
+const RUN = 16;
+
+/**
+ * The viewing directions of a photo in runs of neighbours: x, y, z and the number that the feature
+ * had before. `balls` holds a cap for every run that all of its directions lie in: the direction of
+ * its middle and the sine of its radius, or 2 where a run is not small.
+ */
+export function arrange(rays: Float32Array): { rays: Float32Array<ArrayBuffer>; balls: Float32Array<ArrayBuffer> } {
+  const count = rays.length / 4;
+  const order = Uint32Array.from({ length: count }, (_, i) => i);
+  const along = new Float32Array(count);
+  // Halves the features where they spread most, until a run is left.
+  const halve = (from: number, to: number) => {
+    if (to - from <= RUN) return;
+    let widest = 0;
+    let width = -1;
+    for (let axis = 0; axis < 3; axis++) {
+      let [low, high] = [Infinity, -Infinity];
+      for (let k = from; k < to; k++) {
+        const at = rays[4 * order[k] + axis];
+        if (at < low) low = at;
+        if (at > high) high = at;
+      }
+      if (high - low > width) [widest, width] = [axis, high - low];
+    }
+    for (let k = from; k < to; k++) along[order[k]] = rays[4 * order[k] + widest];
+    const middle = from + RUN * Math.ceil((to - from) / RUN / 2);
+    // Everything before the middle becomes smaller than what follows it.
+    for (let [low, high] = [from, to - 1]; low < high; ) {
+      const pivot = along[order[(low + high) >> 1]];
+      let [i, j] = [low, high];
+      while (i <= j) {
+        while (along[order[i]] < pivot) i++;
+        while (along[order[j]] > pivot) j--;
+        if (i <= j) {
+          const swap = order[i];
+          order[i++] = order[j];
+          order[j--] = swap;
+        }
+      }
+      if (middle <= j) high = j;
+      else if (middle >= i) low = i;
+      else break;
+    }
+    halve(from, middle);
+    halve(middle, to);
+  };
+  halve(0, count);
+  const sorted = new Float32Array(rays.length);
+  order.forEach((i, at) => {
+    for (let axis = 0; axis < 3; axis++) sorted[4 * at + axis] = rays[4 * i + axis];
+    sorted[4 * at + 3] = i;
+  });
+  const balls = new Float32Array(4 * Math.ceil(count / RUN));
+  for (let k = 0; k < balls.length; k += 4) {
+    const [from, to] = [4 * RUN * (k / 4), Math.min(rays.length, 4 * RUN * (k / 4 + 1))];
+    let [x, y, z] = [0, 0, 0];
+    for (let i = from; i < to; i += 4) [x, y, z] = [x + sorted[i], y + sorted[i + 1], z + sorted[i + 2]];
+    const size = Math.hypot(x, y, z);
+    let nearest = size > 1e-6 ? 1 : -1;
+    for (let i = from; i < to; i += 4) nearest = Math.min(nearest, (x * sorted[i] + y * sorted[i + 1] + z * sorted[i + 2]) / size);
+    // A little more than the radius, for what rounding does to it here and in the shader.
+    const radius = Math.acos(Math.max(-1, Math.min(1, nearest))) + 1e-3;
+    balls.set([x / size, y / size, z / size, radius < 1 ? Math.sin(radius) : 2], k);
+  }
+  return { rays: sorted, balls };
+}
+
+// One workgroup per feature of photo a. Its 64 lanes share the runs of features of photo b, list
+// those that come near the epipolar line, share what is in them, and merge their best two.
+// `reverse` collects the best partner of every feature of b meanwhile.
 //
 // With NEAR only the features around the expected place count, and then less is asked of the match:
 // there is little left to mix it up with.
@@ -53,6 +123,7 @@ override NEAR = false;
 override WIDE = false; // a fisheye lens: places are angles from its axis, as they lie in the photo
 override FARTHEST = 0.25; // squared distance of two descriptors; cosine 0.875
 override RATIO = 0.9; // of the squared distances of the best and the second
+override RUNS = 1024; // of a photo, at most
 
 struct Pair { e: array<vec4f, 3>, r: array<vec4f, 3>, t: vec4f, center: vec4f, count: vec4u }
 @group(0) @binding(0) var<uniform> pair: Pair;
@@ -65,14 +136,20 @@ struct Pair { e: array<vec4f, 3>, r: array<vec4f, 3>, t: vec4f, center: vec4f, c
 @group(0) @binding(7) var<storage, read> expected: array<vec2f>;
 @group(0) @binding(8) var<storage, read> anchors: array<vec4f>;
 @group(0) @binding(9) var<storage, read_write> places: array<vec2f>;
+@group(0) @binding(10) var<storage, read> balls_b: array<vec4f>;
 
+const RUN = ${RUN}u;
 const EPIPOLAR = 6.853876e-6; // sin^2 0.15 deg: distance from the epipolar line
 const PARALLAX = 3.046171e-6; // sin^2 0.1 deg: least angle between the two rays
 const MISS = 2.741532e-5; // sin^2 0.3 deg: ray to the point between both rays
-const NONE = 0xffffffffu;
+const SLACK = vec2f(0.99999657, 0.00261799); // cosine and sine of the 0.15 deg
 const FAR = 1e30;
 
 var<workgroup> found: array<vec4f, 64>; // best, second, index of the best + 1
+var<workgroup> runs: array<u32, RUNS>;
+var<workgroup> listed: atomic<u32>;
+var<workgroup> picked: array<u32, 256>;
+var<workgroup> chosen: atomic<u32>;
 
 /** Where a viewing direction meets the photo, and back for a fisheye lens. */
 fn place(ray: vec3f) -> vec2f {
@@ -119,20 +196,45 @@ fn distance_of(i: u32, j: u32) -> f32 {
   return 0.25 * sum; // a byte of 127 stands for 0.5
 }
 
+var<private> best = FAR;
+var<private> second = FAR;
+var<private> index = 0u;
+
+fn compare(i: u32, j: u32) {
+  let d = distance_of(i, j);
+  if (d < best) { second = best; best = d; index = j + 1u; } else if (d < second) { second = d; }
+  // Larger is nearer: 17 bits of distance above 15 bits of index.
+  if (d <= FARTHEST) { atomicMax(&reverse[j], ((131071u - u32(d / FARTHEST * 131070.0)) << 15u) | (32767u - i)); }
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
   let i = group.x;
   let ray = rays_a[i].xyz;
+  let own = u32(rays_a[i].w);
   let line = vec3f(dot(pair.e[0].xyz, ray), dot(pair.e[1].xyz, ray), dot(pair.e[2].xyz, ray));
   let gate = EPIPOLAR * dot(line, line);
   let goal = expected[i];
   let radius = pair.e[0].w;
-  let goal_ray = direction(goal);
-  var best = FAR;
-  var second = FAR;
-  var index = 0u;
-  for (var j = lane; j < pair.count.y; j += 64u) {
-    let other = rays_b[j].xyz;
+  let goal_ray = select(normalize(vec3f(goal, 1.0)), direction(goal), WIDE);
+  let steep = length(line);
+  // Angles only shrink from the plane of a photo to its viewing directions, so radius is enough.
+  let reach = vec2f(cos(radius), sin(radius));
+  for (var k = lane; k < arrayLength(&balls_b); k += 64u) {
+    let ball = balls_b[k];
+    let cosine = sqrt(max(0.0, 1.0 - ball.w * ball.w));
+    if (ball.w <= 1.0) {
+      if (abs(dot(line, ball.xyz)) > steep * dot(vec2f(ball.w, cosine), SLACK)) { continue; }
+      if (NEAR && dot(goal_ray, ball.xyz) < dot(vec2f(cosine, -ball.w), reach)) { continue; }
+    }
+    runs[atomicAdd(&listed, 1u)] = k;
+  }
+  workgroupBarrier();
+  let features = atomicLoad(&listed) * RUN;
+  for (var k = lane; k < features; k += 64u) {
+    let at = runs[k / RUN] * RUN + k % RUN;
+    if (at >= pair.count.y) { continue; }
+    let other = rays_b[at].xyz;
     if (NEAR && WIDE) {
       let off = other - goal_ray;
       if (dot(off, off) > radius * radius) { continue; }
@@ -144,11 +246,12 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     if (miss * miss > gate) { continue; }
     let back = pair.e[0].xyz * other.x + pair.e[1].xyz * other.y + pair.e[2].xyz * other.z;
     if (miss * miss > EPIPOLAR * dot(back, back) || (!NEAR && !meets(ray, other))) { continue; }
-    let d = distance_of(i, j);
-    if (d < best) { second = best; best = d; index = j + 1u; } else if (d < second) { second = d; }
-    // Larger is nearer: 17 bits of distance above 15 bits of index.
-    if (d <= FARTHEST) { atomicMax(&reverse[j], ((131071u - u32(d / FARTHEST * 131070.0)) << 15u) | (32767u - i)); }
+    let place = atomicAdd(&chosen, 1u);
+    if (place < 256u) { picked[place] = u32(rays_b[at].w); } else { compare(own, u32(rays_b[at].w)); }
   }
+  workgroupBarrier();
+  let last = min(atomicLoad(&chosen), 256u);
+  for (var k = lane; k < last; k += 64u) { compare(own, picked[k]); }
   found[lane] = vec4f(best, second, f32(index), 0.0);
   workgroupBarrier();
   if (lane != 0u) { return; }
@@ -157,7 +260,7 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
     if (other.x < best) { second = min(best, other.y); best = other.x; index = u32(other.z); } else { second = min(second, other.x); }
   }
   let good = index > 0u && (NEAR || second < FAR) && best <= FARTHEST && best < RATIO * second;
-  forward[i] = select(vec2u(0u), vec2u(index, bitcast<u32>(best)), good);
+  forward[own] = select(vec2u(0u), vec2u(index, bitcast<u32>(best)), good);
 }
 
 fn middle(values: array<f32, 6>) -> f32 {
@@ -199,7 +302,9 @@ fn predict(@builtin(global_invocation_id) id: vec3u) {
 }`;
 
 interface Resident {
+  count: number;
   rays: GPUBuffer;
+  balls: GPUBuffer;
   words: GPUBuffer;
 }
 
@@ -254,14 +359,17 @@ export async function matchWithCameras(
   });
 
   try {
+    let features = 0;
+    for (const index of new Set(pairs)) features = Math.max(features, count(index));
     const module = device.createShaderModule({ code: SHADER });
     const pipeline = (entryPoint: string, constants: Record<string, number> = {}) =>
       device.createComputePipelineAsync({ layout: "auto", compute: { module, entryPoint, constants } });
     const WIDE = Number(lens === "fisheye");
+    const RUNS = Math.max(1, Math.ceil(features / RUN));
     const [line, near, predict] = await Promise.all([
       // Panoramas have no near matches to bring the rest, so more is let through: up to cosine 0.8.
-      pipeline("main", lens === "panorama" ? { FARTHEST: 0.4 } : {}),
-      pipeline("main", { NEAR: 1, WIDE, FARTHEST: 0.7, RATIO: 0.86 }), // cosine 0.65
+      pipeline("main", { RUNS, ...(lens === "panorama" && { FARTHEST: 0.4 }) }),
+      pipeline("main", { RUNS, NEAR: 1, WIDE, FARTHEST: 0.7, RATIO: 0.86 }), // cosine 0.65
       pipeline("predict", { WIDE }),
     ]);
 
@@ -277,16 +385,16 @@ export async function matchWithCameras(
       if (found) residents.delete(index);
       else {
         const { rays, descriptors } = photo(index);
-        found = { rays: upload(rays), words: upload(descriptors) };
+        const arranged = arrange(rays);
+        found = { count: rays.length / 4, rays: upload(arranged.rays), balls: upload(arranged.balls), words: upload(descriptors) };
       }
       residents.set(index, found);
       return found;
     };
     const evict = () => {
-      for (const [index, { rays, words }] of residents) {
+      for (const [index, { rays, balls, words }] of residents) {
         if (residents.size <= RESIDENT) break;
-        rays.destroy();
-        words.destroy();
+        for (const buffer of [rays, balls, words]) buffer.destroy();
         residents.delete(index);
       }
     };
@@ -299,8 +407,6 @@ export async function matchWithCameras(
       jobs.push({ a, b, anchors: null });
     }
 
-    let features = 0;
-    for (const index of new Set(pairs)) features = Math.max(features, count(index));
     const lanes = [new Lane(device, features), new Lane(device, features)];
 
     /** Submits jobs `from` to `to` before it first waits. */
@@ -309,7 +415,7 @@ export async function matchWithCameras(
       const sent = jobs.slice(from, to).map(({ a, b, anchors }, k) => {
         const slot = lane.slots[k];
         const [pa, pb] = [resident(a), resident(b)];
-        const [na, nb] = [pa.rays.size / 16, pb.rays.size / 16];
+        const [na, nb] = [pa.count, pb.count];
         device.queue.writeBuffer(slot.pair, 0, new Float32Array(geometry(a, b)));
         device.queue.writeBuffer(slot.pair, 128, new Uint32Array([na, nb, (anchors?.length ?? 0) / 4, 0]));
         const dispatch = (pipeline: GPUComputePipeline, groups: number, buffers: Record<number, GPUBuffer>) => {
@@ -325,7 +431,7 @@ export async function matchWithCameras(
           dispatch(predict, Math.ceil(na / 64), { 0: slot.pair, 1: pa.rays, 8: slot.anchors, 9: slot.places });
         }
         encoder.clearBuffer(slot.reverse);
-        dispatch(anchors ? near : line, na, { ...[slot.pair, pa.rays, pb.rays, pa.words, pb.words, slot.forward, slot.reverse, slot.places] });
+        dispatch(anchors ? near : line, na, { ...[slot.pair, pa.rays, pb.rays, pa.words, pb.words, slot.forward, slot.reverse, slot.places], 10: pb.balls });
         const at = k * features * 12;
         encoder.copyBufferToBuffer(slot.forward, 0, lane.results, at, na * 8);
         encoder.copyBufferToBuffer(slot.reverse, 0, lane.results, at + features * 8, nb * 4);
