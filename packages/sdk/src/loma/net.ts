@@ -158,7 +158,7 @@ export class Program {
   depthwise(name: string, from: Map2): Map2 {
     const { w, h, c } = from;
     const to = this.map(w, h, c);
-    this.add("5x5", wgsl.depthwise(w, h, c), [this.weight(`${name}.w`, c * 25), from, to, this.weight(`${name}.b`, c)], c / 8, w / 16, h / 4);
+    this.add("5x5", wgsl.depthwise(w, h, c, this.tile), [this.weight(`${name}.w`, c * 25), from, to, this.weight(`${name}.b`, c)], c / 8, w / 16, h / 4);
     return to;
   }
 
@@ -177,9 +177,9 @@ export class Program {
       const rows = min(high, down - first);
       const [input, output] = [{ buffer: this.strips.in, size: 36 * 8 * tiles * c }, { buffer: this.strips.out, size: 36 * 8 * tiles * outputs }];
       // One invocation makes one tile of one group of channels.
-      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles), [from, input, strip], c / 8, across / 8, rows);
+      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles, this.tile), [from, input, strip], c / 8, across / 8, rows);
       this.add("3x3 mul", wgsl.dense({ count: tiles, inputs: [c], outputs, batch: 36 }, this.tile), [{ buffer: matrices }, input, output], ...wgsl.productGroups(outputs, wgsl.padded(rows * across), this.tile), 36);
-      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles), [output, to, strip, this.weight(`${name}.b`, outputs)], outputs / 8, across / 8, rows);
+      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles, this.tile), [output, to, strip, this.weight(`${name}.b`, outputs)], outputs / 8, across / 8, rows);
     }
     return to;
   }
@@ -478,19 +478,18 @@ export class DescriptorNet {
     // Weights of 4 bits have to be unpacked, so as many rows as possible make use of that.
     const tile = p.tile.wide ? p.tile : { ...p.tile, rows: 16, columns: 1 };
     const product = (width: number) => wgsl.productGroups(width, count, tile);
-    const gamma = "@group(0) @binding(5) var<storage, read> gamma: array<vec4<f16>>;";
-    const residual = `y[row * ${half}u + col] += v * gamma[col];`;
+    const residual = { at: `row * ${half}u + col`, value: "old + v * half(gamma[col])", extra: "@group(0) @binding(5) var<storage, read> gamma: array<vec2u>;" };
     const norm = layerNorm(count, half, 1e-6);
     const part = TOKEN_WIDTH / VIT_HEADS / 4;
     for (let k = 0; k < VIT_LAYERS; k++) {
       const name = `vit.${k}`;
       p.add("norm", norm, [x, p.weight(`${name}.norm1.s`), p.weight(`${name}.norm1.b`), h], count / NORM_ROWS, 1);
-      p.add("qkv", linear(count, TOKEN_WIDTH, tile, `y[((col / ${part}u) * N + row) * ${part}u + col % ${part}u] = v;`), [h, ...matrix(`${name}.qkv`), qkv], ...product(3 * half));
+      p.add("qkv", linear(count, TOKEN_WIDTH, tile, { at: `((col / ${part}u) * N + row) * ${part}u + col % ${part}u`, value: "v" }), [h, ...matrix(`${name}.qkv`), qkv], ...product(3 * half));
       p.add("attention", attention({ tokens: count, heads: VIT_HEADS }, p.tile), [qkv, a], count / ATTENTION_ROWS, VIT_HEADS);
-      p.add("proj", linear(count, TOKEN_WIDTH, tile, residual, gamma), [a, ...matrix(`${name}.proj`), x, p.weight(`${name}.ls1`)], ...product(half));
+      p.add("proj", linear(count, TOKEN_WIDTH, tile, residual), [a, ...matrix(`${name}.proj`), x, p.weight(`${name}.ls1`)], ...product(half));
       p.add("norm", norm, [x, p.weight(`${name}.norm2.s`), p.weight(`${name}.norm2.b`), h], count / NORM_ROWS, 1);
-      p.add("fc1", linear(count, TOKEN_WIDTH, tile, `y[row * ${4 * half}u + col] = gelu(v);`, "", GELU), [h, ...matrix(`${name}.fc1`), up], ...product(4 * half));
-      p.add("fc2", linear(count, 4 * TOKEN_WIDTH, tile, residual, gamma), [up, ...matrix(`${name}.fc2`), x, p.weight(`${name}.ls2`)], ...product(half));
+      p.add("fc1", linear(count, TOKEN_WIDTH, tile, { at: `row * ${4 * half}u + col`, value: "gelu(v)", extra: GELU }), [h, ...matrix(`${name}.fc1`), up], ...product(4 * half));
+      p.add("fc2", linear(count, 4 * TOKEN_WIDTH, tile, residual), [up, ...matrix(`${name}.fc2`), x, p.weight(`${name}.ls2`)], ...product(half));
     }
     p.add("norm", norm, [x, p.weight("vit.norm.s"), p.weight("vit.norm.b"), h], count / NORM_ROWS, 1);
     const side = DESCRIPTOR_SIDE / 14;

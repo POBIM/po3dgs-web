@@ -2,7 +2,7 @@
 // Adapted from POMap (POMap/scripts/build_loma_coreml_program.py).
 /// <reference types="@webgpu/types" />
 import { type Extent, type Map2, Program, USAGE, type Weights } from "./net";
-import { dense, productGroups } from "./shaders";
+import { CONVERT, dense, EIGHT, FOUR, productGroups } from "./shaders";
 import { DESCRIPTOR_LENGTH } from "./types";
 import { attention, ATTENTION_ROWS, GELU, HEAD_GROUPS, layerNorm, NORM_ROWS } from "./vit";
 
@@ -10,6 +10,8 @@ const LAYERS = 9;
 const HEADS = 4;
 /** Groups of four channels of a token. */
 const GROUPS = HEADS * HEAD_GROUPS;
+/** 128 bits at a time. */
+const WIDTH = GROUPS / 2;
 /** Rows for `count` tokens: no workgroup of the attention makes tokens of both photos. */
 const padded = (count: number) => Math.ceil(count / ATTENTION_ROWS) * ATTENTION_ROWS;
 
@@ -23,48 +25,48 @@ const pairAt = (binding: number) => `struct Pair { counts: vec2u, second: u32, r
 const span = (own: boolean) => `let late = first >= pair.second; let other = late ${own ? "==" : "!="} true;
   let begin = select(0u, pair.second, other); let stop = begin + select(pair.counts.x, pair.counts.y, other); let end = pair.rows;`;
 
-const toHalf = (room: number) => `enable f16;
+const toHalf = (room: number) => `${CONVERT}
 @group(0) @binding(0) var<storage, read> a: array<vec4f, ${room * GROUPS}>;
-@group(0) @binding(1) var<storage, read_write> y: array<vec4<f16>, ${room * GROUPS}>;
+@group(0) @binding(1) var<storage, read_write> y: array<${FOUR}, ${room * GROUPS}>;
 @compute @workgroup_size(${GROUPS}) fn main(@builtin(workgroup_id) row: vec3u, @builtin(local_invocation_index) k: u32) {
-  let at = row.x * ${GROUPS}u + k; if (row.x < ${room}u) { y[at] = vec4<f16>(a[at]); }
+  let at = row.x * ${GROUPS}u + k; if (row.x < ${room}u) { y[at] = bits(vec4<f16>(a[at])); }
 }`;
 
 /** Cosines, then sines, of the 32 phases of every keypoint. */
-const phases = (room: number) => `enable f16;
+const phases = (room: number) => `${CONVERT}
 @group(0) @binding(0) var<storage, read> points: array<vec2f, ${room}>;
 @group(0) @binding(1) var<storage, read> frequencies: array<vec4f, 16>;
-@group(0) @binding(2) var<storage, read_write> y: array<vec4<f16>, ${room * 16}>;
+@group(0) @binding(2) var<storage, read_write> y: array<${FOUR}, ${room * 16}>;
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.y >= ${room}u) { return; }
   let phase = frequencies[id.x] * points[id.y].x + frequencies[8u + id.x] * points[id.y].y;
-  y[id.y * 16u + id.x] = vec4<f16>(cos(phase)); y[id.y * 16u + 8u + id.x] = vec4<f16>(sin(phase));
+  y[id.y * 16u + id.x] = bits(vec4<f16>(cos(phase))); y[id.y * 16u + 8u + id.x] = bits(vec4<f16>(sin(phase)));
 }`;
 
 /** Turns the queries and keys of every head by the phases of their keypoints. */
-const rotary = (room: number) => `enable f16;
-@group(0) @binding(0) var<storage, read> turn: array<vec4<f16>, ${room * 16}>;
-@group(0) @binding(1) var<storage, read_write> qk: array<vec4<f16>>;
+const rotary = (room: number) => `${CONVERT}
+@group(0) @binding(0) var<storage, read> turn: array<${FOUR}, ${room * 16}>;
+@group(0) @binding(1) var<storage, read_write> qk: array<${FOUR}>;
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.y >= ${room}u) { return; }
-  let at = (id.z * ${room}u + id.y) * 16u + id.x; let a = qk[at]; let b = qk[at + 8u];
-  let c = turn[id.y * 16u + id.x]; let s = turn[id.y * 16u + 8u + id.x];
-  qk[at] = a * c - b * s; qk[at + 8u] = b * c + a * s;
+  let at = (id.z * ${room}u + id.y) * 16u + id.x; let a = half(qk[at]); let b = half(qk[at + 8u]);
+  let c = half(turn[id.y * 16u + id.x]); let s = half(turn[id.y * 16u + 8u + id.x]);
+  qk[at] = bits(a * c - b * s); qk[at + 8u] = bits(b * c + a * s);
 }`;
 
 /** Dot products of all tokens of the first photo with all of the second, in 32 bits: a row for each of the first. */
-const similarity = (most: number) => `enable f16;
-@group(0) @binding(0) var<storage, read> a: array<vec4<f16>, ${2 * most * GROUPS}>;
+const similarity = (most: number) => `${CONVERT}
+@group(0) @binding(0) var<storage, read> a: array<${EIGHT}, ${2 * most * WIDTH}>;
 @group(0) @binding(1) var<storage, read_write> s: array<vec4f, ${(most * most) / 4}>;
 ${pairAt(2)}
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
   let i = id.y * 4u; let j = id.x * 4u;
   if (i >= pair.counts.x || j >= pair.counts.y) { return; }
-  let one = i * ${GROUPS}u; let two = (pair.second + j) * ${GROUPS}u;
+  let one = i * ${WIDTH}u; let two = (pair.second + j) * ${WIDTH}u;
   var s0 = vec4f(); var s1 = vec4f(); var s2 = vec4f(); var s3 = vec4f();
-  for (var g = 0u; g < ${GROUPS}u; g++) {
-    let m = mat4x4f(vec4f(a[two + g]), vec4f(a[two + ${GROUPS}u + g]), vec4f(a[two + ${2 * GROUPS}u + g]), vec4f(a[two + ${3 * GROUPS}u + g]));
-    s0 += vec4f(a[one + g]) * m; s1 += vec4f(a[one + ${GROUPS}u + g]) * m; s2 += vec4f(a[one + ${2 * GROUPS}u + g]) * m; s3 += vec4f(a[one + ${3 * GROUPS}u + g]) * m;
+  for (var g = 0u; g < ${WIDTH}u; g++) {
+    ${[0, 1, 2, 3].map((k) => `let p${k} = a[one + ${k * WIDTH}u + g]; let q${k} = a[two + ${k * WIDTH}u + g];`).join(" ")}
+    ${["xy", "zw"].map((side) => `{ let m = mat4x4f(${[0, 1, 2, 3].map((k) => `vec4f(half(q${k}.${side}))`).join(", ")}); ${[0, 1, 2, 3].map((k) => `s${k} += vec4f(half(p${k}.${side})) * m;`).join(" ")} }`).join("\n    ")}
   }
   let at = i * ${most / 4}u + id.x;
   s[at] = s0; s[at + ${most / 4}u] = s1; s[at + ${most / 2}u] = s2; s[at + ${(3 * most) / 4}u] = s3;

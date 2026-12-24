@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /** WGSL for the layers of DINOv2 ViT-L/14 with 4-bit weights and 16-bit arithmetic. */
-import { numbers, type Tile } from "./shaders";
+import { CONVERT, EIGHT, FOUR, numbers, type Tile } from "./shaders";
 
 export const TOKEN_WIDTH = 1024;
 export const VIT_HEADS = 16;
@@ -9,26 +9,40 @@ export const VIT_LAYERS = 24;
 export const HEAD_GROUPS = 16;
 const range = (n: number) => [...Array(n).keys()];
 
+/** Where a product of `linear` goes, and what becomes of it first. */
+export interface Store {
+  /** The place of a group of four columns `col` of `row`; two groups that follow each other lie side by side. */
+  at: string;
+  /** What is stored for the product `v` of group `col`, given what was there before (`old`). */
+  value: string;
+  /** Declarations. */
+  extra?: string;
+}
+
 /**
  * y = a W + bias for `N` tokens of `K` numbers. W has 4 bits a number, and a scale and an offset for
- * every 32 numbers of a column. `store` is the statement that puts `v` away for `row` and `col`, a
- * group of four columns. `a` has room for whole tiles of rows.
+ * every 32 numbers of a column. `a` has room for whole tiles of rows.
  */
-export const linear = (N: number, K: number, tile: Tile, store: string, extra = "", setup = "") => {
+export const linear = (N: number, K: number, tile: Tile, { at, value, extra = "" }: Store) => {
   const [rows, columns] = [range(tile.rows), range(tile.columns)];
   const K4 = K / 4;
   const four = (word: string) => `fma(V(unpack4xU8(${word} & 0x0f0f0f0fu)), q[0], q[1]), fma(V(unpack4xU8((${word} >> 4u) & 0x0f0f0f0fu)), q[0], q[1])`;
-  return `enable f16;
+  const old = value.includes("old");
+  return `${CONVERT}
 ${numbers(tile)}
 @group(0) @binding(0) var<storage, read> a: array<vec4u>;
 @group(0) @binding(1) var<storage, read> w: array<vec4u>;
 @group(0) @binding(2) var<storage, read> scales: array<vec4u>;
-@group(0) @binding(3) var<storage, read> bias: array<vec4<f16>>;
-@group(0) @binding(4) var<storage, read_write> y: array<vec4<f16>>;
+@group(0) @binding(3) var<storage, read> bias: array<${FOUR}>;
+@group(0) @binding(4) var<storage, read_write> y: array<${tile.columns === 2 ? EIGHT : FOUR}>;
 ${extra}
 const N = ${N}u;
-${setup}
-fn store(row: u32, col: u32, v: vec4<f16>) { if (row < N) { ${store} } }
+fn made(col: u32, v: vec4<f16>, old: vec4<f16>) -> vec4<f16> { return ${value}; }
+${
+  tile.columns === 2
+    ? `fn store(row: u32, col: u32, v: vec4<f16>, w: vec4<f16>) { if (row < N) { let at = (${at}) / 2u; let old = ${old ? "y[at]" : "vec4u()"}; y[at] = both(made(col, v, half(old.xy)), made(col + 1u, w, half(old.zw))); } }`
+    : `fn store(row: u32, col: u32, v: vec4<f16>) { if (row < N) { let at = ${at}; y[at] = bits(made(col, v, ${old ? "half(y[at])" : "vec4<f16>()"})); } }`
+}
 fn scale(at: u32) -> array<V, 2> { let q = scales[at]; return array<V, 2>(low(q), high(q)); }
 @compute @workgroup_size(8, 4) fn main(@builtin(global_invocation_id) id: vec3u) {
   let col = id.x * ${tile.columns}u; let row = id.y * ${tile.rows}u;
@@ -41,7 +55,8 @@ fn scale(at: u32) -> array<V, 2> { let q = scales[at]; return array<V, 2>(low(q)
       ${rows.map((r) => `{ let v = a[(row + ${r}u) * ${K4 / 2}u + i]; let v0 = low(v); let v1 = high(v); ${columns.map((c) => `s${r}_${c} = add(add(s${r}_${c}, m${c}, v0), n${c}, v1);`).join(" ")} }`).join("\n      ")}
     }
   }
-  ${columns.map((c) => `{ let b = V(bias[col + ${c}u]); ${rows.map((r) => `store(row + ${r}u, col + ${c}u, vec4<f16>(s${r}_${c} + b));`).join(" ")} }`).join("\n  ")}
+  ${columns.map((c) => `let b${c} = V(half(bias[col + ${c}u]));`).join(" ")}
+  ${rows.map((r) => `store(row + ${r}u, col, ${columns.map((c) => `vec4<f16>(s${r}_${c} + b${c})`).join(", ")});`).join(" ")}
 }`;
 };
 
@@ -55,27 +70,28 @@ export const GELU = `fn gelu(v: vec4<f16>) -> vec4<f16> {
 export const NORM_ROWS = 8;
 /** Layer norm of `N` tokens of `groups` groups of four, from `x` to `y` or, with `after`, in place. `after` goes over each result. */
 export const layerNorm = (N: number, groups: number, epsilon: number, after = "", setup = "") => {
-  const part = groups / 8;
-  return `enable f16;
-@group(0) @binding(0) var<storage, ${after ? "read_write" : "read"}> x: array<vec4<f16>>;
-@group(0) @binding(1) var<storage, read> scale: array<vec4<f16>, ${groups}>;
-@group(0) @binding(2) var<storage, read> shift: array<vec4<f16>, ${groups}>;
-${after ? "" : "@group(0) @binding(3) var<storage, read_write> y: array<vec4<f16>>;"}
+  const part = groups / 16;
+  const made = (v: string, at: string) => `${after}(vec4<f16>((${v} - mean) * f) * half(scale[${at}]) + half(shift[${at}]))`;
+  return `${CONVERT}
+@group(0) @binding(0) var<storage, ${after ? "read_write" : "read"}> x: array<${EIGHT}>;
+@group(0) @binding(1) var<storage, read> scale: array<${FOUR}, ${groups}>;
+@group(0) @binding(2) var<storage, read> shift: array<${FOUR}, ${groups}>;
+${after ? "" : `@group(0) @binding(3) var<storage, read_write> y: array<${EIGHT}>;`}
 var<workgroup> parts: array<vec2f, ${NORM_ROWS * 8}>;
 ${setup}
 @compute @workgroup_size(${NORM_ROWS * 8}) fn main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) me: u32) {
   let token = id.x * ${NORM_ROWS}u + (me >> 3u);
   if (id.x * ${NORM_ROWS}u >= ${N}u) { return; }
-  let first = (me & 7u) * ${part}u; let at = token * ${groups}u + first;
+  let first = (me & 7u) * ${part}u; let at = token * ${groups / 2}u + first;
   var sum = vec4f(); var squares = 0f;
-  for (var i = 0u; i < ${part}u; i++) { let v = vec4f(x[at + i]); sum += v; squares += dot(v, v); }
+  for (var i = 0u; i < ${part}u; i++) { let v = x[at + i]; let a = vec4f(half(v.xy)); let b = vec4f(half(v.zw)); sum += a + b; squares += dot(a, a) + dot(b, b); }
   parts[me] = vec2f(dot(sum, vec4f(1)), squares);
   workgroupBarrier();
   var all = vec2f();
   for (var i = 0u; i < 8u; i++) { all += parts[(me & ~7u) + i]; }
   if (token >= ${N}u) { return; }
   let mean = all.x / ${4 * groups}; let f = inverseSqrt(all.y / ${4 * groups} - mean * mean + ${epsilon});
-  for (var i = 0u; i < ${part}u; i++) { ${after ? "x" : "y"}[at + i] = ${after}(vec4<f16>((vec4f(x[at + i]) - mean) * f) * scale[first + i] + shift[first + i]); }
+  for (var i = 0u; i < ${part}u; i++) { let v = x[at + i]; let g = 2u * (first + i); ${after ? "x" : "y"}[at + i] = both(${made("vec4f(half(v.xy))", "g")}, ${made("vec4f(half(v.zw))", "g + 1u")}); }
 }`;
 };
 
@@ -107,12 +123,12 @@ export const attention = ({ tokens: N, heads, keys = 1, values = 2, extra = "", 
   const J2 = HEAD_GROUPS / 2;
   const rows = range(8);
   const quads = range(8); // of keys
-  const block = (name: string, half: string) => `M(${range(4).map((i) => `${half}(${name}${i})`).join(", ")})`;
+  const matrix = (name: string, side: string) => `M(${range(4).map((i) => `${side}(${name}${i})`).join(", ")})`;
   const down = tile.wide ? 1 : 1 / SCALE;
-  return `enable f16;
+  return `${CONVERT}
 ${numbers(tile)}
 @group(0) @binding(0) var<storage, read> qkv: array<vec4u>;
-@group(0) @binding(1) var<storage, read_write> y: array<vec4<f16>>;
+@group(0) @binding(1) var<storage, read_write> y: array<${EIGHT}>;
 ${extra}
 const N = ${N}u; const J = ${J2}u;
 var<workgroup> shares: array<vec4f, ${ATTENTION_ROWS * 8}>;
@@ -130,7 +146,7 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
       ${rows.map((r) => `var s${r} = vec4f();`).join(" ")}
       for (var g = 0u; g < J; g++) {
         let k = keys + t * J + g; let q = queries + g; ${range(4).map((i) => `let k${i} = qkv[k + ${i * J2}u];`).join(" ")}
-        let m = transpose(${block("k", "low")}); let n = transpose(${block("k", "high")});
+        let m = transpose(${matrix("k", "low")}); let n = transpose(${matrix("k", "high")});
         ${rows.map((r) => `{ let v = qkv[q + ${r * J2}u]; ${tile.wide ? `s${r} = add(add(s${r}, m, low(v)), n, high(v));` : `s${r} += vec4f(m * (low(v) * ${down})); s${r} += vec4f(n * (high(v) * ${down}));`} }`).join("\n        ")}
       }
       ${rows.map((r) => `shares[mine + ${8 * r}u + over] = s${r};`).join(" ")}
@@ -149,7 +165,7 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
       ${rows.map((r) => `{ let fade = V(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
       for (var c = 0u; c < 8u; c++) {
         let v = values + (t + 4u * c) * J; let p = mine + c; ${range(4).map((i) => `let v${i} = qkv[v + ${i * J2}u];`).join(" ")}
-        let a = ${block("v", "low")}; let b = ${block("v", "high")};
+        let a = ${matrix("v", "low")}; let b = ${matrix("v", "high")};
         ${rows.map((r) => `{ let w = V(shares[p + ${8 * r}u]); o${r} = add(o${r}, a, w); u${r} = add(u${r}, b, w); }`).join(" ")}
       }
     }
@@ -157,6 +173,6 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
   }
   row[me] = 1 / sum;
   workgroupBarrier();
-  ${rows.map((r) => `{ let t = first + tokens + ${r}u; if (t < N) { let at = (t * ${heads}u + head) * ${HEAD_GROUPS}u + 2u * over; let f = row[tokens + ${r}u]; y[at] = vec4<f16>(vec4f(o${r}) * f); y[at + 1u] = vec4<f16>(vec4f(u${r}) * f); } }`).join("\n  ")}
+  ${rows.map((r) => `{ let t = first + tokens + ${r}u; if (t < N) { let f = row[tokens + ${r}u]; y[(t * ${heads}u + head) * J + over] = both(vec4<f16>(vec4f(o${r}) * f), vec4<f16>(vec4f(u${r}) * f)); } }`).join("\n  ")}
 }`;
 };
