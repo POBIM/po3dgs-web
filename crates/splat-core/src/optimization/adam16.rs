@@ -287,12 +287,12 @@ fn step_meta(
 }
 
 mod kernels {
-    use crate::gpu::{Quad, is_finite_f32, quad};
+    use crate::gpu::is_finite_f32;
     use crate::rendering::kernels::{sh::{sh_basis, sh_basis_all}, types::Vec3A};
     use burn::cubecl;
     use burn::cubecl::{cube, prelude::*};
 
-    /// Element `j` of the gradient row `c`; the rows start `stride` numbers apart. With `color`, `grad` holds
+    /// Element `j` of the gradient row `c`. With `color`, `grad` holds
     /// `v_color` rows and the SH coefficient gradient is rebuilt from the
     /// splat's view direction, as the projection backward would write it.
     #[cube]
@@ -305,7 +305,7 @@ mod kernels {
         j: u32,
         camera: Vec3A,
         eval: u32,
-        stride: u32,
+        #[comptime] width: u32,
         #[comptime] color: bool,
     ) -> f32 {
         let mut g = 0.0f32;
@@ -322,7 +322,7 @@ mod kernels {
                 }
             }
         } else {
-            let raw = grad[(c * stride + j) as usize];
+            let raw = grad[(c * width + j) as usize];
             if is_finite_f32(raw) {
                 g = raw;
             }
@@ -391,7 +391,6 @@ mod kernels {
         rows: u32,
         beta2: f32,
         time: u32,
-        stride: u32,
         #[comptime] width: u32,
         #[comptime] color: bool,
         #[comptime] selective: bool,
@@ -439,7 +438,7 @@ mod kernels {
                         let mut acc = 0.0f32;
                         #[unroll]
                         for j in 0..width {
-                            let g = gradient(grad, means, c, row0 + row, j, camera, eval, stride, false);
+                            let g = gradient(grad, means, c, row0 + row, j, camera, eval, width, false);
                             acc += g * g;
                         }
                         acc
@@ -525,7 +524,7 @@ mod kernels {
         let color = quad(vc0, vc1, vc2, 0.0f32);
 
         // Eight numbers at a time: four words of `m`, each a pair, and twice four of `param`.
-        // NVIDIA cards write one number to memory as slowly as four together.
+        // On an RTX 4060 that takes a third of the time of one word and two numbers at a time.
         #[unroll]
         for q in 0..6u32 {
             let at = (row * 6u32 + q) as usize;
@@ -543,7 +542,18 @@ mod kernels {
         }
     }
 
+    type Quad = Vector<f32, Const<4>>;
     type Words = Vector<u32, Const<4>>;
+
+    #[cube]
+    fn quad(a: f32, b: f32, c: f32, d: f32) -> Quad {
+        let mut v = Quad::empty();
+        v.insert(0usize, a);
+        v.insert(1usize, b);
+        v.insert(2usize, c);
+        v.insert(3usize, d);
+        v
+    }
 
     /// 0, 2, 4, 6.
     #[cube]
@@ -631,7 +641,6 @@ mod kernels {
         bias1: f32,
         bias2: f32,
         time: u32,
-        stride: u32,
         #[comptime] width: u32,
         #[comptime] reduced: bool,
         #[comptime] scale_div: u32,
@@ -678,7 +687,7 @@ mod kernels {
                     active = c != 0u32 && visible[(row0 + row) as usize] > 0.0f32;
                 }
                 if active {
-                    let g = gradient(grad, means, c, row0 + row, j, camera, eval, stride, color);
+                    let g = gradient(grad, means, c, row0 + row, j, camera, eval, width, color);
                     let prev_m = decode(old_m, lane);
                     let safe_m = if is_finite_f32(prev_m) { prev_m } else { 0.0f32 };
                     let mi = safe_m * beta1 + (1.0f32 - beta1) * g;
@@ -854,11 +863,7 @@ fn launch(
     let width = param.shape().as_slice()[1..].iter().product::<usize>();
     let n = rows * width;
     let color = eval > 0;
-    // The rows of a gradient may lie apart, as those of the transforms do.
-    let (grad, stride) = match (grad.meta.shape().as_slice(), grad.meta.strides().as_ref()) {
-        (&[_, columns], &[stride, 1]) if columns == width => (grad.clone(), stride),
-        _ => (into_contiguous(grad), width),
-    };
+    let grad = into_contiguous(grad);
     let inv = into_contiguous(inv);
     let visible = into_contiguous(visible);
     let scale = into_contiguous(scale);
@@ -883,7 +888,6 @@ fn launch(
             rows as u32,
             beta2,
             time,
-            stride as u32,
             width as u32,
             color,
             selective,
@@ -944,7 +948,6 @@ fn launch(
         bias1,
         bias2,
         time,
-        stride as u32,
         width as u32,
         reduced,
         scale_div,

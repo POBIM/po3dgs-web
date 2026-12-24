@@ -19,9 +19,16 @@ use burn::cubecl::prelude::*;
 
 pub const WG_SIZE: u32 = 256;
 
-/// Floats per row of `v_rows`: transforms (10), raw opacity, refine weight.
-/// One buffer, because WebGPU guarantees browsers only 10 storage buffers per kernel.
-pub const ROW: u32 = 12;
+/// Where the gradients of the raw opacities and then the refine weights begin in `v_rows`, behind the
+/// ten numbers per row of the transforms, and its length. One buffer, because WebGPU guarantees
+/// browsers only 10 storage buffers per kernel; each part begins where a binding may, `align` bytes
+/// from another, so that nothing has to be copied out.
+pub fn parts(rows: usize, align: usize) -> [usize; 3] {
+    let align = align.max(256) / size_of::<f32>();
+    let opac = (rows * 10).next_multiple_of(align);
+    let weight = (opac + rows).next_multiple_of(align);
+    [opac, weight, weight + rows]
+}
 
 #[cube]
 fn vec3_cross(a: Vec3A, b: Vec3A) -> Vec3A {
@@ -199,15 +206,19 @@ fn write_zero_row(
     v_rows: &mut Tensor<f32>,
     v_coeffs: &mut Tensor<f32>,
     row: u32,
+    opac_at: u32,
+    weight_at: u32,
     #[comptime] sh_degree: u32,
     #[comptime] color_grads: bool,
 ) {
-    let vbase = (row * ROW) as usize;
+    let vbase = (row * 10u32) as usize;
     let width = comptime![if color_grads { 3u32 } else { num_sh_coeffs(sh_degree) * 3u32 }];
     let coeff_base = row * width;
-    for k in 0u32..ROW {
+    for k in 0u32..10u32 {
         v_rows[vbase + k as usize] = 0.0f32;
     }
+    v_rows[(opac_at + row) as usize] = 0.0f32;
+    v_rows[(weight_at + row) as usize] = 0.0f32;
     for k in 0u32..width {
         v_coeffs[(coeff_base + k) as usize] = 0.0f32;
     }
@@ -230,6 +241,8 @@ pub fn project_backwards_kernel(
     v_pose_blocks: &mut Tensor<f32>,
     u: ProjectUniforms,
     num_blocks: u32,
+    opac_at: u32,
+    weight_at: u32,
     #[comptime] mip_splatting: bool,
     #[comptime] has_min_scale: bool,
     #[comptime] sh_degree: u32,
@@ -257,6 +270,8 @@ pub fn project_backwards_kernel(
             v_rows,
             v_coeffs,
             row,
+            opac_at,
+            weight_at,
             sh_degree,
             color_grads,
         );
@@ -294,11 +309,13 @@ pub fn project_backwards_kernel(
                 v_rows,
                 v_coeffs,
                 row,
+                opac_at,
+                weight_at,
                 sh_degree,
                 color_grads,
             );
         } else {
-            let vbase = (row * ROW) as usize;
+            let vbase = (row * 10u32) as usize;
             let coeff_out_base = row * comptime![if color_grads { 3u32 } else { num_sh_coeffs(sh_degree) * 3u32 }];
 
             let tbase = (global_gid * 10u32) as usize;
@@ -351,12 +368,12 @@ pub fn project_backwards_kernel(
                 else { compensate_cov2d(gauss2d.cov, mip_splatting) };
             // Gradient w.r.t. the (compensated, clamped) opacity, zero if clamped.
             let v_opac_base = select(floor.opac_open, filter_comp * v_alpha_in, 0.0f32);
-            v_rows[vbase + 10] = v_opac_base * floor.coef * opac_sig * (1.0f32 - opac_sig);
+            v_rows[(opac_at + row) as usize] = v_opac_base * floor.coef * opac_sig * (1.0f32 - opac_sig);
 
             // Make sure to keep refine weight >= 0 and finite. Helps with super large degenerate splats
             // that sum up their refine weight to some massive value.
             let refine_clean = select(is_finite_f32(v_refine_in), v_refine_in, 0.0f32);
-            v_rows[vbase + 11] = clamp(refine_clean, 0.0f32, 1.0e32f32);
+            v_rows[(weight_at + row) as usize] = clamp(refine_clean, 0.0f32, 1.0e32f32);
 
             let conic_inv = cov.inverse();
             let v_inv = Sym2 {
