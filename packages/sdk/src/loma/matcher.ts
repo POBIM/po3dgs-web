@@ -2,7 +2,7 @@
 // Adapted from POMap (POMap/scripts/build_loma_coreml_program.py).
 /// <reference types="@webgpu/types" />
 import { type Extent, type Map2, Program, USAGE, type Weights } from "./net";
-import { CONVERT, dense, EIGHT, FOUR, productGroups } from "./shaders";
+import { CONVERT, dense, EIGHT, FOUR, productGroups, type Tile, tokenAt, wovenColumns } from "./shaders";
 import { DESCRIPTOR_LENGTH } from "./types";
 import { attention, ATTENTION_ROWS, GELU, HEAD_GROUPS, layerNorm, NORM_ROWS } from "./vit";
 
@@ -44,14 +44,15 @@ const phases = (room: number) => `${CONVERT}
 }`;
 
 /** Turns the queries and keys of every head by the phases of their keypoints. */
-const rotary = (room: number) => `${CONVERT}
-@group(0) @binding(0) var<storage, read> turn: array<${FOUR}, ${room * 16}>;
-@group(0) @binding(1) var<storage, read_write> qk: array<${FOUR}>;
-@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
+const rotary = (room: number, tile: Tile) => `${CONVERT}
+@group(0) @binding(0) var<storage, read> turn: array<${EIGHT}, ${room * 8}>;
+@group(0) @binding(1) var<storage, read_write> qk: array<${EIGHT}>;
+@compute @workgroup_size(4, 16) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.y >= ${room}u) { return; }
-  let at = (id.z * ${room}u + id.y) * 16u + id.x; let a = half(qk[at]); let b = half(qk[at + 8u]);
-  let c = half(turn[id.y * 16u + id.x]); let s = half(turn[id.y * 16u + 8u + id.x]);
-  qk[at] = bits(a * c - b * s); qk[at + 8u] = bits(b * c + a * s);
+  let start = id.z * ${room * 8}u; let one = start + ${tokenAt("id.y", "id.x", tile)}; let two = start + ${tokenAt("id.y", "id.x + 4u", tile)};
+  let a = qk[one]; let b = qk[two]; let c = turn[id.y * 8u + id.x]; let s = turn[id.y * 8u + 4u + id.x];
+  let a0 = half(a.xy); let a1 = half(a.zw); let b0 = half(b.xy); let b1 = half(b.zw); let c0 = half(c.xy); let c1 = half(c.zw); let s0 = half(s.xy); let s1 = half(s.zw);
+  qk[one] = both(a0 * c0 - b0 * s0, a1 * c1 - b1 * s1); qk[two] = both(b0 * c0 + a0 * s0, b1 * c1 + a1 * s1);
 }`;
 
 /** Dot products of all tokens of the first photo with all of the second, in 32 bits: a row for each of the first. */
@@ -156,11 +157,11 @@ export class MatcherNet {
     this.result = p.buffer(3 * most * 4, USAGE.COPY_SRC);
     const pair = { buffer: this.pair, size: 16 };
 
-    const layer = (name: string, from: Map2[], to: Map2, options: { relu?: boolean; plus?: Map2; scale?: number; set?: number } = {}) => {
-      const inputs = from.map((map, i) => [p.weight(from.length > 1 ? `${name}${i}.w` : `${name}.w`, map.c * to.c * 4), map]).flat();
+    const layer = (name: string, from: Map2[], to: Map2, options: { relu?: boolean; plus?: Map2; scale?: number; sets?: number } = {}) => {
+      const inputs = from.map((map, i) => [p.woven(from.length > 1 ? `${name}${i}.w` : `${name}.w`, 2 * map.c, wovenColumns(to.c, p.tile), map.c * to.c * 4), map]).flat();
       const bias = p.weight(from.length > 1 ? `${name}${from.length - 1}.b` : `${name}.b`, to.c);
-      const { plus, scale, set } = options;
-      const code = dense({ count: room, inputs: from.map((map) => map.c), outputs: to.c, bias: true, add: !!plus, scale, set }, p.tile);
+      const { plus, scale, sets } = options;
+      const code = dense({ count: room, inputs: from.map((map) => map.c), outputs: to.c, bias: true, add: !!plus, scale, sets }, p.tile);
       p.add("linear", code, [...inputs, to, bias, ...(plus ? [plus] : [])], ({ rows }) => productGroups(to.c, rows, p.tile));
     };
     let [x, next] = [p.map(room, 1, GROUPS), p.map(room, 1, GROUPS)];
@@ -172,8 +173,8 @@ export class MatcherNet {
         const own = kind === "self";
         const name = `${k}.${kind}`;
         const sets = own ? 3 : 2; // across the photos, queries and keys are the same
-        layer(`${name}.heads`, [x], { ...heads, c: sets * GROUPS }, { set: HEAD_GROUPS });
-        if (own) p.add("rotary", rotary(room), [turn, heads], ({ rows }) => [1, rows / 8, 2 * HEADS]);
+        layer(`${name}.heads`, [x], { ...heads, c: sets * GROUPS }, { sets: (sets - 1) * HEADS });
+        if (own) p.add("rotary", rotary(room, p.tile), [turn, heads], ({ rows }) => [1, rows / 16, 2 * HEADS]);
         const code = attention({ tokens: room, heads: HEADS, keys: sets - 2, values: sets - 1, extra: pairAt(2), span: span(own) }, p.tile);
         p.add("attention", code, [heads, message, pair], ({ rows }) => [rows / ATTENTION_ROWS, HEADS]);
         layer(`${name}.in`, [x, message], wide);

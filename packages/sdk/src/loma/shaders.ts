@@ -61,8 +61,8 @@ export interface Dense {
   scale?: number;
   /** Independent products, one after the other in each buffer. */
   batch?: number;
-  /** Stores the outputs in sets of this many groups: first all pixels of the first set, and so on. */
-  set?: number;
+  /** Stores the outputs in sets of `SET` groups: first all pixels of the first set, and so on. The first so many are queries or keys (`tokenAt`). */
+  sets?: number;
 }
 
 /** What one invocation makes of a matrix product. */
@@ -73,6 +73,8 @@ export interface Tile {
   columns: number;
   /** Sums up in 32 bits. */
   wide: boolean;
+  /** Has the weights of neighbours side by side (`wovenColumns`). */
+  woven: boolean;
 }
 
 /**
@@ -80,12 +82,34 @@ export interface Tile {
  * the registers for the largest one and computes with 32 bits as fast as with 16; Apple has neither.
  */
 export const tileFor = (vendor: string | undefined): Tile =>
-  vendor === "nvidia" ? { rows: 16, columns: 2, wide: true } : { rows: 8, columns: 2, wide: false };
+  vendor === "nvidia" ? { rows: 16, columns: 2, wide: true, woven: true } : { rows: 8, columns: 2, wide: false, woven: false };
 
 /** Invocations of a workgroup along the columns and the rows, for `outputs` groups of columns. */
 const PRODUCT = 32;
 const columnsOf = (outputs: number, tile: Tile) => (outputs % tile.columns ? 1 : tile.columns);
 const across = (outputs: number, tile: Tile) => Math.min(outputs / columnsOf(outputs, tile), 8);
+
+/**
+ * How many groups of columns have their weights side by side: first the first 128 bits of each, then
+ * the second and so on, those of the even groups before those of the odd ones. The invocations of a
+ * workgroup then read one stretch of memory at a time. 1: one group after the other, as in the file.
+ */
+export const wovenColumns = (outputs: number, tile: Tile) => (tile.woven && columnsOf(outputs, tile) === 2 ? 2 * across(outputs, tile) : 1);
+/** Where 128 bits lie in woven weights: number `j` of the `n` of group `col`. */
+const wovenAt = (col: string, n: number, j: string, columns: number) =>
+  columns === 1 ? `(${col}) * ${n}u + ${j}` : `((${col}) / ${columns}u * ${n}u + ${j}) * ${columns}u + (${col}) % 2u * ${columns / 2}u + (${col}) % ${columns}u / 2u`;
+/** Weaves weights of `count` times 128 bits, `n` for each group of columns. */
+export const weave = (count: number, n: number, columns: number) => `${storage(0, "a", EIGHT, count)}
+${storage(1, "y", EIGHT, count, "read_write")}
+@compute @workgroup_size(64) fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
+  let at = group.x * 64u + local; if (at >= ${count}u) { return; }
+  let col = at / ${n}u; let j = at % ${n}u; y[${wovenAt("col", n, "j", columns)}] = a[at];
+}`;
+/** The weights that an invocation of a product reads: 128 bits, number `j` of group `c` of its columns. */
+export const wovenRead = (name: string, n: number, columns: number) => ({
+  setup: columns === 1 ? "" : `let ${name}_run = (id.z * GROUPS + col) / ${columns}u * ${n}u; let ${name}_mine = col % ${columns}u / 2u;`,
+  at: (c: number, j: string) => (columns === 1 ? `${name}[(id.z * GROUPS + col + ${c}u) * ${n}u + ${j}]` : `${name}[(${name}_run + ${j}) * ${columns}u + ${(c * columns) / 2}u + ${name}_mine]`),
+});
 /** Workgroups along the columns and the rows of a product. */
 export const productGroups = (outputs: number, count: number, tile: Tile): [number, number] => [
   outputs / columnsOf(outputs, tile) / across(outputs, tile),
@@ -104,11 +128,23 @@ fn high(v: vec4u) -> V { return V(unpack2x16float(v.z), unpack2x16float(v.w)); }
 fn high(v: vec4u) -> V { return bitcast<V>(v.zw); }`}
 fn add(s: V, m: M, v: V) -> V { return fma(m[3], V(v.w), fma(m[2], V(v.z), fma(m[1], V(v.y), fma(m[0], V(v.x), s)))); }`;
 
+/** Groups of four channels of a head of a transformer. */
+export const SET = 16;
+/** Tokens whose queries or keys lie side by side, where that is done. */
+export const BESIDE = 64;
+/**
+ * Where a token's 128 bits number `g` lie in a set of queries or keys. Woven, 64 tokens are together:
+ * first the first bits of all of them, and among those the ones of every eighth token side by side,
+ * as the invocations of the attention read them.
+ */
+export const tokenAt = (token: string, g: string, { woven }: Tile) =>
+  woven ? `((${token}) & ~63u) * ${SET / 2}u + (${g}) * 64u + ((${token}) & 7u) * 8u + ((${token}) & 63u) / 8u` : `(${token}) * ${SET / 2}u + ${g}`;
+
 /** Groups of channels at a time in the shaders below: NVIDIA has the registers for two where they take many. */
 const together = (tile: Tile) => (tile.wide ? 2 : 1);
 
 /** y = relu((a W + b W' + bias + add) * scale): 1x1 convolutions and matrix products. */
-export function dense({ count, inputs, outputs, bias, relu, add, scale = 1, batch = 1, set }: Dense, tile: Tile): string {
+export function dense({ count, inputs, outputs, bias, relu, add, scale = 1, batch = 1, sets }: Dense, tile: Tile): string {
   const { rows, wide } = tile;
   const pixels = padded(count);
   const columns = columnsOf(outputs, tile);
@@ -124,24 +160,30 @@ export function dense({ count, inputs, outputs, bias, relu, add, scale = 1, batc
     return wide ? `${VEC}(${v})` : v;
   };
   const product = (k: number, i: number) => `{
-    let first = (id.z * ${pixels}u + row) * ${k / 2}u; let first_block = (id.z * ${outputs}u + col) * ${2 * k}u;
+    let first = (id.z * ${pixels}u + row) * ${k / 2}u; ${read(k, i).setup}
     for (var i = 0u; i < ${k / 2}u; i++) {
-      let m = first_block + i * 4u; let at = first + i;
-      ${lines(columns, (c) => `let m${c} = ${matrix(i, 2 * c * k)}; let n${c} = ${matrix(i, 2 * c * k + 2)};`, " ")}
+      let at = first + i;
+      ${lines(columns, (c) => `${lines(4, (t) => `let h${c}_${t} = ${read(k, i).at(c, `i * 4u + ${t}u`)};`, " ")} let m${c} = ${matrix(c, 0)}; let n${c} = ${matrix(c, 2)};`)}
       ${lines(rows, (r) => `{ let v = a${i}[at + ${(r * k) / 2}u]; let v0 = low(v); let v1 = high(v); ${lines(columns, (c) => `s${r}_${c} = add(add(s${r}_${c}, m${c}, v0), n${c}, v1);`, " ")} }`)}
     }
   }`;
-  const matrix = (i: number, at: number) => `M(low(w${i}[m + ${at}u]), high(w${i}[m + ${at}u]), low(w${i}[m + ${at + 1}u]), high(w${i}[m + ${at + 1}u]))`;
+  const read = (k: number, i: number) => wovenRead(`w${i}`, 2 * k, wovenColumns(outputs, tile));
+  const matrix = (c: number, t: number) => `M(low(h${c}_${t}), high(h${c}_${t}), low(h${c}_${t + 1}), high(h${c}_${t + 1}))`;
   /** An input with an odd number of groups: four numbers at a time. */
   const odd = (k: number, i: number) => `{
-    let first = (id.z * ${pixels}u + row) * ${k}u; let first_block = (id.z * ${outputs}u + col) * ${k}u;
+    let first = (id.z * ${pixels}u + row) * ${k}u; ${read(k, i).setup}
     for (var i = 0u; i < ${k}u; i++) {
       let at = first + i;
-      ${lines(columns, (c) => `let e${c} = 2u * (first_block + ${c * k}u + i); let h${c} = block(w${i}[e${c}], w${i}[e${c} + 1u]); let m${c} = M(V(h${c}[0]), V(h${c}[1]), V(h${c}[2]), V(h${c}[3]));`, " ")}
+      ${lines(columns, (c) => `let h${c} = block(${read(k, i).at(c, "2u * i")}, ${read(k, i).at(c, "2u * i + 1u")}); let m${c} = M(V(h${c}[0]), V(h${c}[1]), V(h${c}[2]), V(h${c}[3]));`, " ")}
       ${lines(rows, (r) => `{ let v = V(half(a${i}[at + ${r * k}u])); ${lines(columns, (c) => `s${r}_${c} = add(s${r}_${c}, m${c}, v);`, " ")} }`)}
     }
   }`;
-  const place = set ? `((col / ${set}u) * ${pixels}u + row) * ${set}u + col % ${set}u` : "at";
+  const place = (r: number) => {
+    if (sets === undefined) return `at / ${out.size}u + ${(r * outputs) / out.size}u`;
+    if (out.size !== 2) throw new Error("A set has an even number of groups.");
+    const plain = `(row + ${r}u) * ${SET / 2}u + part`;
+    return `start + ${tile.woven ? `select(${plain}, ${tokenAt(`row + ${r}u`, "part", tile)}, col < ${sets * SET}u)` : plain}`;
+  };
   return `${CONVERT}
 ${numbers(tile)}
 ${inputs.map((k, i) => `${storage(2 * i, `w${i}`, EIGHT, batch * outputs * k * 2)}
@@ -149,6 +191,7 @@ ${k % 2 ? storage(2 * i + 1, `a${i}`, FOUR, batch * pixels * k) : storage(2 * i 
 ${storage(2 * inputs.length, "y", out.type, (batch * pixels * outputs) / out.size, "read_write")}
 ${bias ? storage(extra, "b", FOUR, outputs) : ""}
 ${add ? storage(extra + (bias ? 1 : 0), "r", out.type, (pixels * outputs) / out.size) : ""}
+const GROUPS = ${outputs}u;
 @compute @workgroup_size(${x}, ${PRODUCT / x}) fn main(@builtin(global_invocation_id) id: vec3u) {
   let row = id.y * ${rows}u; let col = id.x * ${columns}u;
   if (row >= ${pixels}u || col >= ${outputs}u) { return; }
@@ -156,9 +199,9 @@ ${add ? storage(extra + (bias ? 1 : 0), "r", out.type, (pixels * outputs) / out.
   ${each((r, c) => `var s${r}_${c} = b${c};`)}
   ${inputs.map((k, i) => (k % 2 ? odd : product)(k, i)).join("\n  ")}
   let at = (id.z * ${pixels}u + row) * ${outputs}u + col;
-  let to = (${place}) / ${out.size}u;
+  ${sets === undefined ? "" : `let start = col / ${SET}u * ${(pixels * SET) / 2}u; let part = col % ${SET}u / 2u;`}
   ${add ? lines(rows, (r) => `let r${r} = r[at / ${out.size}u + ${(r * outputs) / out.size}u];`, " ") : ""}
-  ${lines(rows, (r) => `y[to + ${(r * (set ?? outputs)) / out.size}u] = ${out.put((c) => result(r, c))};`)}
+  ${lines(rows, (r) => `y[${place(r)}] = ${out.put((c) => result(r, c))};`)}
 }`;
 }
 
@@ -321,7 +364,7 @@ export const toPixels = (v: string[], o: string[]) => `
 export const KERNEL_POINTS = [[1, 0, 0], [1, P, 0.5], [1, -P, 0.5], [1, Q, 2], [1, -Q, 2], [0, 0, 1]];
 
 /** The 36 matrices of a convolution, from its nine. */
-export function winogradWeights(inputs: number, outputs: number): string {
+export function winogradWeights(inputs: number, outputs: number, tile: Tile): string {
   const points = KERNEL_POINTS;
   const sum = (row: number[], name: (k: number) => string) =>
     row.flatMap((v, k) => (v === 0 ? [] : v === 1 ? [name(k)] : [`${num(v)} * ${name(k)}`])).join(" + ");
@@ -330,7 +373,10 @@ export function winogradWeights(inputs: number, outputs: number): string {
 ${storage(0, "w", EIGHT, blocks * 18)}
 ${storage(1, "y", EIGHT, blocks * 72, "read_write")}
 fn wide(m: ${MAT}) -> mat4x4f { return mat4x4f(vec4f(m[0]), vec4f(m[1]), vec4f(m[2]), vec4f(m[3])); }
-fn put(at: u32, m: mat4x4f) { y[2u * at] = both(${VEC}(m[0]), ${VEC}(m[1])); y[2u * at + 1u] = both(${VEC}(m[2]), ${VEC}(m[3])); }
+fn put(at: u32, m: mat4x4f) {
+  let col = at / ${inputs}u; let j = at % ${inputs}u * 2u;
+  y[${wovenAt("col", 2 * inputs, "j", wovenColumns(outputs, tile))}] = both(${VEC}(m[0]), ${VEC}(m[1])); y[${wovenAt("col", 2 * inputs, "j + 1u", wovenColumns(outputs, tile))}] = both(${VEC}(m[2]), ${VEC}(m[3]));
+}
 @compute @workgroup_size(64) fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
   let at = group.x * 64u + local;
   if (at >= ${blocks}u) { return; }
