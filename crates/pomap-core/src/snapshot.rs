@@ -135,7 +135,7 @@ mod tests {
             height: 1920,
             params: vec![900., 540., 960., 0.],
             body_from_sensor_qwxyz: [1., 0., 0., 0.],
-            body_from_sensor_xyz: [0.; 3],
+            body_from_sensor_xyz: [0.; 3], known: None,
         };
         let frame = |i: u32| Frame { id: i + 1, order: i, views: vec![View { sensor_id: 1, name: format!("{i}.jpg"), mask: None }] };
         Scene {

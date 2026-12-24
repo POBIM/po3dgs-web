@@ -40,8 +40,9 @@ export function ImportPage() {
         ref={video}
         type="file"
         accept="video/*,.osv,.insv"
+        multiple
         hidden
-        onChange={(e) => take(e.currentTarget, ([file]) => studio.stageVideo(file))}
+        onChange={(e) => take(e.currentTarget, studio.stageVideo)}
       />
       <input
         ref={(el) => {
@@ -158,10 +159,10 @@ function LatestProject() {
 /** What the pictures were taken with: recognised from the file, and open to correction. */
 function CameraChoice({ staged: { camera, seen } }: { staged: StagedInput }) {
   const t = useT();
-  if (camera === "osv") {
+  if (camera === "osv" || camera === "insv") {
     return (
       <div className="staged-camera">
-        <span className="pill pill-teal">{t("capture.osv")}</span>
+        <span className="pill pill-teal">{camera === "osv" ? t("capture.osv") : t("capture.insv", seen?.model ?? "")}</span>
         <p className="small muted">
           {seen && `${t("input.lenses", seen.width.toLocaleString())} · `}
           {t("capture.osv.hint")}

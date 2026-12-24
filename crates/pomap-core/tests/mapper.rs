@@ -24,7 +24,7 @@ fn fixture(
         width: 512,
         height: 256,
         params: vec![],
-        body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3],
+        body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3], known: None,
     };
     let mut data = BTreeMap::new();
     let mut truth = BTreeMap::new();

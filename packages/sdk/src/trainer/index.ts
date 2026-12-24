@@ -242,13 +242,13 @@ export class GaussianTrainer {
     return withDropped(await GaussianTrainer.createFromCameras((sfm) => reconstructFromPanoramas(capture, sfm), placing), capture.dropped);
   }
 
-  /** The .osv file of a DJI Osmo 360, with both of its fisheye lenses, to a trainer. */
+  /** The .osv file of a DJI Osmo 360 or the .insv files of an Insta360, with both fisheye lenses, to a trainer. */
   static async createFromLenses(
-    file: File,
+    source: File | readonly File[],
     options: PhotoPipelineOptions & { capture?: CaptureSettings<LensOptions> } = {}
   ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
     const [taking, placing] = await inTwoParts(options, 0.3);
-    const capture = await prepareLenses(file, { ...options.capture, ...taking });
+    const capture = await prepareLenses(source, { ...options.capture, ...taking });
     return withDropped(await GaussianTrainer.createFromCameras((sfm) => reconstructFromLenses(capture, sfm), placing), capture.dropped);
   }
 

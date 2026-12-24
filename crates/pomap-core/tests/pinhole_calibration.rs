@@ -16,7 +16,7 @@ fn fixture() -> (Model, Scene) {
         width: 1920,
         height: 1080,
         params: vec![1000., 1000., 960., 540.],
-        body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3],
+        body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3], known: None,
     };
     let poses: BTreeMap<_, _> = (0..6)
         .map(|id| {

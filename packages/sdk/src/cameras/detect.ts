@@ -2,12 +2,14 @@
 // Adapted from PO3DGS src/app.rs, src/engine/scene.rs and src/engine/media/mod.rs (f4d9086).
 /** What kind of camera made a file, by the desktop app's rules. */
 import { readContainer, type VideoContainer } from "./container";
+import { CameraInputError } from "./problems";
+import { isEquirect, isInsv, lensTracks, openLenses } from "./sources";
 
 /**
- * `normal`: one ordinary lens. `equirect`: stitched 360 degree pictures. `osv`: the two fisheye
- * lenses of a DJI Osmo 360, not stitched.
+ * `normal`: one ordinary lens. `equirect`: stitched 360 degree pictures. `osv` and `insv`: the two
+ * fisheye lenses of a DJI Osmo 360 or of an Insta360, not stitched.
  */
-export type CameraKind = "normal" | "equirect" | "osv";
+export type CameraKind = "normal" | "equirect" | "osv" | "insv";
 
 export interface Recognized {
   /** What the file looks like; the user may choose otherwise. */
@@ -21,27 +23,6 @@ export interface Recognized {
   /** A first focal length for an ordinary video, as on a 35 mm camera. */
   focal35mm: number | null;
 }
-
-export type CameraProblem =
-  /** Chosen as 360, but not 2:1. */
-  | "not-360"
-  /** 360 pictures of different sizes. */
-  | "mixed-sizes"
-  /** Named .osv, but without two square video tracks of one size. */
-  | "not-osv";
-
-/** A file that cannot be used as the chosen kind. The message is English; a page translates `code`. */
-export class CameraInputError extends Error {
-  override readonly name = "CameraInputError";
-  readonly code: CameraProblem;
-
-  constructor(code: CameraProblem, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
-
-export const isEquirect = (width: number, height: number) => height > 0 && width === 2 * height;
 
 /** Near enough to a panorama to offer 360 for a video. */
 export function looksEquirect(width: number, height: number): boolean {
@@ -60,12 +41,6 @@ export function checkPanoramas(sizes: { name: string; width: number; height: num
   }
 }
 
-/** The front and the back lens of an Osmo 360: the first two square tracks, when they have one size. */
-export function lensTracks({ tracks }: VideoContainer): [front: number, back: number] | null {
-  const square = tracks.flatMap((t, i) => (t.width > 0 && t.width === t.height ? [i] : []));
-  return square.length >= 2 && tracks[square[0]].width === tracks[square[1]].width ? [square[0], square[1]] : null;
-}
-
 export function recognizeContainer(name: string, container: VideoContainer): Recognized {
   const lenses = lensTracks(container);
   if (!lenses && /\.osv$/i.test(name)) {
@@ -78,11 +53,27 @@ export function recognizeContainer(name: string, container: VideoContainer): Rec
   return { kind, width, height, exact360, make, model, focal35mm: kind === "normal" ? container.focal35mm : null };
 }
 
-/** Null when the file is not an MP4 or MOV this reader knows; it is an ordinary video then. */
-export async function recognizeVideo(file: File): Promise<Recognized | null> {
+/** What an Insta360 has recorded, in one file or two; null when it is no picture of two lenses. */
+async function recognizeInsta360(files: readonly File[]): Promise<Recognized | null> {
+  const lenses = await openLenses(files);
+  if (!lenses) return null;
+  const model = lenses.insta360?.replace(/^Insta360\s*/i, "") || null;
+  return { kind: "insv", width: lenses.size, height: lenses.size, exact360: false, make: "Insta360", model, focal35mm: null };
+}
+
+/**
+ * Null when the file is not an MP4 or MOV this reader knows; it is an ordinary video then. Only an
+ * Insta360 recording may be of two files.
+ */
+export async function recognizeVideo(source: File | readonly File[]): Promise<Recognized | null> {
+  const files = source instanceof File ? [source] : source;
+  const [file] = files;
+  const insta360 = isInsv(file.name) ? await recognizeInsta360(files) : null;
+  if (insta360) return insta360;
   const container = await readContainer(file);
   if (!container || container.tracks.length === 0) {
     if (/\.osv$/i.test(file.name)) throw new CameraInputError("not-osv", "This OSV file cannot be read.");
+    if (isInsv(file.name)) throw new CameraInputError("not-insv", "This INSV file cannot be read.");
     return null;
   }
   return recognizeContainer(file.name, container);

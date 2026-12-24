@@ -71,6 +71,21 @@ const LENS_K: [f64; 4] = [0.0604, 0.0019, -0.0038, -0.0006];
 /// The frames of the back lens follow those of the front lens without sharing their gaps.
 const BACK_ORDER: u32 = 10000;
 
+/// How a fisheye lens sees (COLMAP OPENCV_FISHEYE), with lengths as shares of the edge of its square
+/// frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LensModel {
+    pub focal: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub k: [f64; 4],
+}
+
+impl LensModel {
+    const OSMO_360: Self = Self { focal: LENS_FOCAL, cx: 0.5, cy: 0.5, k: LENS_K };
+}
+
 /// What the photos are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -80,7 +95,7 @@ pub enum Capture {
     Photos,
     /// Whole 360 degree panoramas (2:1, equirectangular), see [`Options::panoramas`].
     Panoramas,
-    /// The round frames of both lenses of a DJI Osmo 360: `front_000001.jpg`, `front_000002.jpg`,
+    /// The round frames of both lenses of a 360 degree camera: `front_000001.jpg`, `front_000002.jpg`,
     /// and so on, then the same numbers as `back_000001.jpg`, .... Frames of one number were taken
     /// together, and the lenses are fixed to each other.
     DualFisheye,
@@ -106,6 +121,9 @@ pub struct Options {
     /// Long side of the images the features were found on; scales the quality limits.
     pub feature_long_side: u32,
     pub capture: Capture,
+    /// The front and the back lens of [`Capture::DualFisheye`] as their maker has measured them; the
+    /// result stays close. Without it, those of a DJI Osmo 360 are where the search starts.
+    pub lens_models: Option<[LensModel; 2]>,
 }
 
 impl Default for Options {
@@ -120,6 +138,7 @@ impl Default for Options {
             fallback_fov_deg: 60.,
             feature_long_side: 1600,
             capture: Capture::Photos,
+            lens_models: None,
         }
     }
 }
@@ -475,7 +494,7 @@ impl Session {
             height: image.height,
             params: vec![focal, w / 2., h / 2., 0.],
             body_from_sensor_qwxyz: [1., 0., 0., 0.],
-            body_from_sensor_xyz: [0.; 3],
+            body_from_sensor_xyz: [0.; 3], known: None,
         };
         sensor.validate().with_context(|| format!("camera of {}", image.name))?;
         self.scene.sensors.push(sensor);
@@ -496,7 +515,7 @@ impl Session {
                 height: h,
                 params: vec![],
                 body_from_sensor_qwxyz: [1., 0., 0., 0.],
-                body_from_sensor_xyz: [0.; 3],
+                body_from_sensor_xyz: [0.; 3], known: None,
             });
         }
         Ok(1)
@@ -516,17 +535,22 @@ impl Session {
         }
         if self.scene.sensors.iter().all(|s| s.id != id) {
             let size = f64::from(image.width);
-            let focal = LENS_FOCAL * size;
-            let [k1, k2, k3, k4] = LENS_K;
-            self.scene.sensors.push(Sensor {
+            let LensModel { focal, cx, cy, k: [k1, k2, k3, k4] } =
+                self.options.lens_models.map_or(LensModel::OSMO_360, |lenses| lenses[id as usize - 1]);
+            let focal = focal * size;
+            let known = self.options.lens_models.map(|_| [focal, k1]);
+            let sensor = Sensor {
                 id,
                 model: "OPENCV_FISHEYE".into(),
                 width: image.width,
                 height: image.height,
-                params: vec![focal, focal, size / 2., size / 2., k1, k2, k3, k4],
+                params: vec![focal, focal, cx * size, cy * size, k1, k2, k3, k4],
                 body_from_sensor_qwxyz: [1., 0., 0., 0.],
                 body_from_sensor_xyz: [0.; 3],
-            });
+                known,
+            };
+            sensor.validate().with_context(|| format!("lens of {}", image.name))?;
+            self.scene.sensors.push(sensor);
         }
         Ok(id)
     }
