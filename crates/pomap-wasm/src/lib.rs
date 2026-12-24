@@ -324,7 +324,7 @@ pub fn undistort(rgba: &[u8], width: u32, height: u32, focal: f64, cx: f64, cy: 
         height,
         params: vec![focal, cx, cy, k],
         body_from_sensor_qwxyz: [1., 0., 0., 0.],
-        body_from_sensor_xyz: [0.; 3],
+        body_from_sensor_xyz: [0.; 3], known: None,
     };
     pomap_core::undistort::rgba(&sensor, rgba).map_err(to_js_err)
 }

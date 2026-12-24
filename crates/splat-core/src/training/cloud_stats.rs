@@ -1,4 +1,5 @@
 use crate::rendering::Splats;
+use crate::gpu::later::Later;
 use burn::tensor::{Int, Tensor, TensorData};
 use serde::Serialize;
 
@@ -15,26 +16,33 @@ pub struct CloudStats {
     pub needle_pct: f64,
 }
 
-/// Strided subsample of at most 32,768 splats (about 512 KB read back).
-pub(super) async fn sample(splats: &Splats, step: u32) -> Option<CloudStats> {
+/// Strided subsample of at most 32,768 splats (about 512 KB read back), as they are now.
+pub(super) async fn sample(splats: &Splats, step: u32) -> Later<Option<CloudStats>> {
     let n = splats.num_splats() as usize;
     if n == 0 {
-        return None;
+        return Later::Ready(None);
     }
     const MAX_SAMPLE: usize = 32_768;
     let k = n.min(MAX_SAMPLE);
     let idx: Vec<i32> = (0..k).map(|i| ((i as u64 * n as u64) / k as u64) as i32).collect();
     let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [k]), &splats.device());
     let host = |t: Tensor<1>| async move { t.into_data_async().await.ok()?.try_into_vec::<f32>().ok() };
-    let (scales, opacities) = futures_lite::future::zip(
+    let read = futures_lite::future::zip(
         host(splats.scales().select(0, idx.clone()).flatten(0, 1)),
         host(splats.opacities().select(0, idx)),
-    )
-    .await;
-    let (scales, opacities) = (scales?, opacities?);
+    );
+    Later::start(async move {
+        let (scales, opacities) = read.await;
+        summary(&scales?, &opacities?, n as u32, step)
+    })
+    .await
+}
+
+fn summary(scales: &[f32], opacities: &[f32], splats: u32, step: u32) -> Option<CloudStats> {
+    let k = opacities.len();
     let (mut largest, mut opacity) = (Vec::with_capacity(k), Vec::with_capacity(k));
     let (mut solid, mut needles) = (0usize, 0usize);
-    for (s, &op) in scales.chunks_exact(3).zip(&opacities) {
+    for (s, &op) in scales.chunks_exact(3).zip(opacities) {
         if !(s.iter().all(|v| v.is_finite()) && op.is_finite()) {
             continue;
         }
@@ -56,7 +64,7 @@ pub(super) async fn sample(splats: &Splats, step: u32) -> Option<CloudStats> {
     let q = |v: &[f32], p: f64| v[((v.len() - 1) as f64 * p).round() as usize];
     Some(CloudStats {
         step,
-        splats: n as u32,
+        splats,
         scale_p50: q(&largest, 0.50),
         scale_p90: q(&largest, 0.90),
         scale_p99: q(&largest, 0.99),

@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from PO3DGS src/engine/media/osv.rs, osv/selection.rs and src/engine/masks/combined.rs
 // (f4d9086); see NOTICE.
-/** The round picture that a fisheye lens of a DJI Osmo 360 leaves in its square frame. */
+/** The round picture that a fisheye lens of a 360 degree camera leaves in its square frame. */
 
 import { resizeMask } from "../masks/apply";
 import type { PhotoMask } from "../masks/types";
+import { radiusAt, type LensModel } from "./insta360";
 
-/** Radius of what is used, as a share of the frame: 92 degrees from the axis, without the dark rim. */
-const RADIUS = 880 / 1920;
+/** How far from the axis the picture is used, without the dark rim. */
+const USED_DEG = 92;
+/** Radius of that for the DJI Osmo 360, as a share of the frame. */
+export const OSMO_RADIUS = 880 / 1920;
+
+/** The radius of what is used of both lenses, round the middle of the frame, as a share of it. */
+export const usedRadius = (models: readonly LensModel[] | null) =>
+  models ? Math.min(...models.map((m) => radiusAt(m, USED_DEG) - Math.hypot(m.cx - 0.5, m.cy - 0.5))) : OSMO_RADIUS;
 
 /** 255 inside the lens picture, 0 outside: the mask of every frame. */
-export function lensDisc(size: number): Uint8Array {
+export function lensDisc(size: number, share = OSMO_RADIUS): Uint8Array {
   const centre = Math.floor(size / 2);
-  const radius = Math.round(RADIUS * size);
+  const radius = Math.round(share * size);
   const disc = new Uint8Array(size * size);
   for (let y = 0, i = 0; y < size; y++) {
     for (let x = 0; x < size; x++, i++) {
@@ -29,13 +36,13 @@ export function joinMasks(disc: PhotoMask, mask: PhotoMask): PhotoMask {
 }
 
 /** Variance of the 3x3 Laplacian of the luma inside the lens picture. The rim would look sharp. */
-export function lensSharpness(rgba: Uint8ClampedArray, size: number): number {
+export function lensSharpness(rgba: Uint8ClampedArray, size: number, share = OSMO_RADIUS): number {
   const gray = new Float32Array(size * size);
   for (let i = 0, o = 0; i < gray.length; i++, o += 4) {
     gray[i] = Math.round(0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2]);
   }
   const centre = size / 2;
-  const radius = RADIUS * size - 2;
+  const radius = share * size - 2;
   let [count, sum, squares] = [0, 0, 0];
   for (let y = 1; y < size - 1; y++) {
     for (let x = 1; x < size - 1; x++) {

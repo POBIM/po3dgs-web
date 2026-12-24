@@ -172,6 +172,11 @@ fn pixel_cost(r: f64) -> f64 {
     if r <= 2. { 0.5 * r * r } else { 2. * (r - 1.) }
 }
 
+/// How far a lens may turn out to be from what its maker says: guards in front of the lenses change
+/// the scale by 2 to 3 %, and units differ by a little.
+const KNOWN_FOCAL: f64 = 0.05;
+const KNOWN_K1: f64 = 0.02;
+
 const RIG_HUBER: f64 = 12.0;
 const RIG_ROT_SIGMA_DEG: f64 = 0.25;
 
@@ -493,15 +498,17 @@ pub fn refine(model: &mut Model, scene: &mut Scene) -> Result<serde_json::Value>
 /// Shared intrinsics and all poses outside the local set stay fixed.
 pub fn local(model: &mut Model, scene: &Scene, active: &BTreeSet<u32>, iterations: usize) -> Result<Vec<Iteration>> {
     if !scene.uses_pixel_ba() || model.poses.len() < 3 || active.is_empty() { return Ok(vec![]); }
-    let indices: Vec<_> = model.points.iter().enumerate()
-        .filter(|(_, p)| p.observations.iter().any(|o| active.contains(&o.body)))
-        .map(|(i, _)| i).collect();
+    let indices: Vec<_> = (0..model.points.len()).into_par_iter()
+        .filter(|&i| model.points[i].observations.iter().any(|o| active.contains(&o.body))).collect();
     if indices.is_empty() { return Ok(vec![]); }
-    let mut window = Model { poses: model.poses.clone(), points: indices.iter().map(|&i| model.points[i].clone()).collect(), first: model.first, second: model.second };
-    let history = optimize_selected(&mut window, &mut scene.clone(), iterations, Some(active))?;
-    model.poses = window.poses;
+    // The points move into the window and back, observations and all: copying them took longer.
+    let nothing = || crate::model::Point { id: 0, xyz: Vector3::zeros(), rgb: [0; 3], observations: Vec::new() };
+    let points = indices.iter().map(|&i| std::mem::replace(&mut model.points[i], nothing())).collect();
+    let mut window = Model { poses: model.poses.clone(), points, first: model.first, second: model.second };
+    let history = optimize_selected(&mut window, &mut scene.clone(), iterations, Some(active));
     for (i, point) in indices.into_iter().zip(window.points) { model.points[i] = point; }
-    Ok(history)
+    model.poses = window.poses;
+    history
 }
 
 /// One observation's weighted residual and Jacobian blocks for the reduced camera system.
@@ -517,6 +524,16 @@ struct Linearized {
     rig: Option<usize>,
     jr: Matrix2x6,
     r: Vector2<f64>,
+}
+
+/// What the iterations of an adjustment hand on: the observations stay the same.
+#[derive(Default)]
+struct Work {
+    /// One for each observation, in the order of the points.
+    linearized: Vec<Linearized>,
+    blocks: Vec<PointBlock>,
+    /// The offset of every camera's block and its observations.
+    cameras: Vec<(usize, Vec<u32>)>,
 }
 
 /// `a += J^T K`, `a` at (row, col), over the leading `n` x `m` columns; the two-row sum runs in
@@ -536,6 +553,9 @@ fn add_normal<const N: usize, const M: usize>(
 /// Normal equations of the pixel BA with the points eliminated later: point blocks (in point
 /// order) are returned; `a` and `rhs` receive the camera and calibration blocks.
 ///
+/// `work` keeps its memory, and what depends on the observations alone, from one iteration of an
+/// adjustment to the next.
+///
 /// Every element of `a` and `rhs` receives its terms in global observation order, as the serial
 /// accumulation did; cameras write disjoint blocks, so they are summed in parallel and the
 /// shared calibration blocks serially.
@@ -543,27 +563,22 @@ fn add_normal<const N: usize, const M: usize>(
 fn assemble(
     model: &Model, scene: &Scene, layout: &BTreeMap<u32, (usize, usize)>, focal_layout: &BTreeMap<u32, (usize, usize)>,
     rig_layout: &BTreeMap<u32, usize>, basis: nalgebra::Matrix3x2<f64>, lambda: f64, a: &mut DMatrix<f64>, rhs: &mut DVector<f64>,
-) -> Result<Vec<PointBlock>> {
-    let starts: Vec<usize> = model.points.iter().scan(0, |n, p| { let s = *n; *n += p.observations.len(); Some(s) }).collect();
-    let total = model.points.iter().map(|p| p.observations.len()).sum();
-    let mut linearized = vec![Linearized::default(); total];
-    let mut slices = Vec::with_capacity(model.points.len());
-    let mut rest = linearized.as_mut_slice();
-    for (i, p) in model.points.iter().enumerate() {
-        debug_assert_eq!(starts[i], total - rest.len());
-        let (head, tail) = rest.split_at_mut(p.observations.len());
-        slices.push(head);
-        rest = tail;
-    }
-    let blocks = model.points.par_iter().zip(slices).map(|(p, out)| -> Result<PointBlock> {
+    Work { linearized, blocks, cameras }: &mut Work,
+) -> Result<()> {
+    linearized.resize(model.points.iter().map(|p| p.observations.len()).sum(), Linearized::default());
+    blocks.resize_with(model.points.len(), PointBlock::default);
+    let slices = for_points(&model.points, linearized);
+    model.points.par_iter().zip(slices).zip(blocks).try_for_each(|((p, out), PointBlock { inverse, gradient, cross })| -> Result<()> {
         let mut c = Matrix3::zeros();
-        let mut gradient = Vector3::zeros();
-        // (offset, columns, J^T Jp) in first-seen order; sorted by offset below like the map was.
-        let mut cross: Vec<(usize, usize, nalgebra::SMatrix<f64, 6, 3>)> = Vec::with_capacity(p.observations.len() + 2);
-        let mut add_cross = |offset: usize, n: usize, v: nalgebra::SMatrix<f64, 6, 3>| {
+        *gradient = Vector3::zeros();
+        // J^T Jp in first-seen order; sorted by offset below like the map was. Rows past the
+        // columns of a block are zero.
+        cross.clear();
+        cross.reserve_exact(p.observations.len() + 2);
+        let mut add_cross = |offset: usize, rows: usize, m: nalgebra::SMatrix<f64, 6, 3>| {
             match cross.iter_mut().find(|e| e.0 == offset) {
-                Some(e) => e.2 += v,
-                None => cross.push((offset, n, v)),
+                Some((_, block)) => block.m += m,
+                None => cross.push((offset, CrossBlock { rows, m })),
             }
         };
         for (o, slot) in p.observations.iter().zip(out.iter_mut()) {
@@ -573,7 +588,7 @@ fn assemble(
             let r = r * weight;
             let jp = jp * weight;
             c += jp.transpose() * jp;
-            gradient += jp.transpose() * r;
+            *gradient += jp.transpose() * r;
             *slot = Linearized { r, ..Default::default() };
             if let Some(&(offset, n)) = layout.get(&o.body) {
                 let mut j = Matrix2x6::zeros();
@@ -608,20 +623,20 @@ fn assemble(
         for i in 0..3 {
             c[(i, i)] += lambda * c[(i, i)].max(1e-8);
         }
-        cross.sort_by_key(|e| e.0);
-        Ok(PointBlock {
-            inverse: c.cholesky().context("singular pixel point block")?.inverse(),
-            gradient,
-            cross: cross.into_iter().map(|(offset, n, v)| (offset, CrossBlock::from_fn(n, |i, k| v[(i, k)]))).collect(),
-        })
-    }).collect::<Result<Vec<_>>>()?;
+        cross.sort_unstable_by_key(|e| e.0);
+        *inverse = c.cholesky().context("singular pixel point block")?.inverse();
+        Ok(())
+    })?;
 
     // Camera blocks: J^T J, the camera/calibration/rig blocks both ways, and J^T r, per camera.
-    let mut by_camera: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    for (i, l) in linearized.iter().enumerate() {
-        if let Some((offset, _)) = l.camera { by_camera.entry(offset).or_default().push(i as u32); }
+    if cameras.is_empty() {
+        let mut members: BTreeMap<u32, Vec<u32>> = layout.keys().map(|&id| (id, Vec::new())).collect();
+        for (i, o) in model.points.iter().flat_map(|p| &p.observations).enumerate() {
+            if let Some(list) = members.get_mut(&o.body) { list.push(i as u32); }
+        }
+        cameras.extend(members.into_iter().filter(|(_, list)| !list.is_empty()).map(|(id, list)| (layout[&id].0, list)));
     }
-    let cameras: Vec<_> = by_camera.into_iter().collect();
+    let linearized = &*linearized;
     // Per camera only its own block, its calibration/rig columns (both ways) and J^T r are nonzero.
     type CameraUpdate = (usize, usize, DMatrix<f64>, DVector<f64>, Vec<(usize, usize, DMatrix<f64>, DMatrix<f64>)>);
     let updates: Vec<CameraUpdate> = cameras.par_iter().map(|(offset, members)| {
@@ -706,7 +721,7 @@ fn assemble(
         }
     }
     // Shared calibration and rig blocks: J^T J, cross terms, and J^T r over every observation, in order.
-    for l in &linearized {
+    for l in linearized {
         if let Some((focal, m)) = l.focal {
             add_normal(a, focal, focal, &l.jf, m, &l.jf, m);
             for r in 0..m {
@@ -724,7 +739,7 @@ fn assemble(
             }
         }
     }
-    Ok(blocks)
+    Ok(())
 }
 
 pub fn optimize(model: &mut Model, scene: &mut Scene, iterations: usize) -> Result<Vec<Iteration>> {
@@ -755,15 +770,14 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
     let mut focal_layout = BTreeMap::new();
     let mut rig_layout = BTreeMap::new();
     let ref_sensor = scene.sensors.first().map(|s| s.id);
+    let seen_by_three = |sensor: u32| {
+        let mut bodies = model.points.iter().flat_map(|p| &p.observations).filter(|o| o.sensor == sensor).map(|o| o.body);
+        let first = bodies.next();
+        let second = bodies.find(|&b| Some(b) != first);
+        bodies.any(|b| Some(b) != first && Some(b) != second)
+    };
     for s in &scene.sensors {
-        let views: BTreeSet<_> = model
-            .points
-            .iter()
-            .flat_map(|p| &p.observations)
-            .filter(|o| o.sensor == s.id)
-            .map(|o| o.body)
-            .collect();
-        if active.is_none() && views.len() >= 3 {
+        if active.is_none() && seen_by_three(s.id) {
             let n = if s.model == "SIMPLE_RADIAL" || s.model == "OPENCV_FISHEYE" { 2 } else { 1 };
             focal_layout.insert(s.id, (dimension, n));
             dimension += n;
@@ -781,6 +795,7 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
     ensure!(current.is_finite(), "invalid pinhole BA initial state");
     let mut lambda = 1e-3;
     let mut history = Vec::new();
+    let (mut work, mut rows) = (Work::default(), None);
     for iteration in 0..iterations {
         // Added to POMap: a sign of life, and the moment a caller can ask to stop.
         eprintln!("{}", serde_json::json!({"stage":"ba_iteration","iteration":iteration,"of":iterations}));
@@ -795,14 +810,14 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
         let mut a = DMatrix::<f64>::zeros(dimension, dimension);
         let mut rhs = DVector::<f64>::zeros(dimension);
         let basis = tangent(model.poses[&model.second].translation).transpose();
-        let blocks = assemble(model, scene, &layout, &focal_layout, &rig_layout, basis, lambda, &mut a, &mut rhs)?;
+        assemble(model, scene, &layout, &focal_layout, &rig_layout, basis, lambda, &mut a, &mut rhs, &mut work)?;
         if let Some(rp) = &rig_prior {
             rp.add_to_normal(model, &layout, basis, &mut a, &mut rhs);
         }
         for i in 0..dimension {
             a[(i, i)] += lambda * a[(i, i)].max(1e-8);
         }
-        eliminate_parallel(&mut a, &mut rhs, &blocks);
+        eliminate_parallel(&mut a, &mut rhs, &work.blocks, rows.get_or_insert_with(|| RowBlocks::of(&work.blocks, dimension)));
         let Some(step) = crate::ba::spd_solve(a, &rhs) else {
             lambda *= 10.;
             if lambda > 1e12 {
@@ -810,11 +825,10 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
             }
             continue;
         };
-        let mut candidate = model.clone();
-        let mut calibration = scene.clone();
+        let before = (Moved::of(model), scene.sensors.clone());
         let mut valid = step.iter().all(|x| x.is_finite());
         for (&id, &(offset, n)) in &layout {
-            let pose = candidate.poses.get_mut(&id).unwrap();
+            let pose = model.poses.get_mut(&id).unwrap();
             pose.rotation = UnitQuaternion::from_scaled_axis(Vector3::new(
                 step[offset],
                 step[offset + 1],
@@ -829,7 +843,7 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
                     Vector3::new(step[offset + 3], step[offset + 4], step[offset + 5]);
             }
         }
-        for s in &mut calibration.sensors {
+        for s in &mut scene.sensors {
             if let Some(&(offset, n)) = focal_layout.get(&s.id) {
                 let scale = step[offset].exp();
                 s.params[0] *= scale;
@@ -839,6 +853,11 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
                 if n == 2 {
                     // SIMPLE_RADIAL k sits after f,cx,cy; fisheye k1 after fx,fy,cx,cy.
                     s.params[if s.model == "OPENCV_FISHEYE" { 4 } else { 3 }] += step[offset + 1];
+                }
+                if let Some([focal, k1]) = s.known {
+                    s.params[0] = s.params[0].clamp(focal * (1. - KNOWN_FOCAL), focal * (1. + KNOWN_FOCAL));
+                    s.params[1] = s.params[0];
+                    s.params[4] = s.params[4].clamp(k1 - KNOWN_K1, k1 + KNOWN_K1);
                 }
                 valid &= s.validate().is_ok();
                 let [fx, fy, _, _] = intrinsics(s);
@@ -883,23 +902,13 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
                 (rp.back_from_front, rp.baseline_in_front)
             }
         });
-        candidate
-            .points
-            .par_iter_mut()
-            .zip(&blocks)
-            .for_each(|(p, b)| {
-                let mut g = b.gradient;
-                for (offset, cross) in &b.cross {
-                    g += cross.tr_mul(step.rows(*offset, cross.nrows()));
-                }
-                p.xyz -= b.inverse * g;
-            });
+        move_points(model, &work.blocks, &step);
         let trial = if valid {
-            objective(&candidate, &calibration)
+            objective(model, scene)
                 + rig_prior
                     .as_ref()
                     .zip(trial_rig.as_ref())
-                    .map_or(0.0, |(rp, &(r, b))| rp.cost(&candidate, &r, b))
+                    .map_or(0.0, |(rp, &(r, b))| rp.cost(model, &r, b))
         } else {
             f64::INFINITY
         };
@@ -913,8 +922,6 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
         });
         if accepted {
             let improvement = current - trial;
-            *model = candidate;
-            *scene = calibration;
             if let (Some(rp), Some((r, b))) = (&mut rig_prior, trial_rig) {
                 rp.back_from_front = r;
                 rp.baseline_in_front = b;
@@ -925,6 +932,8 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
                 break;
             }
         } else {
+            before.0.restore(model);
+            scene.sensors = before.1;
             lambda *= 10.;
             if lambda > 1e12 {
                 break;

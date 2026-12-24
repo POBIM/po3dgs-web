@@ -5,16 +5,15 @@ use crate::model::splats::SplatRenderMode;
 use crate::rendering::kernels::types::RasterizeUniformsLaunch;
 use crate::rendering::sh::sh_coeffs_for_degree;
 use burn::backend::TensorMetadata;
-use burn::backend::ops::FloatTensorOps;
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::cubecl::CubeCount;
 use burn::cubecl::CubeDim;
 use burn::cubecl::calculate_cube_count_elemwise;
 use burn::cubecl::features::AtomicUsage;
 use burn::cubecl::ir::{ElemType, FloatKind, Type};
-use burn::tensor::DType;
+use burn::tensor::{DType, Shape};
 use burn_cubecl::CubeBackend;
-use burn_cubecl::kernel::into_contiguous;
+use burn_cubecl::{kernel::into_contiguous, tensor::CubeTensor};
 use glam::{Vec3, uvec2};
 
 use crate::rendering::backward::burn_glue::{SplatBwdOps, SplatGrads};
@@ -209,7 +208,9 @@ impl SplatBwdOps for CubeBackend {
         // kernel writes every row, so no fill.
         let rows = project_uniforms.num_visible as usize + 1;
         let coeffs = if color_grads { 1 } else { sh_coeffs_for_degree(project_uniforms.sh_degree) as usize };
-        let v_rows = create_tensor([rows, kernels::project_backwards::ROW as usize], &device, DType::F32);
+        let align = client.properties().memory.alignment as usize;
+        let [opac_at, weight_at, len] = kernels::project_backwards::parts(rows, align);
+        let v_rows = create_tensor([len], &device, DType::F32);
         let v_coeffs = create_tensor([rows, coeffs, 3], &device, DType::F32);
         let num_blocks = if track_pose {
             rows.div_ceil(kernels::project_backwards::WG_SIZE as usize).max(1)
@@ -238,6 +239,8 @@ impl SplatBwdOps for CubeBackend {
                 v_pose.clone().into_tensor_arg(),
                 uniforms,
                 num_blocks as u32,
+                opac_at as u32,
+                weight_at as u32,
                 mip_splat,
                 has_min_scale,
                 project_uniforms.sh_degree,
@@ -250,11 +253,13 @@ impl SplatBwdOps for CubeBackend {
             );
         });
 
-        let columns = |from: usize, to: usize| {
-            into_contiguous(Self::float_slice(v_rows.clone(), &[(0..rows).into(), (from..to).into()]))
+        let part = |from: usize, shape: Shape| {
+            let (start, end) = (from, len - from - shape.num_elements());
+            let handle = v_rows.handle.clone().offset_start(4 * start as u64).offset_end(4 * end as u64);
+            CubeTensor::new_contiguous(client.clone(), device.clone(), shape, handle, DType::F32)
         };
-        let column = |at: usize| Self::float_reshape(columns(at, at + 1), [rows].into());
-        let (v_transforms, v_raw_opac, v_refine_weight) = (columns(0, 10), column(10), column(11));
+        let v_transforms = part(0, [rows, 10].into());
+        let (v_raw_opac, v_refine_weight) = (part(opac_at, [rows].into()), part(weight_at, [rows].into()));
         SplatGrads {
             v_transforms,
             v_coeffs,
@@ -615,6 +620,8 @@ mod tests {
         use crate::optimization::adam::{AdamScaled, AdamState};
         use crate::optimization::adam16::ColorGrad;
         use crate::rendering::backward::burn_glue::{CompactParamGrads, ShColorGrads};
+        // Another test may not switch the backward between the two runs.
+        let _lock = PIXEL_BWD_LOCK.lock().await;
         let d: Device = crate::gpu::test_helpers::test_device().await.into();
         let inner = d.clone();
         let d = d.autodiff();

@@ -91,6 +91,10 @@ pub struct Trainer {
     pub(crate) merge_counter: u32,
     /// Under way when the next refinement merges.
     pub(crate) merge_search: Option<crate::refinement::merge::MergeSearch>,
+    /// Under way before every refinement with a seed guard.
+    pub(crate) guard_search: Option<crate::refinement::seed_guard::GuardSearch>,
+    /// What the last refinement left for the step after it.
+    pub(crate) settling: Option<crate::refinement::settle::Settling>,
     /// Rig-aware SE(3) camera pose refiner (deltas persisted in checkpoint header).
     pub(crate) pose_refiner: super::pose::PoseRefiner,
     /// Camera pose refinement base learning rate in radians (`0.0` disables).
@@ -179,6 +183,8 @@ impl Trainer {
             morton_counter: 0,
             merge_counter: 0,
             merge_search: None,
+            guard_search: None,
+            settling: None,
             pose_refiner: super::pose::PoseRefiner::from_views(views, bounds.median_size().max(1e-6)),
             pose_lr: 0.0,
             pose_start_step: 500,

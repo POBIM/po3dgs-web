@@ -11,7 +11,23 @@ use crate::{
 use rayon::prelude::*;
 use anyhow::{Context, Result, ensure};
 use nalgebra::{Matrix3, Vector3};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
+/// For keys of a few small numbers that nobody chooses to collide: a fraction of the time that the
+/// standard hash takes. Never walk such a map or set, its order means nothing.
+type Quick = BuildHasherDefault<QuickHasher>;
+#[derive(Default)]
+struct QuickHasher(u64);
+impl Hasher for QuickHasher {
+    fn finish(&self) -> u64 { self.0.rotate_left(26) }
+    fn write(&mut self, bytes: &[u8]) { for &b in bytes { self.write_u64(b.into()); } }
+    fn write_u32(&mut self, n: u32) { self.write_u64(n.into()); }
+    fn write_usize(&mut self, n: usize) { self.write_u64(n as u64); }
+    fn write_u64(&mut self, n: u64) { self.0 = self.0.wrapping_add(n).wrapping_mul(0xf135_7aea_2e62_a9c5); }
+}
 #[derive(Clone, Debug)]
 pub struct Track {
     pub id: u64,
@@ -27,45 +43,34 @@ fn find(parent: &mut [usize], x: usize) -> usize {
 /// Point store limit during fixed-pose completion (two-view proposals included).
 const COMPLETION_POINT_BUDGET: usize = 1_000_000;
 pub fn tracks(pairs: &[Pair]) -> (Vec<Track>, usize) {
-    let mut keys = BTreeSet::new();
+    type Key = (u32, usize);
+    let valid = |p: &&Pair| p.verification.label == "valid_translation";
+    // Only pairs with matches from guided matching have inliers that are no seeds, and ask what
+    // the other pairs say about them.
+    let guided = pairs.iter().filter(valid).any(|p| p.seed_matches.is_some());
     let mut edges = Vec::new();
-    let mut trusted = BTreeSet::new();
-    let mut neighbors: BTreeMap<(u32, usize), BTreeSet<(u32, usize)>> = BTreeMap::new();
-    for p in pairs {
-        if p.verification.label != "valid_translation" {
-            continue;
+    let mut trusted: HashSet<(Key, Key), Quick> = HashSet::default();
+    let mut neighbors: HashMap<Key, BTreeSet<Key>, Quick> = HashMap::default();
+    for p in pairs.iter().filter(valid) {
+        let inliers = || p.verification.inliers.iter().map(|&i| &p.matches[i]);
+        let from = edges.len();
+        let edge = |m: &crate::matching::Match| (false, m.distance, (p.a, m.a), (p.b, m.b));
+        match &p.seed_matches {
+            Some(seeds) => edges.extend(seeds.iter().map(edge)),
+            None => edges.extend(inliers().map(edge)),
         }
-        let seeds: Vec<_> = p
-            .seed_matches
-            .as_ref()
-            .map(|v| v.iter().collect())
-            .unwrap_or_else(|| {
-                p.verification
-                    .inliers
-                    .iter()
-                    .map(|&i| &p.matches[i])
-                    .collect()
-            });
-        for m in seeds {
-            trusted.insert(((p.a, m.a), (p.b, m.b)));
-            keys.insert((p.a, m.a));
-            keys.insert((p.b, m.b));
-            edges.push((false, m.distance, (p.a, m.a), (p.b, m.b)));
-            neighbors.entry((p.a, m.a)).or_default().insert((p.b, m.b));
-            neighbors.entry((p.b, m.b)).or_default().insert((p.a, m.a));
-        }
-        for &i in &p.verification.inliers {
-            let m = &p.matches[i];
-            neighbors.entry((p.a, m.a)).or_default().insert((p.b, m.b));
-            neighbors.entry((p.b, m.b)).or_default().insert((p.a, m.a));
+        if guided {
+            trusted.extend(edges[from..].iter().map(|e| (e.2, e.3)));
+            for (a, b) in edges[from..].iter().map(|e| (e.2, e.3)).chain(inliers().map(|m| ((p.a, m.a), (p.b, m.b)))) {
+                neighbors.entry(a).or_default().insert(b);
+                neighbors.entry(b).or_default().insert(a);
+            }
         }
     }
+    let seed_edges = edges.len();
     let is_trusted = |a, b| trusted.contains(&(a, b)) || trusted.contains(&(b, a));
     let mut deferred = 0;
-    for p in pairs {
-        if p.verification.label != "valid_translation" || p.seed_matches.is_none() {
-            continue;
-        }
+    for p in pairs.iter().filter(valid).filter(|p| p.seed_matches.is_some()) {
         for &i in &p.verification.inliers {
             let m = &p.matches[i];
             let a = (p.a, m.a);
@@ -82,12 +87,18 @@ pub fn tracks(pairs: &[Pair]) -> (Vec<Track>, usize) {
                 deferred += 1;
                 continue;
             }
-            keys.insert(a);
-            keys.insert(b);
             edges.push((true, m.distance, a, b));
         }
     }
-    edges.sort_by(|a, b| {
+    let sorted_keys = |edges: &[(bool, _, Key, Key)]| {
+        let mut keys: Vec<Key> = edges.iter().flat_map(|e| [e.2, e.3]).collect();
+        keys.par_sort_unstable();
+        keys.dedup();
+        keys
+    };
+    let keys = sorted_keys(&edges);
+    let trusted_keys = guided.then(|| sorted_keys(&edges[..seed_edges]));
+    edges.par_sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then(a.1.total_cmp(&b.1))
             .then(a.2.cmp(&b.2))
@@ -95,19 +106,19 @@ pub fn tracks(pairs: &[Pair]) -> (Vec<Track>, usize) {
     });
     eprintln!(
         "{}",
-        serde_json::json!({"stage":"track_candidates","seed_edges":trusted.len(),"admitted_edges":edges.len(),"guided_deferred":deferred})
+        serde_json::json!({"stage":"track_candidates","seed_edges":seed_edges,"admitted_edges":edges.len(),"guided_deferred":deferred})
     );
-    let keys: Vec<_> = keys.into_iter().collect();
-    let index: BTreeMap<_, _> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let place = |key: &Key| keys.binary_search(key).unwrap();
+    let edges: Vec<(bool, usize, usize)> = edges.par_iter().map(|e| (e.0, place(&e.2), place(&e.3))).collect();
     let mut parent: Vec<_> = (0..keys.len()).collect();
-    let mut bodies: Vec<BTreeSet<u32>> = keys.iter().map(|k| BTreeSet::from([k.0])).collect();
-    let trusted_keys: BTreeSet<_> = trusted.iter().flat_map(|&(a, b)| [a, b]).collect();
+    // The photos of every track, in order, at its root; none for a feature that is still alone.
+    let mut bodies: Vec<Vec<u32>> = vec![Vec::new(); keys.len()];
     let mut seeded = vec![false; keys.len()];
     let mut cross_seed_deferred = 0;
     let mut conflicts = 0;
-    for (guided, _, a, b) in edges {
-        let ra = find(&mut parent, index[&a]);
-        let rb = find(&mut parent, index[&b]);
+    for (guided, a, b) in edges {
+        let ra = find(&mut parent, a);
+        let rb = find(&mut parent, b);
         if ra == rb {
             continue;
         }
@@ -115,35 +126,35 @@ pub fn tracks(pairs: &[Pair]) -> (Vec<Track>, usize) {
             cross_seed_deferred += 1;
             continue;
         }
-        if !bodies[ra].is_disjoint(&bodies[rb]) {
+        let [of_a, of_b] = [ra, rb].map(|r| if bodies[r].is_empty() { std::slice::from_ref(&keys[r].0) } else { &bodies[r] });
+        if of_a.iter().any(|body| of_b.binary_search(body).is_ok()) {
             conflicts += 1;
             continue;
         }
+        let mut both = [of_a, of_b].concat();
+        both.sort_unstable();
         let (root, other) = (ra.min(rb), ra.max(rb));
         parent[other] = root;
         seeded[root] = seeded[root] || seeded[other] || !guided;
-        let set = std::mem::take(&mut bodies[other]);
-        bodies[root].extend(set);
+        bodies[other] = Vec::new();
+        bodies[root] = both;
     }
     eprintln!(
         "{}",
         serde_json::json!({"stage":"track_merge","conflicts":conflicts,"guided_cross_seed_deferred":cross_seed_deferred})
     );
-    let mut grouped: BTreeMap<usize, Vec<(u32, usize)>> = BTreeMap::new();
-    for (i, key) in keys.into_iter().enumerate() {
-        grouped.entry(find(&mut parent, i)).or_default().push(key);
-    }
+    let mut grouped: Vec<(usize, usize)> = (0..keys.len()).map(|i| (find(&mut parent, i), i)).collect();
+    grouped.par_sort_unstable();
     let tracks = grouped
-        .into_iter()
-        .filter(|(_, v)| v.len() >= 2)
-        .map(|(root, features)| Track {
-            id: root as u64 + 1,
-            seed_features: features
-                .iter()
-                .filter(|k| trusted_keys.contains(k))
-                .copied()
-                .collect(),
-            features,
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|members| members.len() >= 2)
+        .map(|members| {
+            let features: Vec<Key> = members.iter().map(|&(_, i)| keys[i]).collect();
+            let seed_features = match &trusted_keys {
+                Some(trusted) => features.iter().filter(|k| trusted.binary_search(k).is_ok()).copied().collect(),
+                None => features.clone(),
+            };
+            Track { id: members[0].0 as u64 + 1, features, seed_features }
         })
         .collect();
     (tracks, conflicts)
@@ -171,6 +182,17 @@ pub fn triangulate_observations(
     observations: &[Observation],
 ) -> Option<Vector3<f64>> {
     triangulate_observations_with(poses, observations, 1.5, 0.3)
+}
+/// The widest angle between two rays (direction, origin) from different places.
+fn widest_angle(rays: &[(Vector3<f64>, Vector3<f64>)]) -> f64 {
+    let mut cosine = 1f64;
+    for i in 0..rays.len() {
+        for j in 0..i {
+            let c = rays[i].0.dot(&rays[j].0);
+            if c < cosine && (rays[i].1 - rays[j].1).norm() > 1e-8 { cosine = c; }
+        }
+    }
+    cosine.max(-1.).acos()
 }
 pub fn triangulate_observations_scene(
     scene: &Scene,
@@ -216,15 +238,7 @@ pub fn triangulate_observations_scene_with(
     if svd.singular_values[2] < svd.singular_values[0] * 1e-6 {
         return None;
     }
-    let mut angle = 0f64;
-    for i in 0..rays.len() {
-        for j in 0..i {
-            if (rays[i].1 - rays[j].1).norm() > 1e-8 {
-                angle = angle.max(rays[i].0.dot(&rays[j].0).clamp(-1., 1.).acos());
-            }
-        }
-    }
-    if angle < min_angle_deg.to_radians() {
+    if widest_angle(&rays) < min_angle_deg.to_radians() {
         return None;
     }
     let mut point = a.cholesky()?.solve(&rhs);
@@ -232,7 +246,7 @@ pub fn triangulate_observations_scene_with(
         let mut h = Matrix3::zeros();
         let mut g = Vector3::zeros();
         for (o, &offset) in observations.iter().zip(&offsets) {
-            let (r, _, j) = ba::jacobians_with_offset(&poses[&o.body], point, o.ray, offset)?;
+            let (r, j) = ba::point_jacobian(&poses[&o.body], point, o.ray, offset)?;
             h += j.transpose() * j;
             g += j.transpose() * r;
         }
@@ -246,8 +260,7 @@ pub fn triangulate_observations_scene_with(
                 .iter()
                 .zip(&offsets)
                 .map(|(o, &offset)| {
-                    ba::jacobians_with_offset(&poses[&o.body], x, o.ray, offset)
-                        .map_or(f64::INFINITY, |(r, _, _)| r.norm_squared())
+                    ba::residual(&poses[&o.body], x, o.ray, offset).map_or(f64::INFINITY, |r| r.norm_squared())
                 })
                 .sum::<f64>()
         };
@@ -296,15 +309,7 @@ pub fn triangulate_observations_with(
     if svd.singular_values[2] < svd.singular_values[0] * 1e-6 {
         return None;
     }
-    let mut angle = 0f64;
-    for i in 0..rays.len() {
-        for j in 0..i {
-            if (rays[i].1 - rays[j].1).norm() > 1e-8 {
-                angle = angle.max(rays[i].0.dot(&rays[j].0).clamp(-1., 1.).acos());
-            }
-        }
-    }
-    if angle < min_angle_deg.to_radians() {
+    if widest_angle(&rays) < min_angle_deg.to_radians() {
         return None;
     }
     let mut point = a.cholesky()?.solve(&rhs);
@@ -312,7 +317,7 @@ pub fn triangulate_observations_with(
         let mut h = Matrix3::zeros();
         let mut g = Vector3::zeros();
         for o in observations {
-            let (r, _, j) = ba::jacobians(&poses[&o.body], point, o.ray)?;
+            let (r, j) = ba::point_jacobian(&poses[&o.body], point, o.ray, Vector3::zeros())?;
             h += j.transpose() * j;
             g += j.transpose() * r;
         }
@@ -325,8 +330,7 @@ pub fn triangulate_observations_with(
             observations
                 .iter()
                 .map(|o| {
-                    ba::jacobians(&poses[&o.body], x, o.ray)
-                        .map_or(f64::INFINITY, |(r, _, _)| r.norm_squared())
+                    ba::residual(&poses[&o.body], x, o.ray, Vector3::zeros()).map_or(f64::INFINITY, |r| r.norm_squared())
                 })
                 .sum::<f64>()
         };
@@ -352,8 +356,8 @@ fn add_points<F: FeatureView>(
     scene: &Scene,
     data: &BTreeMap<u32, Vec<F>>,
 ) -> Result<usize> {
-    let existing: std::collections::HashSet<_> = model.points.iter().map(|p| p.id).collect();
-    let mut assigned: std::collections::HashSet<_> = model
+    let existing: HashSet<_, Quick> = model.points.iter().map(|p| p.id).collect();
+    let mut assigned: HashSet<_, Quick> = model
         .points
         .iter()
         .flat_map(|p| p.observations.iter().map(|o| (o.body, o.sensor, o.feature)))
@@ -362,6 +366,10 @@ fn add_points<F: FeatureView>(
     // only on the poses, so they are computed in parallel; acceptance then replays the tracks in
     // order, since `assigned` grows with each accepted track.
     let registered = |features: &[(u32, usize)]| -> Result<(Vec<Observation>, Option<Vector3<f64>>)> {
+        // Most tracks at first: fewer than two views make no point.
+        if features.iter().filter(|(body, _)| model.poses.contains_key(body)).nth(1).is_none() {
+            return Ok((Vec::new(), None));
+        }
         let obs: Vec<_> = features
             .iter()
             .filter(|(body, _)| model.poses.contains_key(body))
@@ -693,7 +701,7 @@ pub(crate) fn refine_completed_scene(
 /// What a match does to the points as they are.
 struct Proposal {
     /// The points that its two features belong to, and the observations of these.
-    ids: BTreeSet<u64>,
+    ids: Ids,
     held: usize,
     change: Change,
 }
@@ -705,25 +713,37 @@ enum Change {
     /// The joined point, `None` when its rays do not meet.
     Point(Vec<Observation>, Option<Vector3<f64>>),
 }
-type Owners = BTreeMap<(u32, u32, u32), u64>;
+type Owners = HashMap<(u32, u32, u32), u64, Quick>;
+/// At most two ids, in order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ids([Option<u64>; 2]);
+impl Ids {
+    fn new(a: Option<u64>, b: Option<u64>) -> Self {
+        Self(match (a, b) {
+            (Some(a), Some(b)) if a != b => [Some(a.min(b)), Some(a.max(b))],
+            _ => [a.or(b), None],
+        })
+    }
+    fn iter(&self) -> impl Iterator<Item = u64> { self.0.into_iter().flatten() }
+}
 fn owner_key(o: &Observation) -> (u32, u32, u32) {
     (o.body, o.sensor, o.feature)
 }
 /// The points that `oa` and `ob` belong to, whether both have one, and the observations of these.
-fn owned(points: &BTreeMap<u64, Point>, owner: &Owners, oa: &Observation, ob: &Observation) -> (BTreeSet<u64>, bool, usize) {
-    let owners = [owner.get(&owner_key(oa)), owner.get(&owner_key(ob))];
-    let ids: BTreeSet<_> = owners.into_iter().flatten().copied().collect();
-    let held = ids.iter().map(|id| points[id].observations.len()).sum();
+fn owned(points: &BTreeMap<u64, Point>, owner: &Owners, oa: &Observation, ob: &Observation) -> (Ids, bool, usize) {
+    let owners = [oa, ob].map(|o| owner.get(&owner_key(o)).copied());
+    let ids = Ids::new(owners[0], owners[1]);
+    let held = ids.iter().map(|id| points[&id].observations.len()).sum();
     (ids, owners.iter().all(Option::is_some), held)
 }
 fn propose(scene: &Scene, poses: &BTreeMap<u32, Pose>, points: &BTreeMap<u64, Point>, owner: &Owners, oa: &Observation, ob: &Observation) -> Proposal {
     let (ids, both, held) = owned(points, owner, oa, ob);
-    if ids.len() == 1 && both {
+    if both && ids.0[1].is_none() {
         return Proposal { ids, held, change: Change::None };
     }
     let mut obs = Vec::with_capacity(held + 2);
-    for id in &ids {
-        obs.extend(points[id].observations.iter().cloned());
+    for id in ids.iter() {
+        obs.extend(points[&id].observations.iter().cloned());
     }
     obs.extend([oa.clone(), ob.clone()]);
     obs.sort_by_key(owner_key);
@@ -816,7 +836,7 @@ pub fn complete_points<F: FeatureView>(
                     .then(a.a.cmp(&b.a))
                     .then(a.b.cmp(&b.b))
             });
-            let mut seen = BTreeSet::new();
+            let mut seen: HashSet<_, Quick> = HashSet::default();
             let edges = edges.iter().filter(|m| seen.insert((m.a, m.b))).map(|m| {
                 let oa = observation(scene, data, pair.a, m.a)?;
                 let ob = observation(scene, data, pair.b, m.b)?;
@@ -846,7 +866,8 @@ pub fn complete_points<F: FeatureView>(
                     }
                     Change::Point(obs, xyz) => (obs, xyz),
                 };
-                if ids.is_empty() && points.len() >= COMPLETION_POINT_BUDGET {
+                let first = ids.0[0];
+                if first.is_none() && points.len() >= COMPLETION_POINT_BUDGET {
                     budget_skipped += 1;
                     continue;
                 }
@@ -854,26 +875,25 @@ pub fn complete_points<F: FeatureView>(
                     rejected += 1;
                     continue;
                 };
-                let id = if let Some(&id) = ids.first() {
+                let id = if let Some(id) = first {
                     id
                 } else {
                     let id = next;
                     next += 1;
                     id
                 };
-                let rgb = ids
-                    .first()
-                    .map(|id| points[id].rgb)
+                let rgb = first
+                    .map(|id| points[&id].rgb)
                     .unwrap_or(data[&pair.a][feature].rgb());
-                if ids.is_empty() {
+                if first.is_none() {
                     created += 1;
-                } else if ids.len() == 2 {
+                } else if ids.0[1].is_some() {
                     merged += 1;
                 } else {
                     completed += 1;
                 }
-                for old in &ids {
-                    points.remove(old);
+                for old in ids.iter() {
+                    points.remove(&old);
                 }
                 for o in &obs {
                     owner.insert(owner_key(o), id);
@@ -967,21 +987,54 @@ fn reference_groups<F: FeatureView>(body:u32,model:&Model,pairs:&[Pair],data:&BT
     groups.truncate(4);
     groups
 }
+/// Which points the features of a photo may see. What follows from the tracks and pairs alone is
+/// made once, the points of the model are entered once per registration round.
 struct AssociationIndex {
-    feature_to_point: BTreeMap<(u32, u32, u32), usize>,
-    /// Per body: (feature, point) for every triangulated track member, and the pairs touching it.
-    /// Built once per registration round so candidates no longer scan all tracks and pairs.
+    /// Per body: (feature, track) for every track member, and the pairs touching it.
     track_members: BTreeMap<u32, Vec<(usize, usize)>>,
     pairs_by_body: BTreeMap<u32, Vec<usize>>,
+    /// Where the tracks lie, by their id, and the point of each.
+    tracks: HashMap<u64, usize, Quick>,
+    track_points: Vec<Entry>,
+    photos: BTreeMap<u32, PhotoPoints>,
+}
+/// The points that the features of a photo belong to.
+struct PhotoPoints {
+    points: Vec<Entry>,
+    /// Where the features lie, by sensor and id. `None` where the id of each says so and all come
+    /// from this sensor.
+    places: std::result::Result<HashMap<(u32, u32), usize, Quick>, u32>,
+}
+/// The number of a point, one higher; 0 is no point.
+#[derive(Default)]
+struct Entry(AtomicU32);
+impl Entry {
+    /// Of two points the later one counts, whichever thread comes first.
+    fn set(&self, point: usize) { self.0.fetch_max(point as u32 + 1, Relaxed); }
+    fn get(&self) -> Option<usize> { (self.0.load(Relaxed) as usize).checked_sub(1) }
+}
+impl PhotoPoints {
+    fn new<F: FeatureView>(features: &[F]) -> Self {
+        let sensor = features.first().map_or(0, F::sensor);
+        let plain = features.iter().enumerate().all(|(i, f)| f.sensor() == sensor && f.id() as usize == i);
+        Self {
+            points: features.iter().map(|_| Entry::default()).collect(),
+            places: if plain { Err(sensor) } else { Ok(features.iter().enumerate().map(|(i, f)| ((f.sensor(), f.id()), i)).collect()) },
+        }
+    }
+    fn entry(&self, o: &Observation) -> Option<&Entry> {
+        let place = match &self.places {
+            Ok(places) => *places.get(&(o.sensor, o.feature))?,
+            Err(sensor) => (o.sensor == *sensor).then_some(o.feature as usize)?,
+        };
+        self.points.get(place)
+    }
 }
 impl AssociationIndex {
-    fn new(model: &Model, tracks: &[Track], pairs: &[Pair]) -> Self {
-        let point_by_track: BTreeMap<u64, usize> = model.points.iter().enumerate().map(|(i,p)|(p.id,i)).collect();
+    fn new<F: FeatureView>(tracks: &[Track], pairs: &[Pair], data: &BTreeMap<u32, Vec<F>>) -> Self {
         let mut track_members = BTreeMap::<u32, Vec<(usize, usize)>>::new();
-        for track in tracks {
-            if let Some(&point) = point_by_track.get(&track.id) {
-                for &(frame, index) in &track.features { track_members.entry(frame).or_default().push((index, point)); }
-            }
+        for (i, track) in tracks.iter().enumerate() {
+            for &(frame, index) in &track.features { track_members.entry(frame).or_default().push((index, i)); }
         }
         let mut pairs_by_body = BTreeMap::<u32, Vec<usize>>::new();
         for (i, p) in pairs.iter().enumerate() {
@@ -991,20 +1044,33 @@ impl AssociationIndex {
         Self {
             track_members,
             pairs_by_body,
-            // A global track member is not necessarily an accepted 3D observation.
-            feature_to_point: model.points.iter().enumerate().flat_map(|(i,p)|
-                p.observations.iter().map(move |o|((o.body,o.sensor,o.feature),i))).collect(),
+            tracks: tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect(),
+            track_points: tracks.iter().map(|_| Entry::default()).collect(),
+            photos: data.iter().map(|(&body, features)| (body, PhotoPoints::new(features))).collect(),
         }
+    }
+    /// Forgets the points of the last round and enters those of `model`.
+    fn update(&mut self, model: &Model) {
+        for entry in self.track_points.iter_mut().chain(self.photos.values_mut().flat_map(|p| &mut p.points)) {
+            *entry.0.get_mut() = 0;
+        }
+        model.points.par_iter().enumerate().for_each(|(i, p)| {
+            if let Some(&track) = self.tracks.get(&p.id) { self.track_points[track].set(i); }
+            // A global track member is not necessarily an accepted 3D observation.
+            for o in &p.observations {
+                if let Some(entry) = self.photos.get(&o.body).and_then(|photo| photo.entry(o)) { entry.set(i); }
+            }
+        });
     }
 }
 fn associations<F: FeatureView>(body:u32,model:&Model,pairs:&[Pair],data:&BTreeMap<u32,Vec<F>>,index:&AssociationIndex)->Result<Vec<(usize,usize)>> {
-    let AssociationIndex { feature_to_point, track_members, pairs_by_body } = index;
-    let mut votes: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    for &(index, point) in track_members.get(&body).into_iter().flatten() {
-        votes.insert((index, point), 1000);
+    // (feature, point) and the weight of each vote.
+    let mut votes: Vec<(usize, usize, usize)> = Vec::new();
+    for &(feature, track) in index.track_members.get(&body).into_iter().flatten() {
+        if let Some(point) = index.track_points[track].get() { votes.push((feature, point, 1000)); }
     }
     // Rejected two-view edges may propose 2D/3D associations; only robust absolute pose can accept them.
-    for p in pairs_by_body.get(&body).into_iter().flatten().map(|&i| &pairs[i]) {
+    for p in index.pairs_by_body.get(&body).into_iter().flatten().map(|&i| &pairs[i]) {
         let other = if p.a == body {
             p.b
         } else if p.b == body {
@@ -1015,24 +1081,25 @@ fn associations<F: FeatureView>(body:u32,model:&Model,pairs:&[Pair],data:&BTreeM
         if !model.poses.contains_key(&other) {
             continue;
         }
-        let mut vote = |m: &crate::matching::Match| {
+        let points = &index.photos[&other].points;
+        for m in p.seed_matches.as_ref().unwrap_or(&p.matches) {
             let (query, linked) = if p.a == body { (m.a, m.b) } else { (m.b, m.a) };
-            let f = &data[&other][linked];
-            if let Some(&point) = feature_to_point.get(&(other, f.sensor(), f.id())) {
-                *votes.entry((query, point)).or_default() += 1;
-            }
-        };
-        for m in p.seed_matches.as_ref().unwrap_or(&p.matches) { vote(m); }
+            if let Some(point) = points[linked].get() { votes.push((query, point, 1)); }
+        }
     }
-    let mut ranked: Vec<_> = votes.into_iter().filter(|(_, count)| *count >= 2).collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut queries = BTreeSet::new();
-    let mut points = BTreeSet::new();
+    votes.sort_unstable();
+    let mut ranked: Vec<_> = votes
+        .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+        .map(|same| (same[0].0, same[0].1, same.iter().map(|v| v.2).sum::<usize>()))
+        .filter(|&(_, _, count)| count >= 2)
+        .collect();
+    ranked.sort_unstable_by_key(|&(feature, point, count)| (std::cmp::Reverse(count), feature, point));
+    let mut queries = vec![false; data[&body].len()];
+    let mut points: HashSet<usize, Quick> = HashSet::default();
     let mut out = Vec::new();
-    for ((feature, point), _) in ranked {
-        if feature < data[&body].len() && !queries.contains(&feature) && !points.contains(&point) {
-            queries.insert(feature);
-            points.insert(point);
+    for (feature, point, _) in ranked {
+        if feature < queries.len() && !queries[feature] && points.insert(point) {
+            queries[feature] = true;
             out.push((feature, point));
         }
     }
@@ -1341,6 +1408,7 @@ fn reconstruct_policy<F: FeatureView>(
     let mut fallback = 0;
     let mut failed_trials: BTreeMap<u32, usize> = BTreeMap::new();
     let mut refined_at = None;
+    let mut index = None;
     loop {
         ensure!(
             !crate::features::STOP.load(std::sync::atomic::Ordering::Relaxed),
@@ -1361,17 +1429,20 @@ fn reconstruct_policy<F: FeatureView>(
             (Vec::new(), BTreeMap::new())
         } else {
             // Share one read-only observation index across candidates; never rebuild it per camera.
-            let index = AssociationIndex::new(&model, &tracks, pairs);
+            let index = index.get_or_insert_with(|| AssociationIndex::new(&tracks, pairs, data));
+            index.update(&model);
+            let index = &*index;
             let mut ranked: Vec<_> = unregistered
                 .par_iter()
-                .map(|&id| Ok((id, associations(id, &model, pairs, data, &index)?)))
+                .map(|&id| Ok((id, associations(id, &model, pairs, data, index)?)))
                 .collect::<Result<_>>()?;
             let quality: Vec<_> = model.points.par_iter().map(|p| point_quality(p, &model.poses)).collect();
-            let scores: BTreeMap<_, _> = ranked.iter().map(|(body, links)| {
+            let scores: Vec<_> = ranked.par_iter().map(|(body, links)| {
                 let rays = links.iter().map(|&(f,p)| Ok((observation(scene,data,*body,f)?.ray,quality[p])))
                     .collect::<Result<Vec<_>>>()?;
                 Ok((*body, coverage_score(rays.into_iter())))
             }).collect::<Result<_>>()?;
+            let scores: BTreeMap<_, _> = scores.into_iter().collect();
             // Grow the current temporal groups first. Low-parallax pairs still carry
             // useful associations, so do not require valid translation for adjacency.
             // PnP remains mandatory; remote re-entry is tried after local candidates.

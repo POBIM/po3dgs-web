@@ -7,8 +7,8 @@ import { DESCRIPTOR_NORMALIZATION, DETECTOR_NORMALIZATION, type Normalization } 
 import { DESCRIPTOR_SIDE, type DescriptorTaps } from "./taps";
 import { attention, ATTENTION_ROWS, GELU, layerNorm, linear, NORM_ROWS, TOKEN_WIDTH, VIT_HEADS, VIT_LAYERS } from "./vit";
 
-/** The weights of a network on the GPU. */
-export type Weights = Stored<GPUBuffer>;
+/** The weights of a network on the GPU, and those of them that were woven already. */
+export type Weights = Stored<GPUBuffer> & { woven: Map<string, Promise<void>> };
 
 export function uploadWeights(device: GPUDevice, { index, parts }: Stored<Uint8Array<ArrayBuffer>>): Weights {
   const buffers = parts.map((data) => {
@@ -16,7 +16,7 @@ export function uploadWeights(device: GPUDevice, { index, parts }: Stored<Uint8A
     device.queue.writeBuffer(buffer, 0, data);
     return buffer;
   });
-  return { index, parts: buffers };
+  return { index, parts: buffers, woven: new Map() };
 }
 
 /** A feature map: `c` groups of four channels. */
@@ -75,6 +75,8 @@ export class Program {
   private readonly idle: GPUBuffer[];
   private strips: Record<"in" | "out", GPUBuffer> | null = null;
   private readonly prepared: Pass[] = [];
+  private readonly weaving: Promise<void>[] = [];
+  private readonly pipelines = new Map<string, Promise<GPUComputePipeline>>();
   readonly tile: wgsl.Tile;
   private groups: { kind: string; pipeline: GPUComputePipeline; group: GPUBindGroup; groups: Pass["groups"] }[] = [];
 
@@ -130,6 +132,32 @@ export class Program {
     return { buffer: this.weights.parts[at[0]], offset: at[1], size: at[2] };
   }
 
+  /** The weights of a product, put side by side for the invocations that read them together: `n` times 128 bits for each group of columns. */
+  woven(name: string, n: number, columns: number, groups?: number): GPUBufferBinding {
+    const from = this.weight(name, groups);
+    if (columns === 1) return from;
+    const { woven } = this.weights;
+    let done = woven.get(name);
+    if (!done) {
+      done = this.weave(from, n, columns);
+      woven.set(name, done);
+    }
+    this.weaving.push(done);
+    return from;
+  }
+
+  private async weave(weights: GPUBufferBinding, n: number, columns: number): Promise<void> {
+    const size = weights.size!;
+    const made = { buffer: this.device.createBuffer({ size, usage: USAGE.STORAGE }) };
+    const four = size / 8;
+    const passes = await this.ready([
+      { kind: "weights", code: wgsl.weave(size / 16, n, columns), bindings: [weights, made], groups: [size / 16 / 64, 1] },
+      { kind: "weights", code: wgsl.copy(four), bindings: [made, weights], groups: [four / 64, 1] },
+    ]);
+    this.submit(passes);
+    made.buffer.destroy();
+  }
+
   has(name: string): boolean {
     return name in this.weights.index;
   }
@@ -149,7 +177,7 @@ export class Program {
     this.add(
       "1x1",
       wgsl.dense(shape, this.tile),
-      [...maps.flatMap((m, i) => [this.weight(`${names[i]}.w`, m.c * outputs * 4), m]), to, ...(shape.bias ? [this.weight(bias, outputs)] : []), ...(options.plus ? [options.plus] : [])],
+      [...maps.flatMap((m, i) => [this.woven(`${names[i]}.w`, 2 * m.c, wgsl.wovenColumns(outputs, this.tile), m.c * outputs * 4), m]), to, ...(shape.bias ? [this.weight(bias, outputs)] : []), ...(options.plus ? [options.plus] : [])],
       ...wgsl.productGroups(outputs, wgsl.padded(w * h), this.tile)
     );
     return to;
@@ -158,7 +186,7 @@ export class Program {
   depthwise(name: string, from: Map2): Map2 {
     const { w, h, c } = from;
     const to = this.map(w, h, c);
-    this.add("5x5", wgsl.depthwise(w, h, c), [this.weight(`${name}.w`, c * 25), from, to, this.weight(`${name}.b`, c)], c / 8, w / 16, h / 4);
+    this.add("5x5", wgsl.depthwise(w, h, c, this.tile), [this.weight(`${name}.w`, c * 25), from, to, this.weight(`${name}.b`, c)], c / 8, w / 16, h / 4);
     return to;
   }
 
@@ -171,15 +199,15 @@ export class Program {
     const high = min(down, floor(STRIP_BYTES / (36 * 8 * max(c, outputs) * across + 36 * 8 * 16 * max(c, outputs))));
     const tiles = wgsl.padded(high * across);
     const matrices = this.buffer(36 * c * outputs * 32);
-    this.prepared.push({ kind: "weights", code: wgsl.winogradWeights(c, outputs), bindings: [this.weight(`${name}.w`, c * outputs * 36), { buffer: matrices }], groups: [ceil((c * outputs) / 64), 1, 1] });
+    this.prepared.push({ kind: "weights", code: wgsl.winogradWeights(c, outputs, this.tile), bindings: [this.weight(`${name}.w`, c * outputs * 36), { buffer: matrices }], groups: [ceil((c * outputs) / 64), 1, 1] });
     for (let first = 0; first < down; first += high) {
       const strip = this.strip(first);
       const rows = min(high, down - first);
       const [input, output] = [{ buffer: this.strips.in, size: 36 * 8 * tiles * c }, { buffer: this.strips.out, size: 36 * 8 * tiles * outputs }];
       // One invocation makes one tile of one group of channels.
-      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles), [from, input, strip], c / 8, across / 8, rows);
+      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles, this.tile), [from, input, strip], c / 8, across / 8, rows);
       this.add("3x3 mul", wgsl.dense({ count: tiles, inputs: [c], outputs, batch: 36 }, this.tile), [{ buffer: matrices }, input, output], ...wgsl.productGroups(outputs, wgsl.padded(rows * across), this.tile), 36);
-      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles), [output, to, strip, this.weight(`${name}.b`, outputs)], outputs / 8, across / 8, rows);
+      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles, this.tile), [output, to, strip, this.weight(`${name}.b`, outputs)], outputs / 8, across / 8, rows);
     }
     return to;
   }
@@ -240,28 +268,39 @@ export class Program {
 
   /** Compiles all shaders and converts the weights of the 3x3 convolutions. */
   async build(): Promise<void> {
-    const pipelines = new Map<string, Promise<GPUComputePipeline>>();
+    const [prepared, groups] = await Promise.all([this.ready(this.prepared), this.ready(this.passes), ...this.weaving]);
+    this.groups = groups;
+    this.submit(prepared);
+  }
+
+  private ready(passes: Pass[]): Promise<Program["groups"]> {
     const pipeline = ({ kind, code }: Pass) => {
-      let made = pipelines.get(code);
+      let made = this.pipelines.get(code);
       if (!made) {
         made = this.device.createComputePipelineAsync({ label: kind, layout: "auto", compute: { module: this.device.createShaderModule({ label: kind, code }), entryPoint: "main" } });
-        pipelines.set(code, made);
+        this.pipelines.set(code, made);
       }
       return made;
     };
-    const ready = (passes: Pass[]) =>
-      Promise.all(
-        passes.map(async (pass) => {
-          const made = await pipeline(pass);
-          const entries = pass.bindings.map((resource, at) => ({ binding: at, resource }));
-          return { kind: pass.kind, pipeline: made, group: this.device.createBindGroup({ label: pass.kind, layout: made.getBindGroupLayout(0), entries }), groups: pass.groups };
-        })
-      );
-    const [prepared, groups] = await Promise.all([ready(this.prepared), ready(this.passes)]);
-    this.groups = groups;
+    return Promise.all(
+      passes.map(async (pass) => {
+        const made = await pipeline(pass);
+        const entries = pass.bindings.map((resource, at) => ({ binding: at, resource }));
+        return { kind: pass.kind, pipeline: made, group: this.device.createBindGroup({ label: pass.kind, layout: made.getBindGroupLayout(0), entries }), groups: pass.groups };
+      })
+    );
+  }
+
+  private submit(passes: Program["groups"], extent?: Extent, after?: (encoder: GPUCommandEncoder) => void) {
     const encoder = this.device.createCommandEncoder();
-    this.encode(encoder, prepared);
+    this.encode(encoder, passes, extent);
+    after?.(encoder);
     this.device.queue.submit([encoder.finish()]);
+  }
+
+  /** Runs the first `count` passes, then what `after` adds. */
+  begin(count: number, extent: Extent, after: (encoder: GPUCommandEncoder) => void) {
+    this.submit(this.groups.slice(0, count), extent, after);
   }
 
   private encode(encoder: GPUCommandEncoder, groups: Program["groups"], extent?: Extent) {
@@ -274,10 +313,11 @@ export class Program {
     pass.end();
   }
 
-  /** Runs everything and reads `result`. */
-  async run(result: GPUBuffer, bytes: number, extent?: Extent): Promise<ArrayBuffer> {
+  /** Runs everything, or what `before` adds and the passes after the first `skip`, and reads `result`. */
+  async run(result: GPUBuffer, bytes: number, extent?: Extent, skip = 0, before?: (encoder: GPUCommandEncoder) => void): Promise<ArrayBuffer> {
     const encoder = this.device.createCommandEncoder();
-    this.encode(encoder, this.groups, extent);
+    before?.(encoder);
+    this.encode(encoder, this.groups.slice(skip), extent);
     const copy = this.device.createBuffer({ size: bytes, usage: USAGE.MAP_READ | USAGE.COPY_DST });
     encoder.copyBufferToBuffer(result, 0, copy, 0, bytes);
     this.device.queue.submit([encoder.finish()]);
@@ -468,29 +508,31 @@ export class DescriptorNet {
     const position = p.weight("vit.position");
     // The class token is the first row; the patches follow it.
     const tokens = p.map(count + rows, 1, half);
-    p.add("patches", wgsl.dense({ count: grid * grid, inputs: [147], outputs: half, bias: true, add: true }, p.tile), [p.weight("vit.patch.w"), cut, { buffer: tokens.buffer, offset: row }, p.weight("vit.patch.b"), position], ...wgsl.productGroups(half, wgsl.padded(grid * grid), p.tile));
+    p.add("patches", wgsl.dense({ count: grid * grid, inputs: [147], outputs: half, bias: true, add: true }, p.tile), [p.woven("vit.patch.w", 2 * 147, wgsl.wovenColumns(half, p.tile)), cut, { buffer: tokens.buffer, offset: row }, p.weight("vit.patch.b"), position], ...wgsl.productGroups(half, wgsl.padded(grid * grid), p.tile));
     p.add("patches", wgsl.copy(half), [p.weight("vit.class"), { buffer: tokens.buffer }], half / 64, 1);
     p.free(cut);
     const x = { buffer: tokens.buffer };
-    const held = [1, 3, 1, 4].map((times) => p.map(count + rows, times, half));
+    // Tokens whose queries and keys lie side by side are always together.
+    const room = p.tile.woven ? ceil(count / wgsl.BESIDE) * wgsl.BESIDE : count;
+    const held = [1, 3, 1, 4].map((times) => p.map(max(count + rows, room), times, half));
     const [h, qkv, a, up] = held.map(({ buffer }) => ({ buffer }));
-    const matrix = (name: string) => [p.weight(`${name}.w`), p.weight(`${name}.s`), p.weight(`${name}.b`)];
     // Weights of 4 bits have to be unpacked, so as many rows as possible make use of that.
     const tile = p.tile.wide ? p.tile : { ...p.tile, rows: 16, columns: 1 };
+    const matrix = (name: string) => [p.weight(`${name}.w`), p.weight(`${name}.s`), p.weight(`${name}.b`)];
     const product = (width: number) => wgsl.productGroups(width, count, tile);
-    const gamma = "@group(0) @binding(5) var<storage, read> gamma: array<vec4<f16>>;";
-    const residual = `y[row * ${half}u + col] += v * gamma[col];`;
+    const residual = { at: `row * ${half}u + col`, value: "old + v * half(gamma[col])", extra: "@group(0) @binding(5) var<storage, read> gamma: array<vec2u>;" };
     const norm = layerNorm(count, half, 1e-6);
-    const part = TOKEN_WIDTH / VIT_HEADS / 4;
+    const [part, plain] = [`col % ${wgsl.SET}u / 2u`, { ...tile, woven: false }];
+    const matched = tile.woven ? `select(${wgsl.tokenAt("row", part, plain)}, ${wgsl.tokenAt("row", part, tile)}, col < ${2 * VIT_HEADS * wgsl.SET}u)` : wgsl.tokenAt("row", part, plain);
     for (let k = 0; k < VIT_LAYERS; k++) {
       const name = `vit.${k}`;
       p.add("norm", norm, [x, p.weight(`${name}.norm1.s`), p.weight(`${name}.norm1.b`), h], count / NORM_ROWS, 1);
-      p.add("qkv", linear(count, TOKEN_WIDTH, tile, `y[((col / ${part}u) * N + row) * ${part}u + col % ${part}u] = v;`), [h, ...matrix(`${name}.qkv`), qkv], ...product(3 * half));
-      p.add("attention", attention({ tokens: count, heads: VIT_HEADS }, p.tile), [qkv, a], count / ATTENTION_ROWS, VIT_HEADS);
-      p.add("proj", linear(count, TOKEN_WIDTH, tile, residual, gamma), [a, ...matrix(`${name}.proj`), x, p.weight(`${name}.ls1`)], ...product(half));
+      p.add("qkv", linear(count, TOKEN_WIDTH, tile, { at: `2u * (col / ${wgsl.SET}u * ${(room * wgsl.SET) / 2}u + ${matched}) + col % 2u`, value: "v" }), [h, ...matrix(`${name}.qkv`), qkv], ...product(3 * half));
+      p.add("attention", attention({ tokens: count, room, heads: VIT_HEADS }, p.tile), [qkv, a], count / ATTENTION_ROWS, VIT_HEADS);
+      p.add("proj", linear(count, TOKEN_WIDTH, tile, residual), [a, ...matrix(`${name}.proj`), x, p.weight(`${name}.ls1`)], ...product(half));
       p.add("norm", norm, [x, p.weight(`${name}.norm2.s`), p.weight(`${name}.norm2.b`), h], count / NORM_ROWS, 1);
-      p.add("fc1", linear(count, TOKEN_WIDTH, tile, `y[row * ${4 * half}u + col] = gelu(v);`, "", GELU), [h, ...matrix(`${name}.fc1`), up], ...product(4 * half));
-      p.add("fc2", linear(count, 4 * TOKEN_WIDTH, tile, residual, gamma), [up, ...matrix(`${name}.fc2`), x, p.weight(`${name}.ls2`)], ...product(half));
+      p.add("fc1", linear(count, TOKEN_WIDTH, tile, { at: `row * ${4 * half}u + col`, value: "gelu(v)", extra: GELU }), [h, ...matrix(`${name}.fc1`), up], ...product(4 * half));
+      p.add("fc2", linear(count, 4 * TOKEN_WIDTH, tile, residual), [up, ...matrix(`${name}.fc2`), x, p.weight(`${name}.ls2`)], ...product(half));
     }
     p.add("norm", norm, [x, p.weight("vit.norm.s"), p.weight("vit.norm.b"), h], count / NORM_ROWS, 1);
     const side = DESCRIPTOR_SIDE / 14;

@@ -48,29 +48,65 @@ pub(crate) fn morton_order(means: &[f32]) -> Vec<i32> {
     let inv_y = 1023.0 / (max_y - min_y).max(1e-6);
     let inv_z = 1023.0 / (max_z - min_z).max(1e-6);
 
-    let mut pairs: Vec<(u32, i32)> = (0..n)
+    let codes: Vec<u32> = (0..n)
         .into_par_iter()
         .map(|i| {
             let b = i * 3;
             let (x, y, z) = (means[b], means[b + 1], means[b + 2]);
-            let code = if x.is_finite() && y.is_finite() && z.is_finite() {
+            if x.is_finite() && y.is_finite() && z.is_finite() {
                 let qx = ((x - min_x) * inv_x).clamp(0.0, 1023.0) as u32;
                 let qy = ((y - min_y) * inv_y).clamp(0.0, 1023.0) as u32;
                 let qz = ((z - min_z) * inv_z).clamp(0.0, 1023.0) as u32;
                 morton3d(qx, qy, qz)
             } else {
                 u32::MAX
-            };
-            (code, i as i32)
+            }
         })
         .collect();
-    pairs.par_sort_unstable_by_key(|&(code, idx)| (code, idx));
-    pairs.into_iter().map(|(_, idx)| idx).collect()
+    sorted_order(&codes)
+}
+
+/// The places of `codes` from the smallest to the largest, equal ones in their order. In three
+/// passes of 11 bits: a browser has one core for this, where comparing takes long.
+fn sorted_order(codes: &[u32]) -> Vec<i32> {
+    const BINS: usize = 1 << 11;
+    let digit = |code: u32, pass: usize| (code >> (11 * pass)) as usize & (BINS - 1);
+    let mut starts = vec![[0u32; BINS]; 3];
+    for &code in codes {
+        for (pass, counts) in starts.iter_mut().enumerate() { counts[digit(code, pass)] += 1; }
+    }
+    let mut order: Vec<i32> = (0..codes.len() as i32).collect();
+    let mut next = vec![0i32; codes.len()];
+    for (pass, starts) in starts.iter_mut().enumerate() {
+        let mut sum = 0;
+        for start in starts.iter_mut() { sum += std::mem::replace(start, sum); }
+        for &i in &order {
+            let start = &mut starts[digit(codes[i as usize], pass)];
+            next[*start as usize] = i;
+            *start += 1;
+        }
+        std::mem::swap(&mut order, &mut next);
+    }
+    order
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_order_is_that_of_a_stable_sort() {
+        use rand::{RngExt, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let codes: Vec<u32> = (0..30_000).map(|i| match i % 3 {
+            0 => rng.random_range(0..40),
+            1 => rng.random_range(0..1 << 30),
+            _ => u32::MAX,
+        }).collect();
+        let mut want: Vec<i32> = (0..codes.len() as i32).collect();
+        want.sort_by_key(|&i| codes[i as usize]);
+        assert_eq!(super::sorted_order(&codes), want);
+    }
 
     #[test]
     fn morton_order_is_bijective_and_clusters_nearby_points() {

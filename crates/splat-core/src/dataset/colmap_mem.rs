@@ -16,8 +16,10 @@ use anyhow::{Context, Result, bail, ensure};
 use glam::{Quat, Vec2, Vec3};
 use image::imageops::FilterType;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
+use std::rc::Rc;
 
 pub struct ColmapBytes<'a> {
     pub cameras: &'a [u8],
@@ -410,6 +412,25 @@ pub struct DecodedPhoto {
     pub masked: bool,
 }
 
+/// A mask as [`window_mask`] gives it, for a photo of `w` x `h`.
+fn decode_mask(name: &str, bytes: &[u8], w: u32, h: u32) -> Result<Rc<[u8]>> {
+    type Mask = (Vec<u8>, [u32; 2], Rc<[u8]>);
+    thread_local! {
+        // Photos of one lens have the same mask, and it takes as long as the photo.
+        static LAST: RefCell<Option<Mask>> = const { RefCell::new(None) };
+    }
+    let known = LAST.with_borrow(|last| last.as_ref().filter(|(of, size, _)| *size == [w, h] && of == bytes).map(|(_, _, mask)| mask.clone()));
+    if let Some(mask) = known {
+        return Ok(mask);
+    }
+    let mask = image::load_from_memory(bytes).with_context(|| format!("Failed to decode the mask of {name}"))?.to_luma8();
+    // Nearest keeps the mask's codes; blending would invent new ones.
+    let mask = if mask.dimensions() == (w, h) { mask } else { image::imageops::resize(&mask, w, h, FilterType::Nearest) };
+    let mask: Rc<[u8]> = window_mask(mask.as_raw(), w as usize, h as usize)?.into();
+    LAST.set(Some((bytes.to_vec(), [w, h], mask.clone())));
+    Ok(mask)
+}
+
 /// Decodes a photo and its mask, with the longest edge at most `max_dim` (0 keeps the size).
 pub fn decode_photo(name: &str, photo: &[u8], mask: Option<&[u8]>, max_dim: u32) -> Result<DecodedPhoto> {
     let img = image::load_from_memory(photo).with_context(|| format!("Failed to decode image {name}"))?;
@@ -420,14 +441,7 @@ pub fn decode_photo(name: &str, photo: &[u8], mask: Option<&[u8]>, max_dim: u32)
     };
     let mut rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
-    let mask = mask
-        .map(|bytes| -> Result<Vec<u8>> {
-            let mask = image::load_from_memory(bytes).with_context(|| format!("Failed to decode the mask of {name}"))?.to_luma8();
-            // Nearest keeps the mask's codes; blending would invent new ones.
-            let mask = if mask.dimensions() == (w, h) { mask } else { image::imageops::resize(&mask, w, h, FilterType::Nearest) };
-            window_mask(mask.as_raw(), w as usize, h as usize)
-        })
-        .transpose()?;
+    let mask = mask.map(|bytes| decode_mask(name, bytes, w, h)).transpose()?;
     for (i, px) in rgba.pixels_mut().enumerate() {
         px.0[3] = mask.as_ref().map_or(255, |m| m[i]);
     }
@@ -514,4 +528,37 @@ pub fn parse_colmap_memory(mut input: ColmapBytes<'_>, max_seeds: usize) -> Resu
         model.add(photo)?;
     }
     model.finish(max_seeds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, GrayImage, ImageFormat, Luma, RgbImage};
+
+    fn png(image: impl Into<DynamicImage>) -> Vec<u8> {
+        let mut file = Cursor::new(Vec::new());
+        image.into().write_to(&mut file, ImageFormat::Png).unwrap();
+        file.into_inner()
+    }
+
+    /// The mask of the photo before is only used for the same mask at the same size.
+    #[test]
+    fn every_photo_gets_its_own_mask() {
+        let photo = png(RgbImage::new(64, 32));
+        let [left, right] = [0..32, 32..64].map(|kept| png(GrayImage::from_fn(64, 32, |x, _| Luma([if kept.contains(&x) { 255 } else { 0 }]))));
+        let alphas = |mask: Option<&[u8]>, max_dim| {
+            let decoded = decode_photo("a.png", &photo, mask, max_dim).unwrap();
+            assert_eq!(decoded.masked, mask.is_some());
+            let row = decoded.width as usize;
+            decoded.pixels[..row].iter().map(|p| (*p as u32 >> 24) as u8).collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            let (a, b) = (alphas(Some(&left), 0), alphas(Some(&right), 0));
+            assert_eq!((a.len(), a[0], a[63], b[0], b[63]), (64, 255, 0, 0, 255));
+            assert_eq!(alphas(Some(&right), 0), b);
+            let small = alphas(Some(&right), 32);
+            assert_eq!((small.len(), small[0], small[31]), (32, 0, 255));
+            assert_eq!(alphas(None, 0), [255; 64]);
+        }
+    }
 }

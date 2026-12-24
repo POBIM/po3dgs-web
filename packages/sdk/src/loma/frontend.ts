@@ -106,9 +106,14 @@ export class LomaFrontend {
     for (const part of parts) part.destroy();
   }
 
+  /** A photo is known by its `keypoints`, the same array for all its pairs: its first layer stays on the GPU for a while. */
   async match(a: LomaFeatures, b: LomaFeatures): Promise<LomaMatches> {
     if (a.count === 0 || b.count === 0) return { matches: new Uint32Array(0), confidence: new Float32Array(0) };
-    const [first, second] = [a, b].map(({ descriptors, ...photo }) => ({ count: photo.count, descriptors, keypoints: normalizedKeypoints(photo) }));
+    const [first, second] = [a, b].map((photo) => ({
+      photo: photo.keypoints,
+      count: photo.count,
+      read: () => ({ keypoints: normalizedKeypoints(photo), descriptors: photo.descriptors }),
+    }));
     const { best0, best1, score0 } = await this.gpu.run("match features", async () => (await this.matcherFor(Math.max(a.count, b.count))).run(first, second));
     return mutualMatches(best0, best1, score0, this.minScore);
   }

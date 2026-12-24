@@ -45,7 +45,7 @@ pub mod sift;
 pub mod snapshot;
 pub mod undistort;
 
-pub use session::{Capture, ImageInput, Options, Session};
+pub use session::{Capture, ImageInput, LensModel, Options, Session};
 
 /// The desktop logs its memory footprint at these points; there is nothing to ask in a browser.
 mod memory {

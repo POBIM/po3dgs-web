@@ -40,6 +40,7 @@
 //! Down is where the cameras' image y axes agree; without agreement the guard
 //! says nothing.
 use crate::dataset::camera::Camera;
+use crate::gpu::later::Later;
 use crate::rendering::kernels::camera_model::CameraModel;
 use rayon::prelude::*;
 
@@ -104,6 +105,42 @@ impl Tally {
 pub(crate) struct Verdict {
     pub hidden: Vec<bool>,
     pub buried: Vec<bool>,
+}
+
+/// [`SeedDepth::judge`] a few splats at a time, on a copy of their places from some steps before
+/// the refinement that uses the verdicts: next to the margins, a splat hardly moves in these steps.
+pub(crate) struct GuardSearch {
+    means: Later<Vec<f32>>,
+    verdict: Verdict,
+}
+
+impl GuardSearch {
+    pub async fn start(splats: &crate::rendering::Splats) -> Self {
+        let means = splats.means();
+        let read = async move { means.into_data_async().await.expect("splat means").try_into_vec::<f32>().expect("f32 means") };
+        Self { means: Later::start(read).await, verdict: Verdict { hidden: vec![], buried: vec![] } }
+    }
+
+    /// Does `1/parts` of what is left, or looks whether the copy has arrived.
+    pub async fn advance(mut self, guard: &SeedDepth, parts: u32) -> Self {
+        match self.means {
+            Later::Ready(means) => {
+                let from = self.verdict.hidden.len();
+                let count = (means.len() / 3 - from).div_ceil(parts.max(1) as usize);
+                let part = guard.judge(&means[from * 3..(from + count) * 3]);
+                self.verdict.hidden.extend(part.hidden);
+                self.verdict.buried.extend(part.buried);
+                self.means = Later::Ready(means);
+            }
+            coming => self.means = coming.poll().await,
+        }
+        self
+    }
+
+    pub async fn finish(mut self, guard: &SeedDepth) -> Verdict {
+        self.means = Later::Ready(self.means.get().await);
+        self.advance(guard, 1).await.verdict
+    }
 }
 
 /// Octahedral cell of a direction (need not be unit length).
@@ -386,6 +423,24 @@ pub(crate) mod tests {
         let count = |f: &dyn Fn(&Tally) -> bool| all.iter().filter(|t| f(t)).count();
         for n in [count(&|t| t.support > 0), count(&|t| t.open()), count(&|t| t.hidden()), count(&|t| t.buried() && !t.hidden())] {
             assert!(n > 20, "{n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_in_parts_finds_what_judging_at_once_does() {
+        let (seeds, cams) = street();
+        let guard = SeedDepth::build(&seeds, &cams).unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(10);
+        let means: Vec<f32> = (0..10_007).flat_map(|_| [rng.random_range(-25.0..25.0f32),
+            rng.random_range(-25.0..25.0f32), rng.random_range(-8.0..8.0f32)]).collect();
+        let want = guard.judge(&means);
+        // Steps before the refinement in which it was advanced, of 7.
+        for steps in [0, 3, 7, 9] {
+            let mut search = GuardSearch { means: Later::Ready(means.clone()), verdict: Verdict { hidden: vec![], buried: vec![] } };
+            for step in 0..steps { search = search.advance(&guard, 7u32.saturating_sub(step)).await; }
+            assert!(steps < 7 || search.verdict.hidden.len() == means.len() / 3);
+            let got = search.finish(&guard).await;
+            assert_eq!((got.hidden, got.buried), (want.hidden.clone(), want.buried.clone()));
         }
     }
 

@@ -58,6 +58,17 @@ thread_local! {
     static KEPT: UnsafeCell<Kept> = const { UnsafeCell::new(Kept { first: [null_mut(); CLASSES], count: [0; CLASSES] }) };
 }
 
+/// wasm-bindgen starts a thread by asking this allocator for the memory of the thread's own variables.
+/// Until they have it they seem to lie at the start of the memory, `KEPT` too: below this address.
+const OWN: usize = 1 << 16;
+
+/// Lets `work` have the free blocks of this thread. `None` where the thread has none yet.
+fn with_kept<T>(work: impl FnOnce(&mut Kept) -> T) -> Option<T> {
+    // SAFETY: only this thread sees `KEPT`, and `work` does not call back into this allocator.
+    let work = |kept: &UnsafeCell<Kept>| (kept.get() as usize >= OWN).then(|| work(unsafe { &mut *kept.get() }));
+    KEPT.try_with(work).ok().flatten()
+}
+
 pub struct Heap(Mutex<Dlmalloc>);
 
 impl Heap {
@@ -72,15 +83,15 @@ impl Heap {
 
 // SAFETY: every block comes from `Dlmalloc`, which only one thread uses at a time. A block that a
 // thread keeps has the size of its class, at least that of any layout of the class, and belongs to
-// that thread alone: `KEPT` is only touched below, where nothing can call back into this allocator.
+// that thread alone: `KEPT` is only touched in `with_kept`, from where nothing calls back into this
+// allocator.
 unsafe impl GlobalAlloc for Heap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !kept(layout) {
             return unsafe { self.shared().malloc(layout.size(), layout.align()) };
         }
         let class = class_of(layout.size());
-        KEPT.with(|kept| unsafe {
-            let kept = &mut *kept.get();
+        let own = with_kept(|kept| unsafe {
             if kept.first[class].is_null() {
                 let mut shared = self.shared();
                 for _ in 0..batch(class) {
@@ -99,7 +110,8 @@ unsafe impl GlobalAlloc for Heap {
                 kept.count[class] -= 1;
             }
             block
-        })
+        });
+        own.unwrap_or_else(|| unsafe { self.shared().malloc(size_of(class), ALIGN) })
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
@@ -107,8 +119,7 @@ unsafe impl GlobalAlloc for Heap {
             return unsafe { self.shared().free(block, layout.size(), layout.align()) };
         }
         let class = class_of(layout.size());
-        KEPT.with(|kept| unsafe {
-            let kept = &mut *kept.get();
+        let own = with_kept(|kept| unsafe {
             block.cast::<*mut u8>().write(kept.first[class]);
             kept.first[class] = block;
             kept.count[class] += 1;
@@ -121,7 +132,8 @@ unsafe impl GlobalAlloc for Heap {
                     shared.free(block, size_of(class), ALIGN);
                 }
             }
-        })
+        });
+        own.unwrap_or_else(|| unsafe { self.shared().free(block, size_of(class), ALIGN) });
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {

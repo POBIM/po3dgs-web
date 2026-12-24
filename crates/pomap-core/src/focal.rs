@@ -264,7 +264,7 @@ mod tests {
     fn synthetic(focal: f64, prior: f64) -> (Sensor, BTreeMap<u32, Vec<Feature>>, Vec<Pair>) {
         let (w, h) = (1080u32, 1920u32);
         let sensor = Sensor { id: 1, model: "SIMPLE_RADIAL".into(), width: w, height: h,
-            params: vec![prior, w as f64 / 2., h as f64 / 2., 0.], body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3] };
+            params: vec![prior, w as f64 / 2., h as f64 / 2., 0.], body_from_sensor_qwxyz: [1., 0., 0., 0.], body_from_sensor_xyz: [0.; 3], known: None };
         let mut rng = Rng(5);
         let mut uniform = || (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
         let points: Vec<V<f64>> = (0..3000).map(|_| V::new(uniform() * 16. - 8., uniform() * 10. - 5., 6. + uniform() * 20.)).collect();

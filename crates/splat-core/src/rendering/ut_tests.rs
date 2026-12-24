@@ -989,8 +989,8 @@ mod gpu {
         let d = &inp.device;
         let rows = n + 1;
         let upstream: Vec<f32> = v.iter().flatten().copied().collect();
-        const ROW: usize = project_backwards::ROW as usize;
-        let v_rows = create_tensor([rows * ROW], d, DType::F32);
+        let [opac_at, weight_at, len] = project_backwards::parts(rows, 256);
+        let v_rows = create_tensor([len], d, DType::F32);
         let client = inp.transforms.client.clone();
         let cube_dim = CubeDim::new_1d(project_backwards::WG_SIZE);
         project_backwards::project_backwards_kernel::launch(
@@ -1008,6 +1008,8 @@ mod gpu {
             create_tensor([1, 6], d, DType::F32).into_tensor_arg(),
             rig.uniforms(projection, n as u32).to_launch_object(),
             1u32,
+            opac_at as u32,
+            weight_at as u32,
             false,
             has_min_scale,
             0,
@@ -1022,7 +1024,8 @@ mod gpu {
         (0..n)
             .map(|i| {
                 let mut g = [0.0f32; 11];
-                g.copy_from_slice(&grads[(i + 1) * ROW..(i + 1) * ROW + 11]);
+                g[..10].copy_from_slice(&grads[(i + 1) * 10..][..10]);
+                g[10] = grads[opac_at + i + 1];
                 g
             })
             .collect()

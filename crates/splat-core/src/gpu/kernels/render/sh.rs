@@ -82,6 +82,45 @@ pub fn sh_basis(v: Vec3A, k: u32) -> f32 {
     b
 }
 
+/// [`sh_basis`] for all 16 coefficients of degree 3, those from `eval` on as zero.
+#[cube]
+pub fn sh_basis_all(v: Vec3A, eval: u32) -> Array<f32> {
+    let mut b = Array::<f32>::new(16usize);
+    let (x, y, z) = (v.x(), v.y(), v.z());
+    let z2 = z * z;
+    let f0a = 0.488_602_5f32;
+    let f0b = -1.092_548_5f32 * z;
+    let f1a = 0.546_274_24f32;
+    let fc1 = x * x - y * y;
+    let fs1 = 2.0f32 * x * y;
+    let f0c = -2.285_229f32 * z2 + 0.457_045_8f32;
+    let f1b = 1.445_305_7f32 * z;
+    let f2a = -0.590_043_6f32;
+    let fc2 = x * fc1 - y * fs1;
+    let fs2 = x * fs1 + y * fc1;
+    b[0] = SH_C0;
+    b[1] = -f0a * y;
+    b[2] = f0a * z;
+    b[3] = -f0a * x;
+    b[4] = f1a * fs1;
+    b[5] = f0b * y;
+    b[6] = 0.946_174_7f32 * z2 - 0.315_391_57f32;
+    b[7] = f0b * x;
+    b[8] = f1a * fc1;
+    b[9] = f2a * fs2;
+    b[10] = f1b * fs1;
+    b[11] = f0c * y;
+    b[12] = z * (1.865_881_7f32 * z2 - 1.119_529f32);
+    b[13] = f0c * x;
+    b[14] = f1b * fc1;
+    b[15] = f2a * fc2;
+    #[unroll]
+    for k in 0..16u32 {
+        b[k as usize] = select(k < eval, b[k as usize], 0.0f32);
+    }
+    b
+}
+
 /// Read one coefficient (3 f32s) at the given f32-offset.
 #[cube]
 fn read_coeff(coeffs: &Tensor<f32>, base: u32) -> Vec3A {

@@ -184,7 +184,7 @@ function LeaveOut() {
         ))}
       </div>
       {leaveOut.vehicles && <p className="small muted">{t("leave_out.parked")}</p>}
-      {camera === "osv" && <p className="small muted">{t("leave_out.osv")}</p>}
+      {(camera === "osv" || camera === "insv") && <p className="small muted">{t("leave_out.osv")}</p>}
     </div>
   );
 }

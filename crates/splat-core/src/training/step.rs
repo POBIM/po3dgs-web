@@ -501,19 +501,23 @@ impl Trainer {
         // when they arrive. This thread meanwhile gets the next photo ready instead of only waiting.
         let grad = crate::gpu::later::Later::start(crate::rendering::backward::burn_glue::CameraPoseGradCapture::take_vec()).await;
         let upcoming = self.upcoming.take();
-        let merge_search = self.merge_search.take();
+        let (merge_search, guard_search) = (self.merge_search.take(), self.guard_search.take());
         let until_refinement = super::schedule::next_refinement(self.step_count - 1, &self.config) - self.step_count;
-        let (counts_fit, (ready, merge_search)) = futures_lite::future::zip(count_token.verify(), async {
+        let (counts_fit, (ready, merge_search, guard_search)) = futures_lite::future::zip(count_token.verify(), async {
             let ready = upcoming.and_then(|next| next.load(&inner));
             // One step early, so that what is left over is nothing.
             let search = match merge_search {
                 Some(search) => Some(search.advance(until_refinement.saturating_sub(1)).await),
                 None => None,
             };
-            (ready, search)
+            let judging = match (guard_search, &self.seed_guard) {
+                (Some(search), Some(guard)) => Some(search.advance(guard, until_refinement.saturating_sub(1)).await),
+                _ => None,
+            };
+            (ready, search, judging)
         })
         .await;
-        self.merge_search = merge_search;
+        (self.merge_search, self.guard_search) = (merge_search, guard_search);
         if ready.is_some() {
             self.ready = ready;
         }
@@ -739,6 +743,13 @@ impl Trainer {
         let refinement = super::schedule::next_refinement(self.step_count, &self.config);
         if refinement - self.step_count == (self.config.refine_every * 2 / 3).max(1) && self.merge_due(refinement) {
             self.merge_search = Some(crate::refinement::merge::MergeSearch::start(&splats, self.config.merge_closer_than).await);
+        }
+        const GUARD_STEPS: u32 = 20;
+        if self.config.seed_guard && self.seed_guard.is_some()
+            && refinement - self.step_count == GUARD_STEPS.min(self.config.refine_every / 2).max(1)
+            && refinement < super::schedule::refine_stop(&self.config)
+        {
+            self.guard_search = Some(crate::refinement::seed_guard::GuardSearch::start(&splats).await);
         }
         Ok(StepOutcome::Done(splats, loss_value))
     }
