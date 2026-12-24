@@ -12,6 +12,12 @@ const HEADS = 4;
 const GROUPS = HEADS * HEAD_GROUPS;
 /** 128 bits at a time. */
 const WIDTH = GROUPS / 2;
+/** Vectors of a token's cosines and sines. */
+const PHASES = 16;
+/** Bytes of a vector of four 16-bit numbers. */
+const VECTOR = 8;
+/** Photos whose first layer stays on the GPU, 1.3 MB each. Most pairs are neighbours in time. */
+const KEPT = 48;
 /** Rows for `count` tokens: no workgroup of the attention makes tokens of both photos. */
 const padded = (count: number) => Math.ceil(count / ATTENTION_ROWS) * ATTENTION_ROWS;
 
@@ -123,11 +129,12 @@ const columnBest = (most: number) =>
   }
   for (var c = 0u; c < 4u; c++) { y[${2 * most}u + 4u * id.x + c] = at[c]; }`);
 
-/** The keypoints of a photo, from -1 to 1, and the descriptors of as many. */
 export interface MatcherInput {
+  /** The same object for all pairs of a photo, and never for another photo. */
+  photo: object;
   count: number;
-  keypoints: Float32Array<ArrayBuffer>;
-  descriptors: Float32Array;
+  /** The keypoints, from -1 to 1, and the descriptors of as many; only asked for when the photo is not at hand. */
+  read(): { keypoints: Float32Array<ArrayBuffer>; descriptors: Float32Array };
 }
 
 export interface MatcherOutput {
@@ -146,6 +153,13 @@ export class MatcherNet {
   private readonly points: GPUBuffer;
   private readonly descriptors: GPUBuffer;
   private readonly result: GPUBuffer;
+  /** The tokens after the first layer within their photo, and the phases of its keypoints. */
+  private readonly tokens: GPUBuffer;
+  private readonly turn: GPUBuffer;
+  /** Passes up to there: they see one photo only, so what they make of it serves all its pairs. */
+  private readonly alone: number;
+  /** Tokens, then phases, of the photos used last, in order of their use. */
+  private readonly kept = new Map<object, GPUBuffer>();
 
   private constructor(device: GPUDevice, weights: Weights, cap: number) {
     const p = (this.program = new Program(device, weights));
@@ -164,8 +178,12 @@ export class MatcherNet {
       const code = dense({ count: room, inputs: from.map((map) => map.c), outputs: to.c, bias: true, add: !!plus, scale, sets }, p.tile);
       p.add("linear", code, [...inputs, to, bias, ...(plus ? [plus] : [])], ({ rows }) => productGroups(to.c, rows, p.tile));
     };
-    let [x, next] = [p.map(room, 1, GROUPS), p.map(room, 1, GROUPS)];
-    const [turn, heads, message, wide] = [16, 3 * GROUPS, GROUPS, 2 * GROUPS].map((c) => p.map(room, 1, c));
+    const copied = (c: number): Map2 => ({ buffer: p.buffer(room * c * VECTOR, USAGE.COPY_SRC | USAGE.COPY_DST), w: room, h: 1, c });
+    let [x, next] = [p.map(room, 1, GROUPS), copied(GROUPS)];
+    const turn = copied(PHASES);
+    [this.tokens, this.turn] = [next.buffer, turn.buffer];
+    const [heads, message, wide] = [3 * GROUPS, GROUPS, 2 * GROUPS].map((c) => p.map(room, 1, c));
+    let alone = 0;
     p.add("input", toHalf(room), [{ buffer: this.descriptors }, x], ({ rows }) => [rows, 1]);
     p.add("input", phases(room), [{ buffer: this.points }, p.weight("frequencies"), turn], ({ rows }) => [1, rows / 8]);
     for (let k = 0; k < LAYERS; k++) {
@@ -181,8 +199,10 @@ export class MatcherNet {
         p.add("norm", layerNorm(room, 2 * GROUPS, 1e-5, "gelu", GELU), [wide, p.weight(`${name}.norm.s`), p.weight(`${name}.norm.b`)], ({ rows }) => [rows / NORM_ROWS, 1]);
         layer(`${name}.out`, [wide], next, { plus: x });
         [x, next] = [next, x];
+        alone ||= p.passes.length;
       }
     }
+    this.alone = alone;
     layer("final", [x], next, { scale: 0.25 });
     const [all, rows, columns] = [most * most * 4, most * 4, most * 4].map((bytes) => ({ buffer: p.buffer(bytes) }));
     const result = { buffer: this.result };
@@ -203,20 +223,51 @@ export class MatcherNet {
 
   destroy() {
     this.program.destroy();
+    for (const buffer of this.kept.values()) buffer.destroy();
+    this.kept.clear();
+  }
+
+  /** The first layer of a photo, made now if it is not at hand. */
+  private layerOf({ photo, count, read }: MatcherInput): GPUBuffer {
+    const { device } = this.program;
+    let made = this.kept.get(photo);
+    if (made) this.kept.delete(photo);
+    else {
+      const rows = padded(count);
+      const [tokens, phases] = [GROUPS, PHASES].map((c) => rows * c * VECTOR);
+      const buffer = (made = device.createBuffer({ size: tokens + phases, usage: USAGE.COPY_SRC | USAGE.COPY_DST }));
+      const { keypoints, descriptors } = read();
+      device.queue.writeBuffer(this.pair, 0, new Uint32Array([count, 0, rows, rows]));
+      device.queue.writeBuffer(this.points, 0, keypoints, 0, count * 2);
+      device.queue.writeBuffer(this.descriptors, 0, descriptors as Float32Array<ArrayBuffer>, 0, count * DESCRIPTOR_LENGTH);
+      this.program.begin(this.alone, { first: count, second: 0, rows }, (encoder) => {
+        encoder.copyBufferToBuffer(this.tokens, 0, buffer, 0, tokens);
+        encoder.copyBufferToBuffer(this.turn, 0, buffer, tokens, phases);
+      });
+    }
+    this.kept.set(photo, made);
+    if (this.kept.size > KEPT) {
+      const [oldest, unused] = this.kept.entries().next().value!;
+      this.kept.delete(oldest);
+      unused.destroy();
+    }
+    return made;
   }
 
   async run(a: MatcherInput, b: MatcherInput): Promise<MatcherOutput> {
     const { most } = this;
     if (Math.max(a.count, b.count) > most) throw new Error(`The matcher takes at most ${most} keypoints of a photo.`);
-    const { queue } = this.program.device;
     const second = padded(a.count);
     const extent = { first: a.count, second: b.count, rows: second + padded(b.count) };
-    queue.writeBuffer(this.pair, 0, new Uint32Array([a.count, b.count, second, extent.rows]));
-    for (const [{ count, keypoints, descriptors }, row] of [[a, 0], [b, second]] as const) {
-      queue.writeBuffer(this.points, row * 8, keypoints, 0, count * 2);
-      queue.writeBuffer(this.descriptors, row * DESCRIPTOR_LENGTH * 4, descriptors as Float32Array<ArrayBuffer>, 0, count * DESCRIPTOR_LENGTH);
-    }
-    const out = await this.program.run(this.result, 3 * most * 4, extent);
+    const photos = [{ from: this.layerOf(a), row: 0, rows: second }, { from: this.layerOf(b), row: second, rows: padded(b.count) }];
+    this.program.device.queue.writeBuffer(this.pair, 0, new Uint32Array([a.count, b.count, second, extent.rows]));
+    const out = await this.program.run(this.result, 3 * most * 4, extent, this.alone, (encoder) => {
+      for (const { from, row, rows } of photos) {
+        const [tokens, phases] = [GROUPS, PHASES].map((c) => c * VECTOR);
+        encoder.copyBufferToBuffer(from, 0, this.tokens, row * tokens, rows * tokens);
+        encoder.copyBufferToBuffer(from, rows * tokens, this.turn, row * phases, rows * phases);
+      }
+    });
     return { best0: new Int32Array(out, 0, a.count), score0: new Float32Array(out, most * 4, a.count), best1: new Int32Array(out, most * 8, b.count) };
   }
 }

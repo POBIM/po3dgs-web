@@ -230,7 +230,13 @@ export async function reconstruct(
     events?.begin("features", photos.length);
     const found: Omit<LomaFeatures, "descriptors">[] = [];
     const counts: number[] = [];
-    const features = (photo: number): LomaFeatures => ({ ...found[photo], descriptors: descriptors.get(photo) });
+    const features = (photo: number): LomaFeatures => ({
+      ...found[photo],
+      // Only read where the matcher does not have the photo at hand.
+      get descriptors() {
+        return descriptors.get(photo);
+      },
+    });
     const extracted = during(STEPS.extract, STEPS.match, "Finding features in photo");
     const extract = async (photo: SfmPhoto) => {
       // The values in the file, as the desktop app reads them, whatever the colour profile.

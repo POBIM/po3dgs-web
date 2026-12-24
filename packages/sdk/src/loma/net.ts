@@ -291,10 +291,16 @@ export class Program {
     );
   }
 
-  private submit(passes: Program["groups"]) {
+  private submit(passes: Program["groups"], extent?: Extent, after?: (encoder: GPUCommandEncoder) => void) {
     const encoder = this.device.createCommandEncoder();
-    this.encode(encoder, passes);
+    this.encode(encoder, passes, extent);
+    after?.(encoder);
     this.device.queue.submit([encoder.finish()]);
+  }
+
+  /** Runs the first `count` passes, then what `after` adds. */
+  begin(count: number, extent: Extent, after: (encoder: GPUCommandEncoder) => void) {
+    this.submit(this.groups.slice(0, count), extent, after);
   }
 
   private encode(encoder: GPUCommandEncoder, groups: Program["groups"], extent?: Extent) {
@@ -307,10 +313,11 @@ export class Program {
     pass.end();
   }
 
-  /** Runs everything and reads `result`. */
-  async run(result: GPUBuffer, bytes: number, extent?: Extent): Promise<ArrayBuffer> {
+  /** Runs everything, or what `before` adds and the passes after the first `skip`, and reads `result`. */
+  async run(result: GPUBuffer, bytes: number, extent?: Extent, skip = 0, before?: (encoder: GPUCommandEncoder) => void): Promise<ArrayBuffer> {
     const encoder = this.device.createCommandEncoder();
-    this.encode(encoder, this.groups, extent);
+    before?.(encoder);
+    this.encode(encoder, this.groups.slice(skip), extent);
     const copy = this.device.createBuffer({ size: bytes, usage: USAGE.MAP_READ | USAGE.COPY_DST });
     encoder.copyBufferToBuffer(result, 0, copy, 0, bytes);
     this.device.queue.submit([encoder.finish()]);
