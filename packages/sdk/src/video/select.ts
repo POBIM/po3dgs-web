@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 /**
- * Which video frames become photos: the PO3DGS desktop app's rule. The clip is cut into equal
- * slots at the wanted frame rate, and each slot gives its sharpest frame.
+ * Which video frames become photos. The clip is cut into equal slots at the wanted frame rate, and
+ * each slot gives one frame: the one at its time, or, where several are compared as in the PO3DGS
+ * desktop app, the sharpest of them.
  */
+import type { Mp4Frame } from "./mp4";
 
 /** Frames are scored at most this wide. */
 export const ANALYSIS_WIDTH = 320;
 /** Slot winners below this score are motion blur. */
 export const MIN_SHARPNESS = 100;
+/** Score of a frame that is taken for its time alone: scoring costs a copy from the GPU. */
+export const NOT_SCORED = Infinity;
 
 /** Variance of the 3x3 Laplacian of a picture's luma, with mirrored borders. */
 export function laplacianVariance(rgba: Uint8ClampedArray, width: number, height: number): number {
@@ -125,6 +129,48 @@ export class SlotPicker<T> {
     this.best = null;
     return last;
   }
+}
+
+/** Emptying the decoder costs about as much time as decoding this many frames. */
+const LEAST_SKIP = 8;
+
+/**
+ * The frames to decode, as positions in `frames`, so that every frame `SlotPicker.wants` comes out.
+ * The rest of a group is left out after the last one wanted. Each run starts with a key frame and
+ * needs nothing of the run before it.
+ */
+export function decodingRuns(frames: readonly Mp4Frame[], plan: SamplingPlan): number[][] {
+  const keys = frames.flatMap(({ key }, i) => (key ? [i] : []));
+  const needed = new Uint8Array(frames.length);
+  const picker = new SlotPicker<never>(plan, () => undefined);
+  // Decoded frames tell their time in whole microseconds.
+  const shown = frames.map(({ time }, i) => ({ time: Math.round(time * 1e6) / 1e6, i })).sort((a, b) => a.time - b.time);
+  const wanted = new Set(shown.filter(({ time }) => picker.wants(time)).map(({ i }) => i));
+  keys.forEach((key, group) => {
+    const next = keys[group + 1] ?? frames.length;
+    for (let i = next - 1, use = false; i >= key; i--) {
+      use ||= wanted.has(i);
+      if (use) needed[i] = 1;
+      // Shown before its key frame: it also builds on the group before.
+      if (group > 0 && wanted.has(i) && frames[i].time < frames[key].time) needed.fill(1, keys[group - 1], key);
+    }
+  });
+
+  const runs: number[][] = [];
+  let end = 0;
+  keys.forEach((key, group) => {
+    if (!needed[key]) return;
+    const next = keys[group + 1] ?? frames.length;
+    let run = runs.at(-1);
+    const fresh = !run || key - end >= LEAST_SKIP;
+    if (!run || fresh) runs.push((run = []));
+    else for (let i = end; i < key; i++) run.push(i);
+    for (end = key; end < next && needed[end]; end++) {
+      // Without the group before, frames that build on it cannot be decoded. Nothing builds on them.
+      if (!fresh || group === 0 || frames[end].time >= frames[key].time) run.push(end);
+    }
+  });
+  return runs;
 }
 
 /** Drop the blurred winners, unless that would leave too few photos to work with. */

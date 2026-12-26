@@ -211,7 +211,7 @@ export class GaussianTrainer {
     return { trainer, sfm };
   }
 
-  /** A video to a trainer: takes sharp photos from the clip, then goes on as with photos. */
+  /** A video to a trainer: takes photos from the clip, then goes on as with photos. */
   static async createFromVideo(
     videoFile: File,
     options: PhotoPipelineOptions & { video?: Omit<VideoExtractOptions, "signal" | "onProgress" | "onEvents" | "onSampling"> } = {}

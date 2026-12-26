@@ -10,7 +10,7 @@ Open-source **Photo/Video-to-3D Gaussian Splatting** full pipeline in **Rust →
 
 Give it a **video** or **overlapping photos** and it does what the PO3DGS desktop app does, in the browser:
 
-1. **Frames**: reads the video with WebCodecs and keeps the sharpest frame of each third of a second.
+1. **Frames**: reads the video with WebCodecs, on the graphics chip where possible, and takes three photos a second (you can change this in the settings).
 2. **Cameras**: finds and matches features with the LoMa networks on WebGPU, then places the cameras with POMap compiled to WebAssembly. Focal length and lens distortion are worked out from the photos. Browsers that cannot run LoMa use SIFT, which finds fewer matches. If you choose so in the settings, people, vehicles, animals and the sky are found first (EoMT on WebGPU) and left out of the cameras and the model.
 3. **Training**: trains the splats on WebGPU, in a worker of its own, so the page stays smooth.
 4. **Result**: look around in 3D and export `.ply`, `.sog`, `.spz` or COLMAP `.bin`.

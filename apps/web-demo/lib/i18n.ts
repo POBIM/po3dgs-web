@@ -173,8 +173,8 @@ const STRINGS = {
     "Places the cameras in the background, keeps the project in this browser, and trains live on your graphics card",
   ],
   "import.staged.hint_video": [
-    "คัดเฟรมคมชัดจากวิดีโอ แล้วจัดตำแหน่งกล้องด้วย SfM Worker และเทรน 3DGS บน WebGPU",
-    "Extracts sharp frames from video, runs SfM in a Web Worker, and trains 3DGS on WebGPU",
+    "ดึงภาพจากวิดีโอตามเวลา แล้วจัดตำแหน่งกล้องด้วย SfM Worker และเทรน 3DGS บน WebGPU",
+    "Takes evenly spaced frames from the video, runs SfM in a Web Worker, and trains 3DGS on WebGPU",
   ],
   "import.staged.hint_colmap": [
     "ใช้ภาพและตำแหน่งกล้อง COLMAP ที่จัดไว้แล้ว เพื่อโหลดเข้าเทรนเนอร์ WebGPU ทันที",

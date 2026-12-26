@@ -4,7 +4,7 @@
  * picture lives on the GPU only.
  */
 import "../resources/probe";
-import { ANALYSIS_WIDTH, SlotPicker, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
+import { ANALYSIS_WIDTH, NOT_SCORED, SlotPicker, decodingRuns, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
 import { readContainer } from "./container";
 import { decodeTrack, decoderFor, trackDuration } from "./decode";
 import { checkPanoramas } from "./detect";
@@ -63,6 +63,12 @@ async function fromVideo(req: PanoramaRequest): Promise<PanoramaResult> {
   if (!analysis) throw new Error("2D canvas context unavailable");
   analysis.imageSmoothingQuality = "medium";
 
+  const sharpness = (frame: VideoFrame) => {
+    const { width: w, height: h } = analysis.canvas;
+    analysis.drawImage(frame, 0, 0, w, h);
+    return laplacianVariance(analysis.getImageData(0, 0, w, h).data, w, h);
+  };
+
   const made: Picked<ProjectedPanorama>[] = [];
   const picker = new SlotPicker<VideoFrame>(sampling, (frame) => frame.close());
   let writing: Promise<void> | null = null;
@@ -90,12 +96,11 @@ async function fromVideo(req: PanoramaRequest): Promise<PanoramaResult> {
       file,
       video,
       config,
+      decodingRuns(video.frames, sampling),
       (frame) => {
         const time = frame.timestamp / 1e6;
         if (!picker.wants(time)) return frame.close();
-        const { width: w, height: h } = analysis.canvas;
-        analysis.drawImage(frame, 0, 0, w, h);
-        write(picker.offer(time, laplacianVariance(analysis.getImageData(0, 0, w, h).data, w, h), frame));
+        write(picker.offer(time, req.candidates > 1 ? sharpness(frame) : NOT_SCORED, frame));
       },
       () => (waiting > 1 ? writing : null)
     );
