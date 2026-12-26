@@ -1027,14 +1027,14 @@ a.btn-subtle {
   background: var(--surface);
 }
 
-.leave-out-choices {
+.check-choices {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 10px;
 }
 
-.leave-out-choices label {
+.check-choices label {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1046,16 +1046,16 @@ a.btn-subtle {
   cursor: pointer;
 }
 
-.leave-out-choices label:has(:checked) {
+.check-choices label:has(:checked) {
   border-color: var(--accent);
   background: var(--accent-tint);
 }
 
-.leave-out-choices input {
+.check-choices input {
   accent-color: var(--accent);
 }
 
-.leave-out-choices + p {
+.check-choices + p {
   margin-top: 8px;
 }
 

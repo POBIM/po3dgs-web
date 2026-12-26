@@ -59,8 +59,8 @@ export const processStrings = {
   // Frames view
   "proc.frames.waiting": ["กำลังรอรูปภาพ…", "Waiting for photos…"],
   "proc.frames.taking": [
-    "ดึงภาพตามเวลาในระยะห่างเท่าๆ กัน ครบแล้วจะหาจุดเด่นในภาพและวางกล้องต่อ",
-    "Photos are taken at even times. Once all are there, the cameras are placed.",
+    "เก็บหนึ่งภาพจากแต่ละช่วงของวิดีโอ ครบแล้วจะหาจุดเด่นในภาพและวางกล้องต่อ",
+    "One photo is kept of each moment of the video. Once all are there, the cameras are placed.",
   ],
   "proc.frames.newest": ["ภาพล่าสุดที่ดึงได้", "Newest photo"],
   "proc.frames.count": ["{0} ภาพ · ถอด feature แล้ว {1}", "{0} images · {1} with features"],

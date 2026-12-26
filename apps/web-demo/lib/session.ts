@@ -102,6 +102,8 @@ export interface StudioState {
   recommended: DeviceProfileId;
   profile: DeviceProfileId;
   settings: SettingsForm;
+  /** Compare frames of a video and take the sharpest of each moment, not simply one at its time. */
+  pickSharp: boolean;
   /** What to leave out of the photos. With nothing chosen the model for it is not even loaded. */
   leaveOut: MaskTargets;
   /** How stitched 360 degree pictures are cut into flat views. */
@@ -133,6 +135,8 @@ export interface StudioState {
   toast: string | null;
 }
 
+/** Frames compared for each photo when the sharpest is wanted, as in the desktop app. */
+const SHARP_CANDIDATES = 10;
 /** The 3D view gets new splats at most this often while they train, */
 const CLOUD_MS = 2000;
 /** and copying them out takes at most this share of the time. */
@@ -193,6 +197,7 @@ class StudioSession {
     recommended: "balanced",
     profile: "balanced",
     settings: settingsOf("balanced"),
+    pickSharp: false,
     leaveOut: {},
     views: DEFAULT_VIEWS,
     staged: null,
@@ -351,11 +356,13 @@ class StudioSession {
     this.toast(this.t("toast.profile_switched", label));
   };
 
-  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera) });
+  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera), pickSharp: false });
 
   editSetting = (key: keyof SettingsForm, value: string): void => {
     this.set({ settings: { ...this.state.settings, [key]: value } });
   };
+
+  togglePickSharp = (): void => this.set({ pickSharp: !this.state.pickSharp });
 
   toggleLeaveOut = (target: keyof MaskTargets): void => {
     this.leaveOutChosen = { ...this.leaveOutChosen, [target]: !this.state.leaveOut[target] };
@@ -370,12 +377,13 @@ class StudioSession {
   editViews = (views: Partial<ViewSettings>): void => this.set({ views: { ...this.state.views, ...views } });
 
   private get options() {
-    const { settings, profile } = this.state;
+    const { settings, profile, pickSharp } = this.state;
     const p = DEVICE_PROFILES[profile];
     return {
       maxDim: Number(settings.maxDim) || p.trainMaxDim,
       videoFps: Number(settings.videoFps) || Number(fpsOf(this.state.staged?.camera)),
       videoFrames: Number(settings.videoFrames) || p.videoFrames,
+      candidates: pickSharp ? SHARP_CANDIDATES : 1,
       pictureBytes: p.pictureBytes,
       trainConfig: {
         iterations: Number(settings.iterations) || p.trainConfig.iterations,
@@ -488,7 +496,7 @@ class StudioSession {
   build = async (): Promise<void> => {
     const { staged, views, leaveOut } = this.state;
     if (!staged) return;
-    const { maxDim, videoFps, videoFrames, pictureBytes, trainConfig } = this.options;
+    const { maxDim, videoFps, videoFrames, candidates, pictureBytes, trainConfig } = this.options;
 
     if (staged.kind === "colmap") {
       await this.prepare(staged.label, "COLMAP load", async (signal) => {
@@ -528,14 +536,14 @@ class StudioSession {
       this.log(`Placing the cameras of ${staged.label}…`);
       const { trainer, sfm } =
         hasTwoLenses(camera)
-          ? await GaussianTrainer.createFromLenses(files, { ...options, capture: { fps: videoFps, maxPhotos: videoFrames } })
+          ? await GaussianTrainer.createFromLenses(files, { ...options, capture: { fps: videoFps, maxPhotos: videoFrames, candidates } })
           : camera === "equirect"
             ? await GaussianTrainer.createFromPanoramas(source === "video" ? files[0] : files, {
                 ...options,
-                capture: { fps: videoFps, maxPanoramas: videoFrames, views },
+                capture: { fps: videoFps, maxPanoramas: videoFrames, candidates, views },
               })
             : source === "video"
-              ? await GaussianTrainer.createFromVideo(files[0], { ...options, video: { fps: videoFps, maxFrames: videoFrames } })
+              ? await GaussianTrainer.createFromVideo(files[0], { ...options, video: { fps: videoFps, maxFrames: videoFrames, candidates } })
               : await GaussianTrainer.createFromPhotos(files, options);
       if (!signal.aborted) {
         this.setSfm(sfm);
