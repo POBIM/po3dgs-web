@@ -15,7 +15,10 @@ export interface VideoExtractOptions {
   maxFrames?: number;
   /** Downscale the longest edge to at most this many pixels (default 1920). */
   maxDim?: number;
-  /** Frames compared for sharpness per photo (default 10). */
+  /**
+   * Frames compared for sharpness per photo (default 1: none, photos are evenly spread). Comparing
+   * leaves blurred photos out, but takes several times longer.
+   */
   candidates?: number;
   /** JPEG quality 0..1 (default 0.95). */
   jpegQuality?: number;
@@ -68,8 +71,8 @@ function extractInWorker(
 }
 
 /**
- * Take sharp, evenly spread photos from a video, all inside the browser: `fps` photos a second,
- * each the sharpest of the frames around it.
+ * Take evenly spread photos from a video, all inside the browser: `fps` photos a second. With
+ * `candidates` each is the sharpest of the frames around it.
  */
 export async function extractSharpFramesFromVideo(
   videoFile: File,
@@ -82,7 +85,7 @@ export async function extractSharpFramesFromVideo(
     fps: Math.min(Math.max(options.fps ?? 3, 0.1), 30),
     maxFrames: Math.max(4, Math.round(options.maxFrames ?? 600)),
     maxDim: Math.max(256, options.maxDim ?? 1920),
-    candidates: Math.min(Math.max(Math.round(options.candidates ?? 10), 1), 50),
+    candidates: Math.min(Math.max(Math.round(options.candidates ?? 1), 1), 50),
     jpegQuality: Math.min(Math.max(options.jpegQuality ?? 0.95, 0.5), 1),
   };
   const taking = reportTaking(options.onEvents);

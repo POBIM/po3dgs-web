@@ -4,7 +4,7 @@
  * pictures are in two video tracks with one clock, or side by side in one; nothing is stitched.
  */
 import "../resources/probe";
-import { ANALYSIS_WIDTH, SlotPicker, keepSharp, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
+import { ANALYSIS_WIDTH, NOT_SCORED, SlotPicker, decodingRuns, keepSharp, planSampling, samplingOf, type Picked, type Sampling } from "../video/select";
 import { decodeTrack, decoderFor, trackDuration } from "./decode";
 import type { LensModel } from "./insta360";
 import { Pairing, lensDisc, lensSharpness, planLenses, usedRadius, type LensBudget } from "./lenses";
@@ -121,7 +121,8 @@ async function takeMoments({ files, ...req }: LensRequest): Promise<LensResult> 
   const picker = new SlotPicker<Moment>(sampling, close);
   const seconds = (frame: VideoFrame) => frame.timestamp / 1e6;
   // The weaker lens counts, so that one sharp picture cannot hide a blurred one.
-  const offer = (moment: Moment) => write(picker.offer(seconds(moment[0]), Math.min(...moment.map(sharpness)), moment));
+  const score = (moment: Moment) => (req.candidates > 1 ? Math.min(...moment.map(sharpness)) : NOT_SCORED);
+  const offer = (moment: Moment) => write(picker.offer(seconds(moment[0]), score(moment), moment));
   const pairing = new Pairing<VideoFrame>(
     seconds,
     (front, back) => offer([front, back]),
@@ -139,6 +140,7 @@ async function takeMoments({ files, ...req }: LensRequest): Promise<LensResult> 
         file,
         video,
         config,
+        decodingRuns(video.frames, sampling),
         (frame) => {
           if (!pool.wants(seconds(frame))) frame.close();
           else if (sideBySide) offer(halves(frame, lensSize));

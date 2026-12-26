@@ -173,8 +173,8 @@ const STRINGS = {
     "Places the cameras in the background, keeps the project in this browser, and trains live on your graphics card",
   ],
   "import.staged.hint_video": [
-    "คัดเฟรมคมชัดจากวิดีโอ แล้วจัดตำแหน่งกล้องด้วย SfM Worker และเทรน 3DGS บน WebGPU",
-    "Extracts sharp frames from video, runs SfM in a Web Worker, and trains 3DGS on WebGPU",
+    "ดึงภาพจากวิดีโอ แล้วจัดตำแหน่งกล้องด้วย SfM Worker และเทรน 3DGS บน WebGPU",
+    "Takes frames from the video, runs SfM in a Web Worker, and trains 3DGS on WebGPU",
   ],
   "import.staged.hint_colmap": [
     "ใช้ภาพและตำแหน่งกล้อง COLMAP ที่จัดไว้แล้ว เพื่อโหลดเข้าเทรนเนอร์ WebGPU ทันที",
@@ -237,6 +237,11 @@ const STRINGS = {
   "settings.train_dim": ["ขนาดภาพที่ใช้เทรน (px)", "Training image size (px)"],
   "settings.video_fps": ["ภาพต่อวินาทีจากวิดีโอ", "Photos per second of video"],
   "settings.video_frames": ["จำนวนภาพสูงสุดจากวิดีโอ", "Most photos from a video"],
+  "settings.pick_sharp": ["คัดภาพที่คมที่สุดจากวิดีโอ", "Pick the sharpest video frames"],
+  "settings.pick_sharp.hint": [
+    "เทียบหลายเฟรมต่อหนึ่งภาพและตัดภาพเบลอออก เหมาะกับวิดีโอที่สั่นหรือเดินเร็ว แต่ใช้เวลาดึงภาพนานขึ้นหลายเท่า ถ้าปิดไว้จะดึงภาพตามเวลาในระยะห่างเท่าๆ กัน",
+    "Compares several frames for each photo and leaves blurred ones out. Good for shaky or fast videos, but taking the photos lasts several times longer. When off, photos are taken at even times.",
+  ],
   "media.fps_lowered_photos": [
     "ลดจาก {0} เป็น {1} ภาพต่อวินาที เพื่อให้วิดีโอ {2} วินาทีได้ไม่เกินจำนวนภาพสูงสุดที่ตั้งไว้ ({3} ภาพ) เพิ่มจำนวนได้ที่หน้าตั้งค่า",
     "Lowered from {0} to {1} a second, so that {2} s of video stay within the most photos set ({3}). You can raise it in the settings.",

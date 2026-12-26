@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 /** Frame sampling through a <video> element, for files WebCodecs cannot take (WebM, MKV). */
-import { ANALYSIS_WIDTH, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "./select";
+import { ANALYSIS_WIDTH, NOT_SCORED, keepSharp, laplacianVariance, planSampling, samplingOf, type Picked, type Sampling } from "./select";
 import type { ExtractRequest } from "./extract.worker";
 
-/** Each candidate costs a seek, so far fewer are tried than when decoding straight through. */
-const SEEK_CANDIDATES = 3;
+/** Each candidate costs a seek, so at most this many are tried. */
+const MOST_CANDIDATES = 3;
 
 function once(video: HTMLVideoElement, event: "loadedmetadata" | "seeked", what: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -55,14 +55,16 @@ export async function extractBySeeking(
       await seeked;
     };
 
-    const plan = planSampling(duration, req.fps, SEEK_CANDIDATES, req.maxFrames);
+    const candidates = Math.min(req.candidates, MOST_CANDIDATES);
+    const plan = planSampling(duration, req.fps, candidates, req.maxFrames);
     onSampling?.(samplingOf(duration, req.fps, plan.slots, plan.slots));
     const picked: Picked<Blob>[] = [];
     for (let slot = 0; slot < plan.slots; slot++) {
       signal?.throwIfAborted();
-      let best = { time: 0, score: -1 };
-      for (let c = 0; c < SEEK_CANDIDATES; c++) {
-        const time = Math.min(Math.max((slot + (c - 1) / SEEK_CANDIDATES) / plan.fps, 0), duration - 0.01);
+      const timeOf = (c: number) => Math.min(Math.max((slot + (c - (candidates - 1) / 2) / candidates) / plan.fps, 0), duration - 0.01);
+      let best = candidates > 1 ? { time: 0, score: -1 } : { time: timeOf(0), score: NOT_SCORED };
+      for (let c = 0; candidates > 1 && c < candidates; c++) {
+        const time = timeOf(c);
         await show(time);
         const { width, height } = analysis.canvas;
         analysis.drawImage(video, 0, 0, width, height);

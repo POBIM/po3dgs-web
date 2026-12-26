@@ -36,6 +36,7 @@ export function SettingsPage() {
   const profile = useStudio((s) => s.profile);
   const recommended = useStudio((s) => s.recommended);
   const settings = useStudio((s) => s.settings);
+  const pickSharp = useStudio((s) => s.pickSharp);
   const hasInput = useStudio((s) => s.staged !== null);
 
   return (
@@ -93,6 +94,13 @@ export function SettingsPage() {
             </label>
           ))}
         </div>
+        <div className="check-choices">
+          <label>
+            <input type="checkbox" checked={pickSharp} onChange={studio.togglePickSharp} />
+            {t("settings.pick_sharp")}
+          </label>
+        </div>
+        <p className="small muted">{t("settings.pick_sharp.hint")}</p>
       </div>
 
       <PanoramaViews />
@@ -175,7 +183,7 @@ function LeaveOut() {
     <div className="card leave-out">
       <h2 className="section-title">{t("leave_out.title")}</h2>
       <p className="small muted">{t("leave_out.hint", LEAVE_OUT_MB)}</p>
-      <div className="leave-out-choices">
+      <div className="check-choices">
         {LEAVE_OUT.map((target) => (
           <label key={target}>
             <input type="checkbox" checked={leaveOut[target] === true} onChange={() => studio.toggleLeaveOut(target)} />

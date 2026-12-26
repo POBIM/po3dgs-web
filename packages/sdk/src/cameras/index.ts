@@ -26,7 +26,10 @@ interface CaptureOptions {
    * smaller and fewer pictures. `GaussianTrainer` counts the free storage in.
    */
   roomBytes?: number;
-  /** Moments compared for sharpness per one that is taken (default 10). */
+  /**
+   * Moments compared for sharpness per one that is taken (default 1: none, moments are evenly spread).
+   * Comparing leaves blurred ones out, but takes several times longer.
+   */
   candidates?: number;
   /** JPEG quality 0..1 (default 0.95). */
   jpegQuality?: number;
@@ -123,7 +126,7 @@ function runWorker<T>(worker: Worker, request: PanoramaRequest | LensRequest, st
 const settings = (options: CaptureOptions & { fps?: number }, fps: number) => ({
   budget: { maxSize: options.maxDim ?? 1920, bytes: options.roomBytes ?? PHOTO_MEMORY },
   fps: Math.min(Math.max(options.fps ?? fps, 0.1), 30),
-  candidates: Math.min(Math.max(Math.round(options.candidates ?? 10), 1), 50),
+  candidates: Math.min(Math.max(Math.round(options.candidates ?? 1), 1), 50),
   jpegQuality: Math.min(Math.max(options.jpegQuality ?? 0.95, 0.5), 1),
 });
 
