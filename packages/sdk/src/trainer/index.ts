@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { prepareLenses, preparePanoramas, type LensOptions, type PanoramaOptions } from "../cameras";
+import { webGlCardName } from "../gpu-choice";
 import type { PipelineListener } from "../pipeline";
 import { DEVICE_PROFILES, unsupportedReason } from "../profile";
 import { PHOTO_MEMORY, pictureRoom } from "../resources/room";
@@ -25,8 +26,8 @@ export async function initWebGpu(): Promise<AdapterSummary> {
     );
   }
   // Without a graphics adapter the WASM start-up stops for good instead of failing, so ask first.
-  const gpu = navigator.gpu as { requestAdapter(): Promise<{ info?: { vendor: string; architecture: string } } | null> };
-  const found = await gpu.requestAdapter();
+  const gpu = navigator.gpu as { requestAdapter(options: { powerPreference: string }): Promise<{ info?: { vendor: string; architecture: string } } | null> };
+  const found = await gpu.requestAdapter({ powerPreference: "high-performance" });
   if (!found) {
     throw new Error(
       "This browser found no graphics card that it can use. Turn on hardware acceleration in the browser settings, or update the graphics driver."
@@ -36,8 +37,8 @@ export async function initWebGpu(): Promise<AdapterSummary> {
   const reason = unsupportedReason(adapter);
   if (reason) throw new Error(reason);
   if (adapter.name) return adapter;
-  // Browsers keep the name of the graphics card to themselves and tell its maker and family only.
-  const name = [found.info?.vendor, found.info?.architecture].filter(Boolean).join(" ");
+  // WebGPU keeps the name of the graphics card to itself and tells its maker and family only.
+  const name = webGlCardName(found.info?.vendor) ?? [found.info?.vendor, found.info?.architecture].filter(Boolean).join(" ");
   return { ...adapter, name: name && name[0].toUpperCase() + name.slice(1) };
 }
 

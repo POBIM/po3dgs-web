@@ -65,7 +65,7 @@ Training needs 10 storage buffers per shader, which Chrome and Edge offer on des
 - Node.js 20.9+ and npm
 - Python 3.9+, to convert the LoMa models (a 784 MB download, once); without it the app falls back to SIFT
 - Python 3.12+ or [uv](https://docs.astral.sh/uv/), to convert the EoMT model (about 1 GB of packages); without it the app cannot leave out people and sky
-- A WebGPU-enabled browser (Chrome 113+, Edge 113+, Safari 18+, Firefox Nightly)
+- A WebGPU-enabled browser (Chrome 113+, Edge 113+, Safari 18+, Firefox Nightly). On Windows laptops with two graphics chips, Chrome and Edge use the slower one until `chrome://flags/#force-high-performance-gpu` is enabled; no page can do that itself, so the studio notices and shows how
 
 ## Quick Start
 

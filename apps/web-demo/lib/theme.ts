@@ -32,6 +32,25 @@ export function savePrefs(prefs: StoredPrefs): void {
   }
 }
 
+const GPU_HELP_KEY = "po3dgs.web.gpu-help-hidden.v1";
+
+/** Whether the user has seen enough of how to choose the graphics card. */
+export function gpuHelpHidden(): boolean {
+  try {
+    return localStorage.getItem(GPU_HELP_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function keepGpuHelpHidden(): void {
+  try {
+    localStorage.setItem(GPU_HELP_KEY, "1");
+  } catch {
+    // As above.
+  }
+}
+
 let current: ThemeChoice = "system";
 
 /** Whether the page is dark now. */
