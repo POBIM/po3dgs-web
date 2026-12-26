@@ -3,6 +3,7 @@ import { useEffect, type ComponentType } from "react";
 import { studio, type PageId, type StudioState } from "../lib/session";
 import { nextTheme } from "../lib/theme";
 import { useStudio, useT } from "../lib/use-studio";
+import { GpuHelp } from "./gpu-help";
 import { ImportPage } from "./import-page";
 import { ProcessPage } from "./process/process-page";
 import { ProjectsPage } from "./projects/projects-page";
@@ -40,6 +41,7 @@ export default function Studio() {
           <Rail />
           <div className="central-wrap">
             <main className="central">
+              <GpuHelp />
               <Page />
             </main>
             <LogDrawer />

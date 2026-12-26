@@ -1,4 +1,4 @@
-import { DEVICE_PROFILES, viewCount, type DeviceProfileId, type MaskTargets, type ViewSettings } from "@po3dgs/web-sdk";
+import { DEVICE_PROFILES, gpuKind, viewCount, type DeviceProfileId, type MaskTargets, type ViewSettings } from "@po3dgs/web-sdk";
 import type { I18nKey, Lang } from "../lib/i18n";
 import { studio, type SettingsForm } from "../lib/session";
 import type { ThemeChoice } from "../lib/theme";
@@ -244,6 +244,7 @@ function GpuCard() {
   const error = useStudio((s) => s.gpuError);
   const recommended = useStudio((s) => s.recommended);
   const smokeRunning = useStudio((s) => s.smokeRunning);
+  const canSwitch = (adapter || error) && studio.gpuSwitch && gpuKind(adapter?.name ?? "") !== "discrete";
   return (
     <div className="card">
       <div className="card-title-row">
@@ -262,6 +263,11 @@ function GpuCard() {
         <dt>{t("settings.gpu_profile")}</dt>
         <dd>{adapter ? t(`quality.${recommended}`) : "—"}</dd>
       </dl>
+      {canSwitch && (
+        <button className="btn-subtle btn-sm gpu-help-open" type="button" onClick={studio.showGpuHelp}>
+          {t("gpu_help.open")}
+        </button>
+      )}
     </div>
   );
 }

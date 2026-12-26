@@ -10,6 +10,8 @@ import {
   convertSplats,
   createProjectStore,
   downloadBytes,
+  gpuKind,
+  gpuSwitch,
   initWebGpu,
   lensPair,
   mapOfSaved,
@@ -23,6 +25,7 @@ import {
   type AdapterSummary,
   type CameraKind,
   type DeviceProfileId,
+  type GpuSwitch,
   type MaskTargets,
   type PipelineEvent,
   type ProjectMeta,
@@ -36,7 +39,7 @@ import {
 } from "@po3dgs/web-sdk";
 import { jobLog } from "./job-log";
 import { translate, type I18nKey, type Lang } from "./i18n";
-import { applyTheme, isDark, loadPrefs, onSystemThemeChange, savePrefs, type ThemeChoice } from "./theme";
+import { applyTheme, gpuHelpHidden, isDark, keepGpuHelpHidden, loadPrefs, onSystemThemeChange, savePrefs, type ThemeChoice } from "./theme";
 
 export type PageId = "welcome" | "import" | "settings" | "process" | "result" | "report" | "projects";
 export type JobLifecycle =
@@ -98,6 +101,8 @@ export interface StudioState {
   dark: boolean;
   adapter: AdapterSummary | null;
   gpuError: string | null;
+  /** Telling how to make the browser use the fast graphics card. */
+  gpuHelp: boolean;
   smokeRunning: boolean;
   recommended: DeviceProfileId;
   profile: DeviceProfileId;
@@ -193,6 +198,7 @@ class StudioSession {
     dark: false,
     adapter: null,
     gpuError: null,
+    gpuHelp: false,
     smokeRunning: false,
     recommended: "balanced",
     profile: "balanced",
@@ -279,11 +285,32 @@ class StudioSession {
       const { id, label } = recommendDeviceProfile(adapter);
       this.set({ adapter, gpuError: null, recommended: id, profile: id, settings: settingsOf(id, this.state.staged?.camera) });
       this.log(`Initialized WebGPU (${adapter.name}, ${adapter.backend}). Auto-selected "${label}" profile.`);
+      const kind = gpuKind(adapter.name);
+      if (this.gpuSwitch && (kind === "integrated" || kind === "software") && !gpuHelpHidden()) this.set({ gpuHelp: true });
     } catch (err) {
-      this.set({ gpuError: err instanceof Error ? err.message : String(err) });
+      this.set({ gpuError: err instanceof Error ? err.message : String(err), gpuHelp: this.gpuSwitch !== null && !gpuHelpHidden() });
       this.log(`WebGPU init failed: ${String(err)}`);
     }
   }
+
+  /** Null where the browser uses the fast graphics card when asked. */
+  get gpuSwitch(): GpuSwitch | null {
+    return typeof navigator === "undefined" ? null : gpuSwitch(navigator.userAgent);
+  }
+
+  showGpuHelp = (): void => this.set({ gpuHelp: true });
+
+  hideGpuHelp = (): void => {
+    keepGpuHelpHidden();
+    this.set({ gpuHelp: false });
+  };
+
+  copyGpuFlag = async (): Promise<void> => {
+    const flag = this.gpuSwitch?.flag;
+    if (!flag) return;
+    const copied = await navigator.clipboard.writeText(flag).then(() => true, () => false);
+    this.toast(this.t(copied ? "gpu_help.copied" : "gpu_help.not_copied"));
+  };
 
   navigate = (page: PageId): void => {
     this.set({ page });

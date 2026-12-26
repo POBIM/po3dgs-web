@@ -3,6 +3,7 @@ export * from "./types";
 export * from "./video";
 export * from "./cameras";
 export * from "./profile";
+export { gpuKind, gpuSwitch, type GpuKind, type GpuSwitch } from "./gpu-choice";
 export * from "./pipeline";
 export * from "./formats";
 export * from "./projects";

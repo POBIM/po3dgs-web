@@ -1065,6 +1065,38 @@ a.btn-subtle {
   gap: 12px;
 }
 
+.gpu-help {
+  max-width: 1160px;
+  margin: 0 auto 14px;
+  border-color: var(--accent);
+}
+
+.gpu-help ol {
+  margin: 10px 0;
+  padding-left: 22px;
+  line-height: 1.7;
+}
+
+.gpu-help code {
+  user-select: all;
+  overflow-wrap: anywhere;
+}
+
+.gpu-help-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.gpu-help-actions a {
+  text-decoration: none;
+}
+
+.gpu-help-open {
+  margin-top: 12px;
+}
+
 .setting-row {
   display: flex;
   align-items: center;

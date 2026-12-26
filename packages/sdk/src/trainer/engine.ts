@@ -63,7 +63,7 @@ export class TrainerEngine {
   /** Load the WASM module. False when this thread finds no GPU. */
   async load(): Promise<boolean> {
     await initSplatWasm();
-    return Boolean(await navigator.gpu?.requestAdapter().catch(() => null));
+    return Boolean(await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" }).catch(() => null));
   }
 
   async adapter(): Promise<AdapterSummary> {

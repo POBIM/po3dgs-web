@@ -27,6 +27,36 @@ const STRINGS = {
   "lang.toggle": ["English", "ภาษาไทย"],
   "gpu.initializing": ["WebGPU: กำลังเริ่มต้น…", "WebGPU: Initializing…"],
   "gpu.unavailable": ["ไม่รองรับ WebGPU", "WebGPU unavailable"],
+  "gpu_help.title": ["เลือกการ์ดจอที่เบราว์เซอร์ใช้ (ตอนนี้ {0})", "Choose the graphics card the browser uses (now {0})"],
+  "gpu_help.title_slow": ["เบราว์เซอร์กำลังใช้ {0} ไม่ใช่การ์ดจอแยก", "The browser uses {0}, not a separate graphics card"],
+  "gpu_help.title_none": ["เบราว์เซอร์ยังไม่ยอมใช้การ์ดจอของเครื่องนี้", "The browser does not use this computer's graphics card"],
+  "gpu_help.why": [
+    "ถ้าเครื่องนี้มีการ์ดจอแยก เช่น NVIDIA หรือ AMD ให้เปิดใช้ตามนี้ครั้งเดียว แล้วจะใช้การ์ดนั้นตลอด บน Windows เบราว์เซอร์ไม่อนุญาตให้หน้าเว็บเปลี่ยนให้เอง",
+    "If this computer has a separate graphics card, such as NVIDIA or AMD, turn it on once like this and it stays on. On Windows, browsers do not let a page do it for you.",
+  ],
+  "gpu_help.copy_step": ["คัดลอกที่อยู่นี้ไปวางในแท็บใหม่ แล้วกด Enter:", "Copy this address into a new tab and press Enter:"],
+  "gpu_help.enable_step": [
+    "ที่ Force High Performance GPU เลือก Enabled",
+    "Set Force High Performance GPU to Enabled",
+  ],
+  "gpu_help.relaunch_step": [
+    "กด Relaunch ที่มุมล่าง เบราว์เซอร์จะเปิดใหม่ งานที่ทำค้างอยู่ในแท็บอื่นควรบันทึกก่อน",
+    "Press Relaunch at the bottom. The browser starts again, so save what is open in other tabs first",
+  ],
+  "gpu_help.windows_or": [
+    "หรือตั้งที่ Windows: การตั้งค่า › ระบบ › จอแสดงผล › กราฟิก เลือกเบราว์เซอร์นี้ ตั้งเป็นประสิทธิภาพสูง แล้วปิดเปิดเบราว์เซอร์ใหม่",
+    "Or in Windows: Settings › System › Display › Graphics, choose this browser, set it to High performance and restart the browser.",
+  ],
+  "gpu_help.windows": [
+    "ตั้งที่ Windows: การตั้งค่า › ระบบ › จอแสดงผล › กราฟิก เลือกเบราว์เซอร์นี้ ตั้งเป็นประสิทธิภาพสูง แล้วปิดเปิดเบราว์เซอร์ใหม่",
+    "In Windows: Settings › System › Display › Graphics, choose this browser, set it to High performance and restart the browser.",
+  ],
+  "gpu_help.copy": ["คัดลอกที่อยู่", "Copy the address"],
+  "gpu_help.copied": ["คัดลอกแล้ว เปิดแท็บใหม่ วาง แล้วกด Enter", "Copied. Open a new tab, paste it and press Enter"],
+  "gpu_help.not_copied": ["คัดลอกไม่ได้ เลือกข้อความที่อยู่แล้วคัดลอกเอง", "Could not copy. Select the address and copy it yourself"],
+  "gpu_help.open_windows": ["เปิดการตั้งค่า Windows", "Open Windows settings"],
+  "gpu_help.hide": ["ไม่ต้องแสดงอีก", "Do not show again"],
+  "gpu_help.open": ["ใช้การ์ดจอแยก…", "Use a separate graphics card…"],
   "gpu.smoke": ["ทดสอบ GPU", "Smoke Test"],
   "gpu.smoke.running": ["กำลังทดสอบ…", "Testing…"],
 
