@@ -7,8 +7,9 @@ import { test } from "node:test";
 const { featuresOutsideMask, maskToPixels, pixelsToMask, resizeMask } = await import("../src/masks/apply.ts");
 const { buildMask, chooseObjects, sampleMap, takeOut } = await import("../src/masks/clean.ts");
 const { eomt } = await import("../src/masks/models.ts");
-const { dilateDisc, fillHoles, guidedFilter, keepLargeAreas, shrink } = await import("../src/masks/pixels.ts");
+const { dilateDisc, fillHoles, guidedFilter, keepLargeAreas, shrinkToPlanes, toBytes } = await import("../src/masks/pixels.ts");
 const { MASK_IGNORE, MASK_KEEP, MASK_SKY } = await import("../src/masks/types.ts");
+const { makeMasks } = await import("../src/masks/index.ts");
 
 type Area = [number, number, number, number];
 
@@ -27,8 +28,9 @@ const count = (data: ArrayLike<number>, value: number) => Array.from(data).filte
 
 test("shrinking averages all pixels it covers", () => {
   const photo = grey(8, 4, (x) => (x % 2 === 0 ? 0 : 200));
-  assert.deepEqual([...shrink(photo, 2, 1)], Array(6).fill(100));
-  assert.deepEqual([...shrink(photo, 8, 1)], [0, 200, 0, 200, 0, 200, 0, 200].flatMap((v) => [v, v, v]));
+  const rows = (width: number, side: number) => [...toBytes(shrinkToPlanes(photo, width, 1), side)];
+  assert.deepEqual(rows(2, 2), [...Array(6).fill(100), ...Array(6).fill(0)]); // black below
+  assert.deepEqual(rows(8, 8).slice(0, 24), [0, 200, 0, 200, 0, 200, 0, 200].flatMap((v) => [v, v, v]));
 });
 
 test("the guided filter moves a coarse edge onto the edge in the photo", () => {
@@ -72,6 +74,127 @@ test("growing a mask draws a disc", () => {
   for (let y = 0; y < 11; y++) {
     for (let x = 0; x < 11; x++) assert.equal(mask[y * 11 + x] > 0, (x - 5) ** 2 + (y - 5) ** 2 <= 9, `${x},${y}`);
   }
+});
+
+/** Numbers in 0..1, the same in every run. */
+function randoms(seed: number): () => number {
+  return () => ((seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) >>> 8) / 2 ** 24;
+}
+
+test("areas, holes and growth agree with looking at every pixel", () => {
+  const random = randoms(7);
+  for (let round = 0; round < 60; round++) {
+    const [w, h] = [1 + Math.floor(random() * 40), 1 + Math.floor(random() * 30)];
+    const share = random();
+    const start = Uint8Array.from({ length: w * h }, () => (random() < share ? 255 : 0));
+    /** The pixels of `value` that hang together, area by area. */
+    const areas = (value: number, corners: boolean) => {
+      const seen = new Set<number>();
+      return Array.from(start.keys()).filter((i) => start[i] === value).flatMap((first) => {
+        if (seen.has(first)) return [];
+        const area = [first];
+        seen.add(first);
+        for (const i of area) {
+          for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], ...(corners ? [[1, 1], [1, -1], [-1, 1], [-1, -1]] : [])]) {
+            const [x, y] = [(i % w) + dx, Math.floor(i / w) + dy];
+            if (x < 0 || y < 0 || x >= w || y >= h || start[y * w + x] !== value || seen.has(y * w + x)) continue;
+            seen.add(y * w + x);
+            area.push(y * w + x);
+          }
+        }
+        return [area];
+      });
+    };
+    const limit = 1 + Math.floor(random() * 12);
+    const kept = start.slice();
+    keepLargeAreas(kept, w, h, limit);
+    const large = new Set(areas(255, true).filter((area) => area.length >= limit).flat());
+    assert.deepEqual(kept, start.map((_, i) => (large.has(i) ? 255 : 0)));
+
+    const filled = start.slice();
+    fillHoles(filled, w, h, limit);
+    const atEdge = (i: number) => i % w === 0 || i % w === w - 1 || i < w || i >= w * (h - 1);
+    const holes = new Set(areas(0, false).filter((area) => area.length <= limit && !area.some(atEdge)).flat());
+    assert.deepEqual(filled, start.map((v, i) => (holes.has(i) ? 255 : v)));
+
+    const radius = 1 + Math.floor(random() * 4);
+    const grown = start.slice();
+    dilateDisc(grown, w, h, radius);
+    const near = (i: number) => start.some((v, k) => v > 0 && ((k % w) - (i % w)) ** 2 + (Math.floor(k / w) - Math.floor(i / w)) ** 2 <= radius ** 2);
+    assert.deepEqual(grown, start.map((_, i) => (near(i) ? 255 : 0)));
+  }
+});
+
+test("a photo that was made smaller before gives the same sky", () => {
+  const random = randoms(3);
+  const photo = grey(900, 600, (x, y) => (y < 200 + 40 * Math.sin(x / 50) ? 180 : 60) + random() * 30);
+  const sky = map(all, 160, 107, (_, y) => (y < 38 ? 0.95 : 0.05));
+  const found = { objects: [], sky };
+  const alone = buildMask(photo, found);
+  assert.ok(alone.sky > 0.2 && alone.sky < 0.5, `${alone.sky}`);
+  assert.deepEqual(buildMask(photo, found, shrinkToPlanes(photo, 640, 427)), alone);
+});
+
+/** Stands in for the workers of `makeMasks`: photo `n` is `n` bytes long, and so is its mask. */
+class FakeWorker {
+  static answer: (request: { size: number; finish: boolean }) => unknown;
+  static busy = 0;
+  static most = 0;
+  static alive = new Set<FakeWorker>();
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  onerror: ((event: { message: string }) => void) | null = null;
+  readonly network: boolean;
+  constructor(url: URL) {
+    this.network = url.pathname.endsWith("mask.worker.ts");
+    FakeWorker.alive.add(this);
+  }
+  terminate() {
+    FakeWorker.alive.delete(this);
+  }
+  async postMessage(data: any) {
+    const reply = (data: unknown) => this.onmessage?.({ data });
+    if (data.start) return setTimeout(() => reply({ type: "ready" }));
+    if (data.look) return setTimeout(() => reply({ type: "found", id: data.look.id, found: data.look.input.planes.length, networkMs: 1 }), 2);
+    FakeWorker.most = Math.max(FakeWorker.most, ++FakeWorker.busy);
+    // Small photos take longest, so that they end in another order than they began.
+    const size = data.file?.size ?? data.found;
+    await new Promise((resolve) => setTimeout(resolve, 12 - size));
+    FakeWorker.busy--;
+    const answer = FakeWorker.answer({ size, finish: "open" in data });
+    if (answer === "crash") return this.onerror?.({ message: "" });
+    if (answer) return reply(answer);
+    const planes = [new Uint8Array(1), new Uint8Array(1), new Uint8Array(1)];
+    reply("open" in data ? { masked: { width: size } } : { open: { photo: { data: planes[0] }, small: { colors: planes } }, input: { planes: new Uint16Array(size) } });
+  }
+}
+
+test("several workers share the photos, and the masks come in the order of the photos", async (t) => {
+  const before = globalThis.Worker;
+  t.after(() => (globalThis.Worker = before));
+  globalThis.Worker = FakeWorker as unknown as typeof Worker;
+  const photos = Array.from({ length: 10 }, (_, i) => new Blob(["x".repeat(i + 1)]));
+  const options = { modelUrl: "https://models.test/", targets: { people: true } };
+
+  FakeWorker.answer = () => null;
+  const seen: number[] = [];
+  const masks = await makeMasks(photos, { ...options, onPhoto: (index, { width }) => seen.push(index) && assert.equal(width, index + 1) });
+  assert.deepEqual(masks.map((m) => m.width), photos.map((p) => p.size));
+  assert.deepEqual(seen.toSorted((a, b) => a - b), [...photos.keys()]);
+  if (navigator.hardwareConcurrency > 2) assert.ok(FakeWorker.most > 1);
+  assert.equal(FakeWorker.alive.size, 0);
+
+  FakeWorker.answer = ({ size, finish }) => (size === 4 && finish ? { error: new Error("photo 4") } : null);
+  await assert.rejects(makeMasks(photos, options), /photo 4/);
+  assert.equal(FakeWorker.alive.size, 0);
+
+  const stop = new AbortController();
+  FakeWorker.answer = ({ size }) => (size === 3 ? stop.abort(new Error("stopped")) : null);
+  await assert.rejects(makeMasks(photos, { ...options, signal: stop.signal }), /stopped/);
+  assert.equal(FakeWorker.alive.size, 0);
+
+  // Without its worker the photo is done here, which Node cannot; it has to say so and not hang.
+  FakeWorker.answer = ({ size }) => (size === 2 ? "crash" : null);
+  await assert.rejects(makeMasks(photos, options), /createImageBitmap/);
 });
 
 test("what a person carries goes with them, a suitcase on its own stays", () => {
