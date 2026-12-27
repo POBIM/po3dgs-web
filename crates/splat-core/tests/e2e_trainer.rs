@@ -1,9 +1,16 @@
+/// The GPU, which a process can only set up once.
+#[cfg(not(target_family = "wasm"))]
+fn gpu() -> burn::tensor::Device {
+    static GPU: std::sync::OnceLock<burn::tensor::Device> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| futures_lite::future::block_on(splat_core::initialize()).expect("GPU init").device).clone()
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn end_to_end_smoke_synthetic_train_and_ply_export() {
     futures_lite::future::block_on(async {
-        let ctx = splat_core::initialize().await.expect("GPU init");
-        splat_core::smoke(&ctx.device)
+        let device = gpu();
+        splat_core::smoke(&device)
             .await
             .expect("Forward+backward smoke test failed");
 
@@ -14,7 +21,7 @@ fn end_to_end_smoke_synthetic_train_and_ply_export() {
             ..Default::default()
         };
         let mut trainer = splat_core::WebTrainerCore::create_synthetic(
-            ctx.device.clone(),
+            device,
             6,
             64,
             64,
@@ -57,7 +64,6 @@ fn end_to_end_smoke_synthetic_train_and_ply_export() {
 #[test]
 fn coarse_to_fine_takes_photos_of_any_size() {
     futures_lite::future::block_on(async {
-        let ctx = splat_core::initialize().await.expect("GPU init");
         let cfg = splat_core::TrainConfig {
             total_steps: 20,
             max_splats: 5_000,
@@ -65,7 +71,7 @@ fn coarse_to_fine_takes_photos_of_any_size() {
             resolution_schedule: "4:0.3,2:0.6".into(),
             ..Default::default()
         };
-        let mut trainer = splat_core::WebTrainerCore::create_synthetic(ctx.device, 4, 67, 50, cfg)
+        let mut trainer = splat_core::WebTrainerCore::create_synthetic(gpu(), 4, 67, 50, cfg)
             .await
             .expect("Synthetic scene creation failed");
         for step in 1..=20 {

@@ -135,9 +135,10 @@ mod tests {
     #[test]
     fn sides_that_do_not_divide_keep_the_picture_in_place() {
         for (w, h, factor) in [(67usize, 45usize, 4u32), (66, 47, 4), (65, 43, 2), (64, 48, 4), (5, 3, 4)] {
-            let ramp = |x: f32, y: f32| [x * 3., y * 5., 200. - x - y];
+            // Whole numbers in the middle of the source's pixels.
+            let ramp = |x: f32, y: f32| [(x - 0.5) * 3., (y - 0.5) * 5., 201. - x - y];
             let pixels = (0..w * h).map(|i| {
-                let [r, g, b] = ramp((i % w) as f32 + 0.5, (i / w) as f32 + 0.5).map(|v| v.round() as u8);
+                let [r, g, b] = ramp((i % w) as f32 + 0.5, (i / w) as f32 + 0.5).map(|v| v as u8);
                 i32::from_le_bytes([r, g, b, 255])
             });
             let view = View::new("v".into(), Default::default(), w as u32, h as u32, pixels.collect(), false).unwrap();
@@ -148,7 +149,8 @@ mod tests {
             for (i, p) in small.packed.as_slice::<i32>().unwrap().iter().enumerate() {
                 let want = ramp(((i % nw) as f32 + 0.5) * w as f32 / nw as f32, ((i / nw) as f32 + 0.5) * h as f32 / nh as f32);
                 for (got, want) in p.to_le_bytes().into_iter().zip(want) {
-                    assert!((f32::from(got) - want).abs() <= 1.01, "{w}x{h}/{factor} at {i}: {got} for {want}");
+                    // Rounding, and a little because a pixel of the source has one colour, not a ramp's.
+                    assert!((f32::from(got) - want).abs() <= 0.6, "{w}x{h}/{factor} at {i}: {got} for {want}");
                 }
             }
         }
