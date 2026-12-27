@@ -5,13 +5,16 @@ import type { PipelineEvent } from "../pipeline";
 import { PipelineReporter } from "./events";
 import { loadMapper } from "./mapper";
 import { PANORAMA_MIN_SCORE, reconstruct, type MappingOptions, type Report, type SfmOutput, type SfmPhoto } from "./reconstruct";
-import { SiftFrontend } from "./sift";
+import { SiftFrontend, mapperSift } from "./sift";
+import { loadBloodSift } from "./sift-blood";
 
 /** What is known before the photos have their masks. */
 export interface SfmSetup {
   mapping: MappingOptions;
   /** Folder with the LoMa models; without it SIFT is used. */
   lomaModelUrl?: string;
+  /** The SIFT module written in Blood; without it the mapper's own SIFT is used. */
+  bloodSiftUrl?: string;
   /** Features per photo for the points added at the end; 0 leaves those out. */
   denseFeatures: number;
   /** Whether somebody listens to the events. */
@@ -38,7 +41,7 @@ const MAPPER_FEATURES = 2048;
 const report: Report = (stage, progress) => post({ type: "progress", stage, progress });
 
 /** The mapper and its networks; `problem` tells why LoMa cannot be used. */
-async function prepare({ mapping, lomaModelUrl, denseFeatures, events, alarm }: SfmSetup) {
+async function prepare({ mapping, lomaModelUrl, bloodSiftUrl, denseFeatures, events, alarm }: SfmSetup) {
   const pomap = loadMapper(alarm);
   let problem = "";
   const frontend = !lomaModelUrl
@@ -56,11 +59,11 @@ async function prepare({ mapping, lomaModelUrl, denseFeatures, events, alarm }: 
         return null;
       });
   await pomap;
-  return { mapping, frontend, problem };
+  return { mapping, frontend, problem, bloodSiftUrl };
 }
 
 async function run(photos: SfmPhoto[], ready: ReturnType<typeof prepare>, events?: PipelineReporter): Promise<SfmOutput> {
-  const { mapping, frontend, ...loaded } = await ready;
+  const { mapping, frontend, bloodSiftUrl, ...loaded } = await ready;
   let { problem } = loaded;
   if (frontend) {
     try {
@@ -71,7 +74,10 @@ async function run(photos: SfmPhoto[], ready: ReturnType<typeof prepare>, events
       problem = err.message;
     }
   }
-  const output = await reconstruct(photos, new SiftFrontend(), mapping, report, events);
+  let siftProblem = "";
+  const sift = bloodSiftUrl ? await loadBloodSift(bloodSiftUrl, mapperSift, (reason) => (siftProblem = reason)) : mapperSift;
+  const output = await reconstruct(photos, new SiftFrontend(sift), mapping, report, events);
+  if (siftProblem) output.stats.warnings.unshift(`The SIFT module written in Blood did not run (${siftProblem}), so the built-in SIFT was used.`);
   if (problem) output.stats.warnings.unshift(`The LoMa matcher did not run (${problem}), so the weaker SIFT was used.`);
   return output;
 }

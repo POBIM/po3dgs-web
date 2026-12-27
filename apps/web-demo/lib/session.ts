@@ -170,6 +170,12 @@ function settingsOf(id: DeviceProfileId, camera?: CameraKind): SettingsForm {
 /** A scene's name as a file name, without its own extension. */
 const fileName = (scene: string) => scene.replace(/\.\w{2,4}$/, "").replace(/[\\/:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "") || "model";
 
+/** What finds the features: LoMa, or in a build with NEXT_PUBLIC_SIFT=blood the experiment of blood/README.md. */
+const matcher = () =>
+  process.env.NEXT_PUBLIC_SIFT === "blood"
+    ? { bloodSiftUrl: new URL("blood/sift.wasm", document.baseURI).href }
+    : { lomaModelUrl: new URL("models/loma/", document.baseURI).href };
+
 const isAbort = (err: unknown) => err instanceof DOMException && err.name === "AbortError";
 
 const colmapOf = ({ camerasBin, imagesBin, points3dBin }: ColmapFiles): ColmapFiles => ({ camerasBin, imagesBin, points3dBin });
@@ -545,7 +551,7 @@ class StudioSession {
           if (!signal.aborted) this.sampled(sampling);
         },
         sfm: {
-          lomaModelUrl: new URL("models/loma/", document.baseURI).href,
+          ...matcher(),
           denseFeatures: DEVICE_PROFILES[this.state.profile].denseFeatures,
           // The masks of a stitched panorama would have to reach its flat views too, which is not done yet.
           masks: camera === "equirect" ? undefined : { modelUrl: new URL("models/eomt/", document.baseURI).href, targets: leaveOut },

@@ -31,6 +31,7 @@ po3dgs-web/
 │                       #   3D viewer, file formats, projects
 ├── apps/
 │   └── web-demo/       # The studio: a Next.js app exported as static files, with no server
+├── blood/              # Experiment: the SIFT fallback in the Blood language, off by default
 ├── scripts/            # Build steps: WASM packages, AI models and licence texts
 ├── tools/              # Benchmarks and the converters of the AI models
 └── docs/
@@ -85,6 +86,8 @@ Open http://localhost:3000 in a WebGPU browser:
 4. **Instant demo**: **Synthetic Demo** trains a small scene with zero files.
 
 `npm run build` writes the static site to `apps/web-demo/out`. Set `BASE_PATH=/folder` when it is not served from the root of its domain.
+
+[`blood/`](blood/README.md) holds an experiment: the SIFT fallback written in [Blood](https://github.com/anomalyco/blood), a new language, as a separate build of the app. The normal build neither needs nor contains it.
 
 ## TypeScript SDK Usage
 
