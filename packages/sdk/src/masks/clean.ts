@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from the PO3DGS desktop app (PO3DGS/src/engine/masks/{yolo,sky,combined}.rs).
 /** From what the network saw to the mask of a photo, with the sizes and limits of the desktop app. */
-import { close3, dilateDisc, fillHoles, guidedFilter, keepLargeAreas, type Box } from "./pixels";
+import { close3, dilateDisc, fillHoles, guidedFilter, keepLargeAreas, runsOf, type Box, type Planes } from "./pixels";
 import { KEEP_THRESHOLD, MASK_IGNORE, MASK_KEEP, MASK_SKY, type Findings, type FoundObject, type PhotoMask, type Probability, type RgbaImage } from "./types";
 
 /** Long side of the grid on which gaps in the sky are closed: what the desktop's network returns. */
 const SKY_GRID = 320;
+/** Long side at which the edge of the sky is looked for. */
+const SKY_WORK_SIZE = 640;
 /** Parts of the sky smaller than this share of the photo are lamps, screens or glare. */
 const MIN_SKY_AREA = 0.0003;
 /** A mask that leaves less than this share of the photo is wrong, and of no use if it were right. */
@@ -57,7 +59,6 @@ export function paintObjects(photo: RgbaImage, objects: readonly FoundObject[]):
   const long = Math.max(width, height);
   const pad = clamp(Math.round(long * 0.008), 8, 24);
   const mask = new Uint8Array(width * height);
-  let any = false;
   for (const { shape } of objects) {
     const x0 = clamp(Math.floor(shape.area[0] * width), 0, width);
     const y0 = clamp(Math.floor(shape.area[1] * height), 0, height);
@@ -66,36 +67,32 @@ export function paintObjects(photo: RgbaImage, objects: readonly FoundObject[]):
     if (x1 <= x0 + 4 || y1 <= y0 + 4) continue;
     const box: Box = { x0: Math.max(x0 - pad, 0), y0: Math.max(y0 - pad, 0), x1: Math.min(x1 + pad, width), y1: Math.min(y1 + pad, height) };
     const area = [box.x0 / width, box.y0 / height, box.x1 / width, box.y1 / height];
-    const refined = guidedFilter(photo, box, (w, h) => sampleMap(shape, area, w, h), { radius: 6, eps: 3e-3, workSize: 320 });
-    for (let y = box.y0, i = 0; y < box.y1; y++) {
-      for (let x = box.x0, o = y * width + box.x0; x < box.x1; x++, o++, i++) {
-        if (refined[i] <= 0.5) continue;
-        mask[o] = 255;
-        any = true;
-      }
-    }
+    guidedFilter(photo, box, (w, h) => sampleMap(shape, area, w, h), { radius: 6, eps: 3e-3, workSize: 320 }, mask);
   }
-  if (!any) return null;
+  if (!mask.includes(255)) return null;
   fillHoles(mask, width, height, clamp(Math.round(width * height * 0.0023), 64, 20_000));
   dilateDisc(mask, width, height, clamp(Math.round(long / 640), 2, 5));
   return mask;
 }
 
-/** The pixels of the sky, its edge moved onto leaves and roofs in the photo. */
-export function paintSky(photo: RgbaImage, map: Probability): Uint8Array {
+/**
+ * The pixels of the sky, its edge moved onto leaves and roofs in the photo. `small` is the photo with
+ * a long side of `SKY_WORK_SIZE`, where the caller has that already.
+ */
+export function paintSky(photo: RgbaImage, map: Probability, small?: Planes): Uint8Array {
   const { width, height } = photo;
   const long = Math.max(width, height);
   const [gw, gh] = [width, height].map((side) => Math.max(1, Math.round((side * SKY_GRID) / long)));
   const closed = close3(sampleMap(map, [0, 0, 1, 1], gw, gh), gw, gh);
   const grid: Probability = { area: [0, 0, 1, 1], width: gw, height: gh, data: closed };
-  const refined = guidedFilter(
+  const sky = guidedFilter(
     photo,
     { x0: 0, y0: 0, x1: width, y1: height },
     (w, h) => sampleMap(grid, [0, 0, 1, 1], w, h),
-    { radius: 10, eps: 2e-4, workSize: 640 }
+    { radius: 10, eps: 2e-4, workSize: SKY_WORK_SIZE },
+    undefined,
+    small
   );
-  const sky = new Uint8Array(width * height);
-  for (let i = 0; i < sky.length; i++) sky[i] = refined[i] > 0.5 ? 255 : 0;
   keepLargeAreas(sky, width, height, MIN_SKY_AREA * width * height);
   dilateDisc(sky, width, height, clamp(Math.round(long / 1280), 1, 2));
   return sky;
@@ -106,24 +103,23 @@ export function paintSky(photo: RgbaImage, map: Probability): Uint8Array {
  * When hardly anything would be left to keep, the mask stays as it is and the result is 0.
  */
 export function takeOut(mask: PhotoMask, marked: Uint8Array, value: typeof MASK_SKY | typeof MASK_IGNORE): number {
+  const { width, height, data } = mask;
+  const { from, to } = runsOf(marked, width, height, 255);
   let kept = 0;
+  for (let i = 0; i < data.length; i++) if (data[i] >= KEEP_THRESHOLD) kept++;
   let hit = 0;
-  for (let i = 0; i < marked.length; i++) {
-    if (mask.data[i] < KEEP_THRESHOLD) continue;
-    kept++;
-    if (marked[i]) hit++;
-  }
+  for (let k = 0; k < from.length; k++) for (let i = from[k]; i < to[k]; i++) if (data[i] >= KEEP_THRESHOLD) hit++;
   if (kept - hit < kept * MIN_KEPT) return 0;
-  for (let i = 0; i < marked.length; i++) if (marked[i] && mask.data[i] >= KEEP_THRESHOLD) mask.data[i] = value;
+  for (let k = 0; k < from.length; k++) for (let i = from[k]; i < to[k]; i++) if (data[i] >= KEEP_THRESHOLD) data[i] = value;
   return hit;
 }
 
 /** The mask of a photo. Objects come first: sky behind a person stays "ignore", as on the desktop. */
-export function buildMask(photo: RgbaImage, found: Findings): { mask: PhotoMask; removed: number; sky: number } {
+export function buildMask(photo: RgbaImage, found: Findings, small?: Planes): { mask: PhotoMask; removed: number; sky: number } {
   const { width, height } = photo;
   const mask: PhotoMask = { width, height, data: new Uint8Array(width * height).fill(MASK_KEEP) };
   const objects = found.objects.length > 0 ? paintObjects(photo, found.objects) : null;
   const removed = objects ? takeOut(mask, objects, MASK_IGNORE) : 0;
-  const sky = found.sky ? takeOut(mask, paintSky(photo, found.sky), MASK_SKY) : 0;
+  const sky = found.sky ? takeOut(mask, paintSky(photo, found.sky, small), MASK_SKY) : 0;
   return { mask, removed: removed / mask.data.length, sky: sky / mask.data.length };
 }

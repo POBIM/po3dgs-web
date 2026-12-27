@@ -1,9 +1,16 @@
+/// The GPU, which a process can only set up once.
+#[cfg(not(target_family = "wasm"))]
+fn gpu() -> burn::tensor::Device {
+    static GPU: std::sync::OnceLock<burn::tensor::Device> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| futures_lite::future::block_on(splat_core::initialize()).expect("GPU init").device).clone()
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn end_to_end_smoke_synthetic_train_and_ply_export() {
     futures_lite::future::block_on(async {
-        let ctx = splat_core::initialize().await.expect("GPU init");
-        splat_core::smoke(&ctx.device)
+        let device = gpu();
+        splat_core::smoke(&device)
             .await
             .expect("Forward+backward smoke test failed");
 
@@ -14,7 +21,7 @@ fn end_to_end_smoke_synthetic_train_and_ply_export() {
             ..Default::default()
         };
         let mut trainer = splat_core::WebTrainerCore::create_synthetic(
-            ctx.device.clone(),
+            device,
             6,
             64,
             64,
@@ -49,5 +56,29 @@ fn end_to_end_smoke_synthetic_train_and_ply_export() {
         let ply = trainer.export_ply().await.expect("export ply");
         assert!(ply.starts_with(b"ply\nformat binary_little_endian 1.0\n"));
         assert!(ply.len() > 1000);
+    });
+}
+
+/// Photos whose sides do not divide by the factors start coarse as well.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn coarse_to_fine_takes_photos_of_any_size() {
+    futures_lite::future::block_on(async {
+        let cfg = splat_core::TrainConfig {
+            total_steps: 20,
+            max_splats: 5_000,
+            loss_every: 1,
+            resolution_schedule: "4:0.3,2:0.6".into(),
+            ..Default::default()
+        };
+        let mut trainer = splat_core::WebTrainerCore::create_synthetic(gpu(), 4, 67, 50, cfg)
+            .await
+            .expect("Synthetic scene creation failed");
+        for step in 1..=20 {
+            let stats = trainer.step().await.expect("train step");
+            assert_eq!(stats.step, step);
+            assert!(stats.loss.is_finite() && stats.loss > 0.0, "step {step}: {}", stats.loss);
+        }
+        assert_eq!(trainer.render_view_rgba(0).await.expect("render").len(), 67 * 50 * 4);
     });
 }

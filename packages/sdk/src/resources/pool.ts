@@ -23,8 +23,11 @@ export class WorkerPool<Request, Answer> {
     this.idle.push(...this.all);
   }
 
-  /** Null when a worker did not start or crashed; from then on the caller has to do the work. */
-  async ask(request: Request): Promise<Answer | null> {
+  /**
+   * Null when a worker did not start or crashed; from then on the caller has to do the work.
+   * `transfer` goes to the worker, and with it when it crashes.
+   */
+  async ask(request: Request, transfer: Transferable[] = []): Promise<Answer | null> {
     const worker = this.broken ? null : this.idle.pop() ?? (await new Promise<Worker | null>((resolve) => this.waiting.push(resolve)));
     if (!worker) return null;
     return new Promise((resolve) => {
@@ -39,7 +42,7 @@ export class WorkerPool<Request, Answer> {
         for (const next of this.waiting.splice(0)) next(null);
         resolve(null);
       };
-      worker.postMessage(request);
+      worker.postMessage(request, transfer);
     });
   }
 

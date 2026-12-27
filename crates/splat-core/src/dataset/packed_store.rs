@@ -30,7 +30,7 @@ impl DiskImage {
 
 /// Takes the decoded photos: the first ones stay in memory, the rest go to the file. Without a file
 /// all stay in memory.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PhotoStore {
     file: Option<Arc<dyn PhotoFile>>,
     /// Bytes that may still stay in memory.
@@ -41,6 +41,12 @@ pub struct PhotoStore {
 impl PhotoStore {
     pub fn new(file: Arc<dyn PhotoFile>, memory: u64) -> Self {
         Self { file: Some(file), memory, written: 0 }
+    }
+
+    /// A store for what is worked out later: behind the photos in their file. `None` when there is none.
+    pub(crate) fn behind<'a>(views: impl Iterator<Item = &'a View>) -> Option<Self> {
+        let last = views.filter_map(|v| v.disk.as_ref().map(|d| (d, d.at + 4 * u64::from(v.width) * u64::from(v.height)))).max_by_key(|(_, end)| *end);
+        last.map(|(disk, written)| Self { file: Some(disk.file.clone()), memory: 0, written })
     }
 
     pub(crate) fn keep(&mut self, mut view: View) -> Result<View> {

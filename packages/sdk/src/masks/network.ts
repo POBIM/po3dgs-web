@@ -2,11 +2,10 @@
 import * as ort from "onnxruntime-web/webgpu";
 import { LomaGpu } from "../loma/gpu";
 import { loadFiles, type ModelFile } from "../loma/models";
-import { halfPlanes } from "../loma/preprocess";
 import { LomaUnsupportedError } from "../loma/types";
 import { eomt, type MaskModel, type Output } from "./models";
-import { shrink } from "./pixels";
-import { MaskUnsupportedError, type Findings, type RgbaImage } from "./types";
+import type { NetworkInput } from "./photo";
+import { MaskUnsupportedError, type Findings } from "./types";
 
 export interface NetworkOptions {
   /** Folder that serves `manifest.json` and the model file it names. */
@@ -63,20 +62,12 @@ export class MaskNetwork {
     });
   }
 
-  /** What the network sees in the photo. Two calls may overlap; the GPU does one after the other. */
-  async look(photo: RgbaImage): Promise<Findings> {
+  /** What the network sees in the photo. Calls may overlap; the GPU does one after the other. */
+  async look({ planes, used }: NetworkInput): Promise<Findings> {
     const { side } = this.model;
-    const scale = side / Math.max(photo.width, photo.height);
-    const width = Math.max(1, Math.round(photo.width * scale));
-    const height = Math.max(1, Math.round(photo.height * scale));
-    const small = shrink(photo, width, height);
-    const data = new Uint8Array(side * side * 3);
-    for (let y = 0; y < height; y++) data.set(small.subarray(y * width * 3, (y + 1) * width * 3), y * side * 3);
-    const planes = halfPlanes({ width: side, height: side, data }, this.model);
-
     const feeds = { [this.session.inputNames[0]]: new ort.Tensor("float16", planes, [1, 3, side, side]) };
     const result = this.queue.then(() => supported(() => this.gpu.run("look at the photo", () => this.session.run(feeds))));
     this.queue = result.catch(() => undefined);
-    return this.model.read((await result) as Record<string, Output>, [width / side, height / side]);
+    return this.model.read((await result) as Record<string, Output>, used);
   }
 }

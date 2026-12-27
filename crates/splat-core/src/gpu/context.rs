@@ -105,8 +105,10 @@ pub async fn initialize() -> Result<Context> {
     let info = setup.adapter.get_info();
     let limits = setup.adapter.limits();
 
+    // For tests on machines without a GPU, such as with Mesa's llvmpipe. Browsers have no variables.
+    let software = std::env::var("POSPLATS_SOFTWARE_GPU").as_deref() == Ok("1");
     ensure!(
-        info.device_type != wgpu::DeviceType::Cpu,
+        software || info.device_type != wgpu::DeviceType::Cpu,
         "Software CPU adapter is not supported for 3DGS training"
     );
 

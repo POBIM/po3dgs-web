@@ -403,6 +403,7 @@ function JobHeader({
 
   // Honest time left (ETA) — only shown when measured rate & remaining work exist.
   let etaSec: number | null = null;
+  let etaAtLeast = false;
   if (
     effectiveState === "training" &&
     model &&
@@ -412,6 +413,7 @@ function JobHeader({
   ) {
     const est = ((model.total - model.step) * model.stepMs) / 1000;
     if (est >= 1) etaSec = est;
+    etaAtLeast = model.slowerLater;
   } else if (effectiveState === "sfm") {
     // Active step ETA only if >= 1s has actually elapsed on that step.
     for (let i = log.steps.length - 1; i >= 0; i--) {
@@ -503,7 +505,7 @@ function JobHeader({
       key: "eta",
       node: (
         <span className="process-telemetry-time">
-          {t("proc.stat.eta_short")} {formatDuration(etaSec)}
+          {t(etaAtLeast ? "proc.stat.eta_least" : "proc.stat.eta_short")} {formatDuration(etaSec)}
         </span>
       ),
     });

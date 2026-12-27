@@ -174,7 +174,7 @@ impl WebTrainer {
         install_hooks();
         let ctx = splat_core::initialize().await.map_err(to_js_err)?;
         let plan = parse_settings(config_json)?
-            .plan(num_views as usize, width % 4 == 0 && height % 4 == 0, ctx.adapter.max_storage_buffer_binding_size)
+            .plan(num_views as usize, ctx.adapter.max_storage_buffer_binding_size)
             .map_err(to_js_err)?;
         let inner = WebTrainerCore::create_synthetic(ctx.device, num_views, width, height, plan.options.clone())
             .await
@@ -248,8 +248,7 @@ impl WebTrainer {
         }
         .map_err(to_js_err)?;
 
-        let divisible = dataset.views.iter().all(|v| v.width % 4 == 0 && v.height % 4 == 0);
-        let plan = settings.plan(dataset.views.len(), divisible, max_binding).map_err(to_js_err)?;
+        let plan = settings.plan(dataset.views.len(), max_binding).map_err(to_js_err)?;
         let inner = WebTrainerCore::from_dataset(ctx.device, dataset, plan.options.clone()).map_err(to_js_err)?;
         Ok(Self { inner, plan })
     }

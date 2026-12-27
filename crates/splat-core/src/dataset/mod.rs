@@ -2,7 +2,7 @@ pub mod camera;
 pub mod colmap_mem;
 pub mod manifest;
 pub mod mask;
-mod packed_store;
+pub(crate) mod packed_store;
 pub mod pyramid;
 mod seeds;
 

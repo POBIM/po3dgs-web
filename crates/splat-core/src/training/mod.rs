@@ -17,6 +17,7 @@ pub(crate) mod grid_balance;
 mod grid_gpu;
 pub(crate) mod holdout;
 pub(crate) mod patch;
+mod photos;
 pub(crate) mod pose;
 pub(crate) mod sampler;
 pub(crate) mod schedule;

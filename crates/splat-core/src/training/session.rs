@@ -4,6 +4,7 @@
 use super::{
     grid_balance::{GridBalance, GridBalanceSummary},
     patch::PatchPlan,
+    photos::{DiskCopies, GpuPhotos},
     sampler::{order, order_weighted},
     saturation, schedule,
     state::{Trainer, Upcoming},
@@ -156,6 +157,8 @@ pub struct StepReport {
     pub phase: Phase,
     pub num_splats: u32,
     pub view_index: usize,
+    /// The photo was trained at `1/shrink` of its size.
+    pub shrink: u32,
     /// The newest loss read back (see `Options::loss_every`), usually that of the step before.
     pub loss: f32,
     /// The newest PSNR sample of a training view.
@@ -180,8 +183,8 @@ pub struct Session {
     bounds: BoundingBox,
     levels: Vec<(u32, u32)>,
     patches: Option<PatchPlan>,
-    photos: Vec<Option<Tensor<2, Int>>>,
-    photo_budget: u64,
+    photos: GpuPhotos,
+    copies: DiskCopies,
     visits: Vec<u32>,
     epoch: u64,
     order: Vec<usize>,
@@ -240,10 +243,6 @@ impl Session {
 
         let mut levels = Vec::new();
         for (factor, end) in crate::config::training::resolution_schedule(&options.resolution_schedule)? {
-            for v in &data.views {
-                ensure!(v.width % factor == 0 && v.height % factor == 0,
-                    "{} is {}x{}, not divisible by {factor}", v.name, v.width, v.height);
-            }
             levels.push((factor, (end * options.total_steps as f32) as u32));
         }
 
@@ -280,9 +279,9 @@ impl Session {
         }
         let n = data.views.len();
         Ok(Self {
+            copies: DiskCopies::new(n, data.views.iter().chain(&held_out)),
             bounds: init::bounds_from_pos(0.9, &data.xyz),
-            // Whole frames on the GPU would bypass patching.
-            photo_budget: if patches.is_some() { 0 } else { options.gpu_cache_mib << 20 },
+            photos: GpuPhotos::new(n, if patches.is_some() { 0 } else { options.gpu_cache_mib << 20 }),
             distill_stage: if options.target_splats == 0 { 2 } else { 0 },
             distill_stage2_step: u32::MAX,
             options,
@@ -294,7 +293,6 @@ impl Session {
             splats: Some(splats),
             levels,
             patches,
-            photos: vec![None; n],
             visits: vec![0; n],
             epoch: u64::MAX,
             order: Vec::new(),
@@ -362,26 +360,27 @@ impl Session {
     /// The view this step trains, and its photo on the GPU.
     fn next_view(&mut self, i: usize, factor: u32) -> Result<(View, Tensor<2, Int>)> {
         let ready = self.trainer.ready.take().filter(|r| r.index == i && r.factor == factor);
+        if let Some(kept) = self.photos.get(i, factor) {
+            return Ok(kept.clone());
+        }
         let (mut view, ready) = match ready {
             Some(r) => (r.view, Some(r.photo)),
-            None => (self.views[i].scaled(factor)?, None),
+            None => {
+                let (view, shrink) = self.copies.source(&self.views, i, factor);
+                (view.scaled(shrink)?, None)
+            }
         };
         if let Some(plan) = &self.patches
             && let Some(patch) = plan.place(&view, i, self.visits[i])?
         {
             view = patch;
         }
-        if let Some(photo) = self.photos[i].as_ref().filter(|_| factor == 1) {
-            return Ok((view, photo.clone()));
-        }
         let photo = match ready {
             Some(photo) => photo,
             None => Tensor::<2, Int>::from_data(view.packed_data()?, &self.device),
         };
-        let bytes = u64::from(view.width) * u64::from(view.height) * 4;
-        if factor == 1 && self.photo_budget >= bytes {
-            self.photo_budget -= bytes;
-            self.photos[i] = Some(photo.clone());
+        if !self.photos.keep(i, factor, &view, &photo) {
+            self.copies.keep(i, factor, &view);
         }
         Ok((view, photo))
     }
@@ -394,7 +393,10 @@ impl Session {
             return None;
         }
         let (index, factor) = (self.order[next as usize % self.views.len()], self.factor_at(next));
-        (factor > 1 || self.photos[index].is_none()).then(|| Upcoming { index, factor, view: self.views[index].clone() })
+        self.photos.get(index, factor).is_none().then(|| {
+            let (view, shrink) = self.copies.source(&self.views, index, factor);
+            Upcoming { index, factor, view: view.clone(), shrink }
+        })
     }
 
     /// Photos are trained at `1/factor` resolution at that step.
@@ -546,6 +548,7 @@ impl Session {
             phase: self.phase(),
             num_splats,
             view_index: i,
+            shrink: factor,
             loss: self.loss,
             psnr: self.psnr,
             step_ms: tick.elapsed().as_secs_f64() * 1000.,

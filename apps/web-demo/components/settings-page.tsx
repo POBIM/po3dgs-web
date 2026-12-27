@@ -37,6 +37,7 @@ export function SettingsPage() {
   const recommended = useStudio((s) => s.recommended);
   const settings = useStudio((s) => s.settings);
   const pickSharp = useStudio((s) => s.pickSharp);
+  const smallFirst = useStudio((s) => s.smallFirst);
   const hasInput = useStudio((s) => s.staged !== null);
 
   return (
@@ -94,6 +95,13 @@ export function SettingsPage() {
             </label>
           ))}
         </div>
+        <div className="check-choices">
+          <label>
+            <input type="checkbox" checked={smallFirst} onChange={studio.toggleSmallFirst} />
+            {t("settings.small_first")}
+          </label>
+        </div>
+        <p className="small muted">{t("settings.small_first.hint")}</p>
         <div className="check-choices">
           <label>
             <input type="checkbox" checked={pickSharp} onChange={studio.togglePickSharp} />

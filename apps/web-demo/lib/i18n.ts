@@ -267,6 +267,11 @@ const STRINGS = {
   "settings.train_dim": ["ขนาดภาพที่ใช้เทรน (px)", "Training image size (px)"],
   "settings.video_fps": ["ภาพต่อวินาทีจากวิดีโอ", "Photos per second of video"],
   "settings.video_frames": ["จำนวนภาพสูงสุดจากวิดีโอ", "Most photos from a video"],
+  "settings.small_first": ["เริ่มเทรนจากภาพเล็กก่อน (เร็วขึ้น)", "Start training with small photos (faster)"],
+  "settings.small_first.hint": [
+    "ครึ่งแรกของการเทรนใช้ภาพที่ย่อเหลือครึ่งหนึ่ง แล้วครึ่งหลังใช้ภาพขนาดเต็ม ยิ่งภาพใหญ่ยิ่งประหยัดเวลา",
+    "The first half of the training uses the photos at half their size, the second half at full size. The larger the photos, the more time it saves.",
+  ],
   "settings.pick_sharp": ["คัดภาพที่คมที่สุดจากวิดีโอ", "Pick the sharpest video frames"],
   "settings.pick_sharp.hint": [
     "เทียบหลายเฟรมต่อหนึ่งภาพและตัดภาพเบลอออก เหมาะกับวิดีโอที่สั่นหรือเดินเร็ว แต่ใช้เวลาดึงภาพนานขึ้นหลายเท่า ถ้าปิดไว้จะดึงภาพตามเวลาในระยะห่างเท่าๆ กัน",
