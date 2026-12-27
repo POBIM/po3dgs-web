@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT
+namespace po3dgs.sift
+
+struct Found {
+    count: u64
+    keypoints: Vec<f32>
+    scores: Vec<f32>
+    descriptors: Vec<f32>
+    rgb: Vec<u8>
+}
+
+priv fn features(rgba: [u8], w: u64, h: u64, limit: u64) -> Found {
+    let keypoints: Vec<f32> = Vec.filled<f32>(limit * 2, 0.0)
+    let scores: Vec<f32> = Vec.filled<f32>(limit, 0.0)
+    let descriptors: Vec<f32> = Vec.filled<f32>(limit * DESCRIPTOR, 0.0)
+    let rgb: Vec<u8> = Vec.filled<u8>(limit * 3, 0)
+    let count = extract(rgba, w, h, mut keypoints, mut scores, mut descriptors, mut rgb)
+    Found { count, keypoints, scores, descriptors, rgb }
+}
+
+/// Blobs of random size, place and brightness, moved by (`dx`, `dy`).
+@overflow(wrap)
+priv fn picture(w: u64, h: u64, dx: f32, dy: f32) -> Vec<u8> {
+    let gray: Vec<f32> = Vec.filled<f32>(w * h, 0.5)
+    let seed: u32 = 7
+    let random: [f32; 4] = [0.0; 4]
+    for _ in 0..300 {
+        for i in 0..4 {
+            seed = seed * 1664525 + 1013904223
+            random[i] = (seed >> 8).to_f32() / 16_777_216.0
+        }
+        let (x, y) = (random[0] * w.to_f32() + dx, random[1] * h.to_f32() + dy)
+        let (size, light) = (1.5 + 4.0 * random[2], random[3] - 0.5)
+        for py in 0..h {
+            for px in 0..w {
+                let ex = px.to_f32() - x
+                let ey = (py.to_f32() - y) * (0.6 + size / 8.0)
+                gray[py * w + px] += light * (0.0 - (ex * ex + ey * ey) / (2.0 * size * size)).exp()
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    for v in gray {
+        let v = (std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8()
+        out.push(v)
+        out.push(v / 2)
+        out.push(255 - v)
+        out.push(255)
+    }
+    out
+}
+
+test "a moved picture matches with the same move" {
+    let (w, h) = (240u64, 180u64)
+    let a = features(picture(w, h, 0.0, 0.0), w, h, 400)
+    let b = features(picture(w, h, 6.0, -4.0), w, h, 400)
+    let out: Vec<u32> = Vec.filled<u32>(a.count * 2, 0)
+    let n = match_descriptors(a.descriptors[0..a.count * DESCRIPTOR], b.descriptors[0..b.count * DESCRIPTOR], 0.8, mut out) ?? 0
+    assert n > 60
+    let good: u64 = 0
+    for k in 0..n {
+        let (i, j) = (out[k * 2].to_u64() * 2, out[k * 2 + 1].to_u64() * 2)
+        let (dx, dy) = (b.keypoints[j] - a.keypoints[i], b.keypoints[j + 1] - a.keypoints[i + 1])
+        if (dx - 6.0).abs() < 1.0 && (dy + 4.0).abs() < 1.0 { good += 1 }
+    }
+    assert good * 10 >= n * 9
+}
+
+test "a blob is found at its centre and colour" {
+    let (w, h) = (96u64, 96u64)
+    let rgba: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            // Centre of pixel (40, 30), which is (40.5, 30.5).
+            let (ex, ey) = (x.to_f32() - 40.0, y.to_f32() - 30.0)
+            let v = (200.0 * (0.0 - (ex * ex + ey * ey) / 18.0).exp()).to_u8()
+            rgba.push(v)
+            rgba.push(v / 2)
+            rgba.push(10)
+            rgba.push(255)
+        }
+    }
+    let found = features(rgba, w, h, 50)
+    let seen = false
+    for i in 0..found.count {
+        if (found.keypoints[i * 2] - 40.5).abs() < 0.6 && (found.keypoints[i * 2 + 1] - 30.5).abs() < 0.6 {
+            seen = true
+            assert found.rgb[i * 3] == 200 && found.rgb[i * 3 + 1] == 100 && found.rgb[i * 3 + 2] == 10
+        }
+    }
+    assert seen
+}
+
+test "descriptors have unit length" {
+    let found = features(picture(160, 120, 0.0, 0.0), 160, 120, 100)
+    assert found.count > 20
+    for i in 0..found.count {
+        let sum: f32 = 0.0
+        for v in found.descriptors[i * DESCRIPTOR..(i + 1) * DESCRIPTOR] { sum += v * v }
+        assert (sum - 1.0).abs() < 1e-4
+    }
+}
+
+/// Descriptors that are 1 at one place and 0 elsewhere.
+priv fn units(places: [u64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled<f32>(places.len() * DESCRIPTOR, 0.0)
+    for i in 0..places.len() { out[i * DESCRIPTOR + places[i]] = 1.0 }
+    out
+}
+
+test "each feature is matched once" {
+    let a = units([0, 1, 2, 3, 4, 5])
+    let b = units([3, 3, 1, 0, 9, 10])
+    let out: Vec<u32> = Vec.filled<u32>(12, 0)
+    // Feature 3 has two equal partners, so the ratio test drops it; 2, 4 and 5 have none.
+    assert match_descriptors(a, b, 0.8, mut out) is .Some(n) && n == 2
+    assert out[0] == 0 && out[1] == 3 && out[2] == 1 && out[3] == 2
+}
+
+test "too few features and too large values" {
+    let out: Vec<u32> = Vec.filled<u32>(12, 0)
+    assert match_descriptors(units([0, 1, 2]), units([0, 1, 2, 3]), 0.8, mut out) is .Some(n) && n == 0
+    let large = units([0, 1, 2, 3])
+    large[5] = 2.0
+    assert match_descriptors(large, units([0, 1, 2, 3]), 0.8, mut out) is .None
+    // Each value is small enough here, but not all of them together.
+    for i in 0..DESCRIPTOR { large[i] = 0.3 }
+    assert match_descriptors(large, units([0, 1, 2, 3]), 0.8, mut out) is .None
+    large[5] = std.f32.NAN
+    assert match_descriptors(large, units([0, 1, 2, 3]), 0.8, mut out) is .None
+}
+
+test "directions are shares of a turn" {
+    let y = std.simd.f32x8.from_array([0.0, 1.0, 0.0, -1.0, 1.0, -0.5, 0.0, 0.3])
+    let x = std.simd.f32x8.from_array([1.0, 0.0, -1.0, 0.0, 1.0, -0.5, 0.0, 2.0])
+    let expected: [f32; 8] = [0.0, 0.25, 0.5, 0.75, 0.125, 0.625, 0.0, 0.023_697_47]
+    let got = std.simd.f32x8.to_array(turns(y, x))
+    for i in 0..8 { assert (got[i] - expected[i]).abs() < 1e-6 }
+}
+
+test "small photos and exports with wrong sizes" {
+    for side in 1..=40 {
+        let found = features(picture(side, 40, 0.0, 0.0), side, 40, 64)
+        assert found.count <= 64
+    }
+    assert features(picture(100, 80, 0.0, 0.0), 100, 80, 0).count == 0
+    let bytes: [u8; 12] = [0; 12]
+    let (k, s, d, c) = ([0.0f32; 2], [0.0f32; 1], [0.0f32; 128], [0u8; 3])
+    assert sift_extract(bytes, 2, 2, mut k, mut s, mut d, mut c) == -1
+    assert sift_extract(bytes, 0, 0, mut k, mut s, mut d, mut c) == -1
+}

@@ -65,7 +65,7 @@ export interface PhotoPipelineOptions {
   /** Memory for the decoded photos in bytes (default 2 GB); the rest waits in the browser's storage. */
   photoMemory?: number;
   /** How the cameras are placed, e.g. where the LoMa models are. */
-  sfm?: Pick<SfmOptions, "lomaModelUrl" | "photoMaxDim" | "denseFeatures" | "masks" | "focal35mm" | "fieldOfView">;
+  sfm?: Pick<SfmOptions, "lomaModelUrl" | "bloodSiftUrl" | "photoMaxDim" | "denseFeatures" | "masks" | "focal35mm" | "fieldOfView">;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
   /** What each step finds: features, pairs, cameras and points. */

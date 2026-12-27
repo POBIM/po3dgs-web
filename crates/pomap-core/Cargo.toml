@@ -23,6 +23,8 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 cv-core.workspace = true
 lambda-twist.workspace = true
 web-time.workspace = true
+# Vectors for SIFT; nalgebra brings it along anyway.
+wide.workspace = true
 
 # cv-core and lambda-twist still pull old getrandom versions, which need the browser source.
 [target.'cfg(target_family = "wasm")'.dependencies]

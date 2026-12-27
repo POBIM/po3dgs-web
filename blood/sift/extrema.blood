@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT
+/// Where features are: the places that differ most from all around them, in the picture and in scale.
+namespace po3dgs.sift
+
+const CONTRAST: f32 = 0.0035
+const EDGE_RATIO: f32 = 12.0
+const EDGE_LIMIT: f32 = (EDGE_RATIO + 1.0) * (EDGE_RATIO + 1.0) / EDGE_RATIO
+
+@derive(Copy)
+struct Candidate {
+    octave: u32
+    scale: u32
+    /// In pixels of its octave.
+    x: f32
+    y: f32
+    response: f32
+}
+
+/// How many pixels of the photo a pixel of this octave is wide.
+@inline
+@overflow(wrap)
+fn octave_scale(octave: u32) -> f32 { (1u32 << octave).to_f32() }
+
+/// Adds the extrema of `curr`, the difference between two blurs; `prev` and `next` are its neighbours
+/// in scale.
+@overflow(wrap)
+fn find_extrema(prev: [f32], curr: [f32], next: [f32], w: u64, h: u64, octave: u32, scale: u32, mut found: Vec<Candidate>)
+    requires w >= 12 && h >= 12 && prev.len() == w * h && curr.len() == w * h && next.len() == w * h
+{
+    let least = std.simd.f32x8.splat(CONTRAST * 0.6)
+    let most = std.simd.f32x8.splat(CONTRAST * -0.6)
+    for y in 4..h - 4 {
+        let (above, below) = (curr[(y - 1) * w..y * w], curr[(y + 1) * w..(y + 2) * w])
+        let (row, p, n) = (curr[y * w..(y + 1) * w], prev[y * w..(y + 1) * w], next[y * w..(y + 1) * w])
+        let x: u64 = 4
+        while x < w - 4 {
+            // The last block of a row is moved back, but not over the edge of a narrow picture. What
+            // was looked at already, or lies too far right, is masked out.
+            let at = if x + 8 <= w - 4 { x } else { std.num.max(w - 12, 1) }
+            let v = std.simd.f32x8.load_slice(row, at)
+            let high = v >= least
+            let low = v <= most
+            if (high | low).bitmask() != 0 {
+                let (l, r) = (std.simd.f32x8.load_slice(row, at - 1), std.simd.f32x8.load_slice(row, at + 1))
+                let (u, d) = (std.simd.f32x8.load_slice(above, at), std.simd.f32x8.load_slice(below, at))
+                let (a, b) = (std.simd.f32x8.load_slice(p, at), std.simd.f32x8.load_slice(n, at))
+                let top = high & (v > l) & (v > r) & (v > u) & (v > d) & (v >= a) & (v >= b)
+                let bottom = low & (v < l) & (v < r) & (v < u) & (v < d) & (v <= a) & (v <= b)
+                let bits = ((top | bottom).bitmask() >> (x - at).to_u32()) << (x - at).to_u32()
+                if at + 12 > w { bits &= 0xffu32 >> (at + 12 - w).to_u32() }
+                while bits != 0 {
+                    let i = y * w + at + bits.trailing_zeros().to_u64()
+                    bits &= bits - 1
+                    if is_extremum(prev, curr, next, w, i) {
+                        if refine(curr, w, i, octave, scale) is .Some(c) { found.push(c) }
+                    }
+                }
+            }
+            x = at + 8
+        }
+    }
+}
+
+/// Whether pixel `i` stands out from all 26 around it.
+@overflow(wrap)
+priv fn is_extremum(prev: [f32], curr: [f32], next: [f32], w: u64, i: u64) -> bool {
+    let v = curr[i]
+    let sign: f32 = if v > 0.0 { 1.0 } else { -1.0 }
+    let size = v * sign
+    for dy in 0..3 {
+        for dx in 0..3 {
+            let j = i + dy * w + dx - w - 1
+            if size < prev[j] * sign || size < next[j] * sign { return false }
+            if j != i && size <= curr[j] * sign { return false }
+        }
+    }
+    true
+}
+
+/// The place between the pixels, unless this is an edge or too weak.
+@overflow(wrap)
+priv fn refine(curr: [f32], w: u64, i: u64, octave: u32, scale: u32) -> Option<Candidate> {
+    let v = curr[i]
+    let dxx = curr[i + 1] + curr[i - 1] - 2.0 * v
+    let dyy = curr[i + w] + curr[i - w] - 2.0 * v
+    let dxy = 0.25 * (curr[i + w + 1] - curr[i + w - 1] - curr[i - w + 1] + curr[i - w - 1])
+    let trace = dxx + dyy
+    let det = dxx * dyy - dxy * dxy
+    if det <= 1e-10 || (trace * trace) / det >= EDGE_LIMIT { return .None }
+
+    let gx = 0.5 * (curr[i + 1] - curr[i - 1])
+    let gy = 0.5 * (curr[i + w] - curr[i - w])
+    let ox = -(dyy * gx - dxy * gy) / det
+    let oy = -(-dxy * gx + dxx * gy) / det
+    let inside = ox.abs() < 0.75 && oy.abs() < 0.75
+    let (px, py) = ((i % w).to_f32(), (i / w).to_f32())
+    let (x, y) = if inside { (px + ox, py + oy) } else { (px, py) }
+    let response = (v + 0.5 * (gx * (x - px) + gy * (y - py))).abs()
+    if response < CONTRAST { return .None }
+    .Some(Candidate { octave, scale, x, y, response })
+}
+
+const GRID: u64 = 8
+
+/// At most `limit` of them, the strongest first from every part of the photo.
+@overflow(wrap)
+fn choose(move found: Vec<Candidate>, width: u64, height: u64, limit: u64) -> Vec<Candidate> {
+    // Positive numbers sort like their bits. The sort keeps the order of equal ones.
+    found.sort_by_key { c => ~c.response.to_bits() }
+    if found.len() <= limit { return move found }
+    let per_cell = std.num.max(limit / (GRID * GRID), 4)
+    let counts: Vec<u64> = Vec.filled<u64>(GRID * GRID, 0)
+    let chosen: Vec<Candidate> = Vec.with_capacity<Candidate>(limit)
+    let rest: Vec<Candidate> = []
+    for c in found {
+        let s = octave_scale(c.octave)
+        let cell = grid_cell(c.y * s, height) * GRID + grid_cell(c.x * s, width)
+        if counts[cell] < per_cell {
+            counts[cell] += 1
+            chosen.push(c)
+            if chosen.len() >= limit { return move chosen }
+        } else {
+            rest.push(c)
+        }
+    }
+    for c in rest {
+        if chosen.len() >= limit { break }
+        chosen.push(c)
+    }
+    move chosen
+}
+
+@inline
+priv fn grid_cell(at: f32, size: u64) -> u64 {
+    let cell = (at / size.to_f32() * GRID.to_f32()).floor()
+    std.f32.clamp(cell, 0.0, (GRID - 1).to_f32()).to_u64()
+}

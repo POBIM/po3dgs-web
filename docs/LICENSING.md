@@ -11,6 +11,7 @@ upstream code under MIT alone.
 | --- | --- | --- |
 | `crates/pomap-core/` (except `src/sift.rs`), `crates/pomap-wasm/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) at `f4d9086`, or written for it here |
 | `crates/pomap-core/src/sift.rs` | MIT | Original `po3dgs-web` code |
+| `blood/` | MIT | Original `po3dgs-web` code, the algorithm of `crates/pomap-core/src/sift.rs` |
 | `packages/sdk/src/loma/`, `packages/sdk/src/sfm/guided.ts`, `tools/loma-bench/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) |
 | `packages/sdk/src/masks/` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0), or written for it here |
 | `packages/sdk/src/cameras/{container,detect,layout,lenses,projector}.ts` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0) at `f4d9086` |
@@ -23,6 +24,7 @@ upstream code under MIT alone.
 | `lambda-twist`, `colored` and `buildid`, Rust dependencies used unchanged | MPL-2.0 | Source code on [crates.io](https://crates.io); license in [docs/LICENSE-lambda-twist.txt](LICENSE-lambda-twist.txt) |
 | Other Rust & npm dependencies (`nalgebra`, `burn`, `wgpu`, `next`, etc.) | Their own licenses: MIT, Apache-2.0, BSD, ISC, Zlib and similar | Recorded in `Cargo.lock` and `package-lock.json` |
 | ONNX Runtime Web and the libraries inside it, Sarabun font; not in this repository, but in the built app | MIT and others; OFL-1.1 | [docs/licenses/](licenses/) |
+| Runtime and standard library of [Blood](https://github.com/anomalyco/blood), not in this repository; parts of them are in `blood/sift.wasm` of an app built with `npm run build:blood` | MIT | [docs/LICENSE-blood.txt](LICENSE-blood.txt) |
 | LoMa model weights, not in this repository; the build puts converted copies into the web app | MIT; the matcher builds on LightGlue and the descriptor contains DINOv2 (both Apache-2.0) | [docs/LICENSE-loma.txt](LICENSE-loma.txt) |
 | EoMT model weights, not in this repository; the build puts a converted copy into the web app | MIT; builds on DINOv2 (Apache-2.0) | [docs/LICENSE-eomt.txt](LICENSE-eomt.txt) |
 
@@ -37,6 +39,7 @@ When redistributing source or compiled WASM/JS bundles from this repository, ret
   its dependencies there, and fails on a license that does not allow free use
 - [docs/LICENSE-loma.txt](LICENSE-loma.txt), where the built app includes the LoMa models (the build copies it beside them),
   and [docs/LICENSE-eomt.txt](LICENSE-eomt.txt), where it includes the EoMT model
+- [docs/LICENSE-blood.txt](LICENSE-blood.txt), where the built app includes `blood/sift.wasm` (the build copies it beside it)
 
 ## Model weights policy
 

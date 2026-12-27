@@ -13,6 +13,11 @@ export interface SfmOptions {
   /** Folder with the LoMa models (`manifest.json` and the files it names); without it SIFT is used. */
   lomaModelUrl?: string;
   /**
+   * Experimental: the file `npm run build:blood` writes, SIFT in another language. Only matters where
+   * SIFT is used; without it, or when it does not load, the SIFT inside the mapper is.
+   */
+  bloodSiftUrl?: string;
+  /**
    * Features per photo for the points added after the cameras are placed (default 16384, as in the
    * desktop app; at most 32768). More points give a better model. 0 leaves the step out.
    */
@@ -165,6 +170,7 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
     {
       mapping: { photoMaxDim: options.photoMaxDim ?? 1920, focal35mm: options.focal35mm, fieldOfView: options.fieldOfView, ...camera },
       lomaModelUrl: options.lomaModelUrl,
+      bloodSiftUrl: options.bloodSiftUrl,
       denseFeatures: options.denseFeatures ?? 16384,
       events: options.onEvents !== undefined,
       alarm: `po3dgs-mapper-${Math.random().toString(36).slice(2)}`,

@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT
+/// Features of a whole photo.
+namespace po3dgs.sift
+
+/// Scales per octave that features can have.
+const SCALES: u64 = 3
+const SIGMA: f32 = 1.2
+/// Blur that a photo is taken to have already.
+const CAMERA_SIGMA: f32 = 0.5
+const MAX_OCTAVES: u64 = 4
+
+/// One size of the photo. Of its blurs only those are kept that features can lie in.
+struct Octave {
+    w: u64
+    h: u64
+    layers: Vec<Vec<f32>>
+}
+
+/// Sigma of blur `i` of an octave.
+priv fn sigma_of(i: u64) -> f32 { SIGMA * std.f32.pow(2.0, i.to_f32() / SCALES.to_f32()) }
+
+/// Blur that takes a picture with sigma `from` to `to`.
+priv fn kernel_between(from: f32, to: f32) -> Vec<f32> { half_kernel((to * to - from * from).sqrt()) }
+
+fn octave_count(width: u64, height: u64) -> u64 {
+    let n: u64 = 0
+    let side = std.num.min(width, height) / 64
+    while side >= 1 && n < MAX_OCTAVES {
+        n += 1
+        side /= 2
+    }
+    std.num.clamp(n, 1, MAX_OCTAVES)
+}
+
+/// The sizes of the photo, and all places in them where a feature can be.
+@overflow(wrap)
+priv fn scale_space(rgba: [u8], width: u64, height: u64, mut found: Vec<Candidate>) -> Vec<Octave> {
+    let kernels: Vec<Vec<f32>> = []
+    for i in 1..SCALES + 3 { kernels.push(kernel_between(sigma_of(i - 1), sigma_of(i))) }
+
+    let line: Vec<f32> = Vec.filled<f32>(width + 2 * MAX_RADIUS + 8, 0.0)
+    let none: Vec<f32> = []
+    let base: Vec<f32> = Vec.filled<f32>(width * height, 0.0)
+    {
+        let gray = luma(rgba)
+        blur(gray, width, height, kernel_between(CAMERA_SIGMA, SIGMA), mut line, mut base, mut none)
+    }
+
+    let octaves: Vec<Octave> = []
+    let (w, h) = (width, height)
+    let count = octave_count(width, height)
+    for octave in 0..count {
+        let n = w * h
+        // Differences between neighbouring blurs. Three of them are needed at a time.
+        let diffs: Vec<Vec<f32>> = []
+        for _ in 0..3 { diffs.push(Vec.filled<f32>(n, 0.0)) }
+        let layers: Vec<Vec<f32>> = []
+        for i in 1..SCALES + 3 {
+            let d = (i - 1) % 3
+            if i <= SCALES {
+                let next: Vec<f32> = Vec.filled<f32>(n, 0.0)
+                if i == 1 {
+                    blur(base, w, h, kernels[i - 1], mut line, mut next, mut diffs[d])
+                } else {
+                    blur(layers[i - 2], w, h, kernels[i - 1], mut line, mut next, mut diffs[d])
+                }
+                layers.push(move next)
+            } else if i == SCALES + 1 {
+                // Nothing needs the first blur any more.
+                blur(layers[SCALES - 1], w, h, kernels[i - 1], mut line, mut base, mut diffs[d])
+            } else {
+                blur(base, w, h, kernels[i - 1], mut line, mut none, mut diffs[d])
+            }
+            if i >= 3 && w >= 12 && h >= 12 {
+                find_extrema(diffs[(d + 1) % 3], diffs[(d + 2) % 3], diffs[d], w, h, octave.to_u32(), (i - 2).to_u32(), mut found)
+            }
+        }
+        let (nw, nh) = (std.num.max(w / 2, 1), std.num.max(h / 2, 1))
+        if octave + 1 < count {
+            base = Vec.filled<f32>(nw * nh, 0.0)
+            half_size(layers[SCALES - 1], w, h, mut base)
+        }
+        octaves.push(Octave { w, h, layers })
+        w = nw
+        h = nh
+    }
+    octaves
+}
+
+/// Finds at most `scores.len()` features of an RGBA photo, spread over it, and returns how many.
+/// Each has its place `x, y` (the centre of the first pixel is 0.5, 0.5), a score, a descriptor of
+/// unit length and its colour.
+@overflow(wrap)
+fn extract(rgba: [u8], width: u64, height: u64, mut keypoints: [f32], mut scores: [f32], mut descriptors: [f32], mut rgb: [u8]) -> u64
+    requires width > 0 && height > 0 && rgba.len() == width * height * 4
+{
+    let limit = scores.len()
+    if limit == 0 { return 0 }
+    let found: Vec<Candidate> = []
+    let octaves = scale_space(rgba, width, height, mut found)
+    let chosen = choose(move found, width, height, limit)
+
+    let scales: Vec<Scale> = []
+    for i in 1..=SCALES { scales.push(Scale.new(sigma_of(i))) }
+    let scratch = Scratch.new()
+    let n: u64 = 0
+    for c in chosen {
+        let at = c.octave.to_u64()
+        let layer = c.scale.to_u64() - 1
+        let to = n * DESCRIPTOR
+        if !describe(octaves[at].layers[layer], octaves[at].w, octaves[at].h, c.x, c.y, scales[layer], mut scratch, mut descriptors[to..to + DESCRIPTOR]) {
+            continue
+        }
+        let s = octave_scale(c.octave)
+        let x = std.f32.clamp(c.x * s, 0.0, (width - 1).to_f32())
+        let y = std.f32.clamp(c.y * s, 0.0, (height - 1).to_f32())
+        keypoints[n * 2] = x + 0.5
+        keypoints[n * 2 + 1] = y + 0.5
+        scores[n] = c.response
+        let pixel = (y.round().to_u64() * width + x.round().to_u64()) * 4
+        for i in 0..3 { rgb[n * 3 + i] = rgba[pixel + i] }
+        n += 1
+    }
+    n
+}

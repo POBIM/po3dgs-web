@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT
+/// The functions of the WebAssembly module. A slice is an address and a number of values.
+namespace po3dgs.sift
+
+/// The features of a photo, at most `scores.len()`: their number, or -1 when the sizes do not fit.
+@export("sift_extract")
+pub fn sift_extract(rgba: [u8], width: u32, height: u32, mut keypoints: [f32], mut scores: [f32], mut descriptors: [f32], mut rgb: [u8]) -> i32 {
+    let (w, h, limit) = (width.to_u64(), height.to_u64(), scores.len())
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 { return -1 }
+    if keypoints.len() < limit * 2 || descriptors.len() < limit * DESCRIPTOR || rgb.len() < limit * 3 { return -1 }
+    extract(rgba, w, h, mut keypoints, mut scores, mut descriptors, mut rgb).to_i32()
+}
+
+/// The matches of two photos' descriptors, two indices each: their number, or -1 when `out` has no
+/// room for one per feature of `a` or the descriptors are not of unit length.
+@export("sift_match")
+pub fn sift_match(a: [f32], b: [f32], ratio: f32, mut out: [u32]) -> i32 {
+    if out.len() < a.len() / DESCRIPTOR * 2 { return -1 }
+    if match_descriptors(a, b, ratio, mut out) is .Some(n) { n.to_i32() } else { -1 }
+}
+
+/// A module keeps only what its entry reaches, so this one names the others.
+@export("sift_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x424c_4431 {
+        let bytes: [u8; 1] = [0]
+        let floats: [f32; 1] = [0.0]
+        let (k, s, d, c, m) = ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0u8; 1], [0u32; 1])
+        let _ = sift_extract(bytes, 0, 0, mut k, mut s, mut d, mut c)
+        let _ = sift_match(floats, floats, 0.0, mut m)
+    }
+    flag
+}

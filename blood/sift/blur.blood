@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+/// The pictures that features are looked for in: grey values, Gaussian blurs and their differences.
+namespace po3dgs.sift
+
+/// Most pixels that a blur reaches to each side; the widest one here needs 7.
+const MAX_RADIUS: u64 = 15
+
+/// Grey values from 0 to 1 of RGBA pixels.
+@overflow(wrap)
+fn luma(rgba: [u8]) -> Vec<f32> {
+    let n = rgba.len() / 4
+    let out: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let gray = out.items.slice_mut(0, n)
+    for i in 0..n {
+        let px = rgba[i * 4..i * 4 + 4]
+        gray[i] = (0.299 * px[0].to_f32() + 0.587 * px[1].to_f32() + 0.114 * px[2].to_f32()) / 255.0
+    }
+    out
+}
+
+/// One half of a Gaussian, its centre first; the other half is the same. All of it adds up to 1.
+fn half_kernel(sigma: f32) -> Vec<f32> {
+    let radius = std.num.max((sigma * 3.0).ceil().to_u64(), 1)
+    let falloff = 1.0 / (2.0 * sigma * sigma)
+    let kernel: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..=radius {
+        let v = (0.0 - (i * i).to_f32() * falloff).exp()
+        kernel.push(v)
+        sum += if i == 0 { v } else { 2.0 * v }
+    }
+    for i in 0..=radius { kernel[i] = kernel[i] / sum }
+    kernel
+}
+
+/// Blurs `src` and leaves the result in `dst`, and its difference to `src` in `diff`. Either may be
+/// empty when it is not needed. Beyond the edges the outermost pixels go on.
+///
+/// Each row is blurred downwards into `line` and from there sideways, so the picture between the two
+/// passes never exists and everything but `src` and the results stays in the fastest cache.
+@overflow(wrap)
+fn blur(src: [f32], w: u64, h: u64, kernel: [f32], mut line: [f32], mut dst: [f32], mut diff: [f32])
+    requires kernel.len() >= 1 && kernel.len() <= MAX_RADIUS + 1 && src.len() == w * h && line.len() >= w + 2 * MAX_RADIUS + 8
+{
+    let r = kernel.len() - 1
+    for y in 0..h {
+        blur_down(src, w, h, y, kernel, mut line[r..r + w])
+        let (first, last) = (line[r], line[r + w - 1])
+        for i in 0..r {
+            line[i] = first
+            line[r + w + i] = last
+        }
+        let row = src[y * w..y * w + w]
+        let (from, to) = (y * w, y * w + w)
+        if diff.len() == 0 {
+            blur_across(line[0..w + 2 * r], kernel, mut dst[from..to])
+        } else if dst.len() == 0 {
+            blur_across(line[0..w + 2 * r], kernel, mut diff[from..to])
+            subtract(row, mut diff[from..to])
+        } else {
+            blur_across(line[0..w + 2 * r], kernel, mut dst[from..to])
+            difference(dst[from..to], row, mut diff[from..to])
+        }
+    }
+}
+
+/// Row `y` blurred with the rows above and below it.
+@overflow(wrap)
+priv fn blur_down(src: [f32], w: u64, h: u64, y: u64, kernel: [f32], mut out: [f32]) {
+    let r = kernel.len() - 1
+    let centre = src[y * w..y * w + w]
+    let x: u64 = 0
+    while x + 8 <= w {
+        let acc = std.simd.f32x8.load_slice(centre, x) * std.simd.f32x8.splat(kernel[0])
+        for i in 1..=r {
+            let up = (if y >= i { y - i } else { 0 }) * w + x
+            let down = (if y + i < h { y + i } else { h - 1 }) * w + x
+            acc = acc + (std.simd.f32x8.load_slice(src, up) + std.simd.f32x8.load_slice(src, down)) * std.simd.f32x8.splat(kernel[i])
+        }
+        acc.store_slice(mut out, x)
+        x += 8
+    }
+    while x < w {
+        let acc = centre[x] * kernel[0]
+        for i in 1..=r {
+            let up = (if y >= i { y - i } else { 0 }) * w + x
+            let down = (if y + i < h { y + i } else { h - 1 }) * w + x
+            acc += (src[up] + src[down]) * kernel[i]
+        }
+        out[x] = acc
+        x += 1
+    }
+}
+
+/// `line` starts and ends with as many pixels more than `out` as the kernel reaches.
+@overflow(wrap)
+priv fn blur_across(line: [f32], kernel: [f32], mut out: [f32]) {
+    let r = kernel.len() - 1
+    let w = out.len()
+    let x: u64 = 0
+    while x + 8 <= w {
+        let at = x + r
+        let acc = std.simd.f32x8.load_slice(line, at) * std.simd.f32x8.splat(kernel[0])
+        for i in 1..=r {
+            acc = acc + (std.simd.f32x8.load_slice(line, at - i) + std.simd.f32x8.load_slice(line, at + i)) * std.simd.f32x8.splat(kernel[i])
+        }
+        acc.store_slice(mut out, x)
+        x += 8
+    }
+    while x < w {
+        let at = x + r
+        let acc = line[at] * kernel[0]
+        for i in 1..=r { acc += (line[at - i] + line[at + i]) * kernel[i] }
+        out[x] = acc
+        x += 1
+    }
+}
+
+@overflow(wrap)
+priv fn subtract(b: [f32], mut a: [f32]) {
+    for i in 0..a.len() { a[i] = a[i] - b[i] }
+}
+
+@overflow(wrap)
+priv fn difference(a: [f32], b: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = a[i] - b[i] }
+}
+
+/// Every other pixel of every other row.
+@overflow(wrap)
+fn half_size(src: [f32], w: u64, h: u64, mut out: [f32]) {
+    let (nw, nh) = (std.num.max(w / 2, 1), std.num.max(h / 2, 1))
+    for y in 0..nh {
+        for x in 0..nw { out[y * nw + x] = src[y * 2 * w + x * 2] }
+    }
+}

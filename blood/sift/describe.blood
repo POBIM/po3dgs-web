@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT
+/// What the surroundings of a feature look like: its direction and its 128 numbers (RootSIFT).
+namespace po3dgs.sift
+
+/// Values of one descriptor.
+const DESCRIPTOR: u64 = 128
+
+/// The square around a feature that is looked at reaches this far at most.
+const MAX_REACH: u64 = 24
+/// Pixels from one row of a patch to the next: whole vectors.
+const STRIDE: u64 = 56
+/// Directions of the histogram that finds the main one.
+const BINS: u64 = 36
+/// A pixel lies between the centres of 2 x 2 cells and between 2 of the 8 directions, and is shared
+/// out among these 8. Pixels between the same ones are added up first, 8 sums for each such place:
+/// 5 x 5 between and around the centres of the 4 x 4 cells, times 8 directions and one for what
+/// rounding takes once around.
+const GAPS: u64 = 5
+const DIRECTIONS: u64 = 9
+const SUMS: u64 = 1800
+
+const TAU: f32 = 6.283_185_5
+
+/// What is the same for all features of one scale.
+struct Scale {
+    /// How far the main direction and the descriptor look.
+    near: u64
+    far: u64
+    /// Width of a cell of the descriptor, in pixels.
+    cell: f32
+    /// Weights by the distance along one axis, from `-near` and from `-far` on; zeros follow.
+    near_weights: Vec<f32>
+    far_weights: Vec<f32>
+}
+
+fn Scale.new(sigma: f32) -> Scale {
+    let spread = 1.5 * sigma
+    let near = (3.0 * spread).ceil().to_u64()
+    let cell = 3.0 * sigma
+    let far = std.num.clamp((cell * 2.0 * 1.414_213_5).ceil().to_u64(), 4, MAX_REACH)
+    // exp(-(x² + y²) s) is exp(-x² s) times exp(-y² s), so one row of weights does for both axes.
+    let near_weights = weights(near, 1.0 / (2.0 * spread * spread))
+    let far_weights = weights(far, 1.0 / (8.0 * cell * cell))
+    Scale { near, far, cell, near_weights, far_weights }
+}
+
+priv fn weights(reach: u64, falloff: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled<f32>(STRIDE, 0.0)
+    for i in 0..=2 * reach {
+        let d = i.to_f32() - reach.to_f32()
+        out[i] = (0.0 - d * d * falloff).exp()
+    }
+    out
+}
+
+/// Buffers that one feature after the other uses.
+struct Scratch {
+    /// Strength and direction (from 0 to 1, once around) of the change at each pixel of the patch.
+    strength: Vec<f32>
+    turn: Vec<f32>
+    /// 0, 1, 2, ...
+    count: Vec<f32>
+}
+
+fn Scratch.new() -> Scratch {
+    let size = STRIDE * (2 * MAX_REACH + 1)
+    let count: Vec<f32> = []
+    for i in 0..STRIDE { count.push(i.to_f32()) }
+    Scratch { strength: Vec.filled<f32>(size, 0.0), turn: Vec.filled<f32>(size, 0.0), count }
+}
+
+/// `atan2(y, x)` as a share of a full turn, from 0 to 1, right to about 1e-7.
+@inline
+@overflow(wrap)
+fn turns(y: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let ax = std.simd.f32x8.max(x, zero - x)
+    let ay = std.simd.f32x8.max(y, zero - y)
+    let steep = ay > ax
+    let small = std.simd.f32x8.select(steep, ax, ay)
+    let large = std.simd.f32x8.select(steep, ay, ax)
+    // Above tan(1/16 turn), go on from there: atan(a) = 1/8 turn + atan((a - 1) / (a + 1)).
+    let upper = small > large * std.simd.f32x8.splat(0.414_213_57)
+    let over = std.simd.f32x8.select(upper, small - large, small)
+    let under = std.simd.f32x8.select(upper, small + large, large)
+    let a = over / std.simd.f32x8.max(under, std.simd.f32x8.splat(1e-30))
+    let z = a * a
+    let p = std.simd.f32x8.splat(8.053_744_5e-2) * z - std.simd.f32x8.splat(1.387_768_6e-1)
+    let p = p * z + std.simd.f32x8.splat(1.997_771_1e-1)
+    let p = p * z - std.simd.f32x8.splat(3.333_294_9e-1)
+    let angle = (p * z * a + a) * std.simd.f32x8.splat(0.159_154_94)
+    let angle = angle + std.simd.f32x8.select(upper, std.simd.f32x8.splat(0.125), zero)
+    let angle = std.simd.f32x8.select(steep, std.simd.f32x8.splat(0.25) - angle, angle)
+    let angle = std.simd.f32x8.select(x < zero, std.simd.f32x8.splat(0.5) - angle, angle)
+    std.simd.f32x8.select(y < zero, one - angle, angle)
+}
+
+/// Fills the patch of `reach` pixels around (`cx`, `cy`). Beyond the picture and at its edge nothing changes.
+@overflow(wrap)
+priv fn Scratch.look(mut s: Scratch, img: [f32], w: u64, h: u64, cx: u64, cy: u64, reach: u64) {
+    let side = 2 * reach + 1
+    // The columns and rows of the patch that lie inside.
+    let left = if cx > reach { 0 } else { reach + 1 - cx }
+    let right = std.num.min(side, w - 1 + reach - cx)
+    let top = if cy > reach { 0 } else { reach + 1 - cy }
+    let bottom = std.num.min(side, h - 1 + reach - cy)
+    if left > 0 || right < side || top > 0 || bottom < side {
+        for i in 0..side * STRIDE { s.strength[i] = 0.0 }
+    }
+    let wide = right - left
+    for row in top..bottom {
+        let from = (cy + row - reach) * w + cx + left - reach
+        let line = img[from - 1..from + wide + 1]
+        let above = img[from - w..from - w + wide]
+        let below = img[from + w..from + w + wide]
+        let out = row * STRIDE + left
+        let i: u64 = 0
+        while i < wide {
+            // The last block of a row is moved back, as the picture may end behind it.
+            let at = if i + 8 <= wide { i } else { wide - 8 }
+            let gx = std.simd.f32x8.load_slice(line, at + 2) - std.simd.f32x8.load_slice(line, at)
+            let gy = std.simd.f32x8.load_slice(below, at) - std.simd.f32x8.load_slice(above, at)
+            (gx * gx + gy * gy).sqrt().store_slice(mut s.strength, out + at)
+            turns(gy, gx).store_slice(mut s.turn, out + at)
+            i = at + 8
+        }
+    }
+}
+
+/// The main direction around the feature, as a share of a turn.
+@overflow(wrap)
+priv fn Scratch.direction(s: Scratch, scale: Scale) -> f32 {
+    let hist: [f32; 40] = [0.0; 40]
+    let inset = scale.far - scale.near
+    for row in 0..=2 * scale.near {
+        let base = (row + inset) * STRIDE + inset
+        let wy = scale.near_weights[row]
+        let strength = s.strength[base..base + 2 * scale.near + 1]
+        let turn = s.turn[base..base + 2 * scale.near + 1]
+        for i in 0..strength.len() {
+            let bin = (turn[i] * BINS.to_f32()).to_u32().to_u64()
+            hist[bin] = hist[bin] + strength[i] * (wy * scale.near_weights[i])
+        }
+    }
+    hist[0] = hist[0] + hist[BINS]
+
+    let best: u64 = 0
+    let smooth: [f32; 36] = [0.0; 36]
+    for i in 0..BINS {
+        smooth[i] = 0.25 * hist[(i + BINS - 1) % BINS] + 0.5 * hist[i] + 0.25 * hist[(i + 1) % BINS]
+        if smooth[i] > smooth[best] { best = i }
+    }
+    let (l, c, r) = (smooth[(best + BINS - 1) % BINS], smooth[best], smooth[(best + 1) % BINS])
+    let bend = l - 2.0 * c + r
+    let offset = if bend < 0.0 { 0.5 * (l - r) / std.f32.max(-bend, 1e-6) } else { 0.0 }
+    (best.to_f32() + 0.5 + std.f32.clamp(offset, -0.5, 0.5)) / BINS.to_f32()
+}
+
+/// Writes the descriptor of the patch, turned by `direction`, unless there is nothing to see.
+@overflow(wrap)
+priv fn Scratch.describe(s: Scratch, scale: Scale, direction: f32, mut out: [f32]) -> bool
+    requires out.len() == DESCRIPTOR
+{
+    let (sin, cos) = std.f32.sin_cos(direction * TAU)
+    let (sin, cos) = (sin / scale.cell, cos / scale.cell)
+    let far = scale.far.to_f32()
+    let sums: [f32; 1800] = [0.0; 1800]
+
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let five = std.simd.f32x8.splat(5.0)
+    let eight = std.simd.f32x8.splat(8.0)
+    let across = std.simd.f32x8.splat(GAPS.to_f32())
+    let deep = std.simd.f32x8.splat(DIRECTIONS.to_f32())
+    let (step_x, step_y) = (std.simd.f32x8.splat(cos), std.simd.f32x8.splat(0.0 - sin))
+    let ahead = std.simd.f32x8.splat(direction)
+    // Shares of the upper and lower, and of the left and right cells: a + b f.
+    let (ay, by) = (std.simd.f32x4.from_array([1.0, 1.0, 0.0, 0.0]), std.simd.f32x4.from_array([-1.0, -1.0, 1.0, 1.0]))
+    let (ax, bx) = (std.simd.f32x4.from_array([1.0, 0.0, 1.0, 0.0]), std.simd.f32x4.from_array([-1.0, 1.0, -1.0, 1.0]))
+
+    for row in 0..=2 * scale.far {
+        let dy = row.to_f32() - far
+        // Where the first pixel lies; 1 is the centre of the first cell.
+        let start_x = std.simd.f32x8.splat(sin * dy - cos * far + 2.5)
+        let start_y = std.simd.f32x8.splat(cos * dy + sin * far + 2.5)
+        let wy = std.simd.f32x8.splat(scale.far_weights[row])
+        let strength = s.strength[row * STRIDE..(row + 1) * STRIDE]
+        let turn = s.turn[row * STRIDE..(row + 1) * STRIDE]
+        let i: u64 = 0
+        while i <= 2 * scale.far {
+            let dx = std.simd.f32x8.load_slice(s.count, i)
+            let px = start_x + step_x * dx
+            let py = start_y + step_y * dx
+            let bits = ((px > zero) & (px < five) & (py > zero) & (py < five)).bitmask()
+            if bits != 0 {
+                let m = std.simd.f32x8.load_slice(strength, i) * std.simd.f32x8.load_slice(scale.far_weights, i) * wy
+                let rel = std.simd.f32x8.load_slice(turn, i) - ahead
+                let po = std.simd.f32x8.select(rel < zero, rel + one, rel) * eight
+                let (ix, iy, io) = (floor(px), floor(py), floor(po))
+                let place = std.simd.f32x8.to_array(((iy * across + ix) * deep + io) * eight)
+                let (fx, fy, fo) = (std.simd.f32x8.to_array(px - ix), std.simd.f32x8.to_array(py - iy), std.simd.f32x8.to_array(po - io))
+                let m = std.simd.f32x8.to_array(m)
+                while bits != 0 {
+                    let k = bits.trailing_zeros().to_u64()
+                    bits &= bits - 1
+                    let cells = (ay + by * std.simd.f32x4.splat(fy[k])) * (ax + bx * std.simd.f32x4.splat(fx[k])) * std.simd.f32x4.splat(m[k])
+                    let after = cells * std.simd.f32x4.splat(fo[k])
+                    let at = std.num.min(place[k].to_u32().to_u64(), SUMS - 8)
+                    (std.simd.f32x4.load_slice(sums, at) + (cells - after)).store_slice(mut sums, at)
+                    (std.simd.f32x4.load_slice(sums, at + 4) + after).store_slice(mut sums, at + 4)
+                }
+            }
+            i += 8
+        }
+    }
+
+    for y in 0..4 {
+        for x in 0..4 {
+            // The cell is the lower right one of the first gap, and so on.
+            let gaps: [u64; 4] = [gap(y + 1, x + 1), gap(y + 1, x) + 1, gap(y, x + 1) + 2, gap(y, x) + 3]
+            let to = (y * 4 + x) * 8
+            for o in 0..8 { out[to + o] = 0.0 }
+            for g in gaps {
+                for o in 0..DIRECTIONS {
+                    out[to + o % 8] += sums[g + o * 8]
+                    out[to + (o + 1) % 8] += sums[g + o * 8 + 4]
+                }
+            }
+        }
+    }
+    normalize(mut out)
+}
+
+@inline
+@overflow(wrap)
+priv fn gap(y: u64, x: u64) -> u64 { (y * GAPS + x) * DIRECTIONS * 8 }
+
+/// Of numbers from 0 to 2^22. Next to 2^23 there is no room for a fraction, so adding it rounds.
+/// (`f32x8.to_i32` converts one number at a time, which took most of the time of a descriptor.)
+@inline
+priv fn floor(v: simd<f32, 8>) -> simd<f32, 8> {
+    let big = std.simd.f32x8.splat(8_388_608.0)
+    let near = (v + big) - big
+    near - std.simd.f32x8.select(near > v, std.simd.f32x8.splat(1.0), std.simd.f32x8.splat(0.0))
+}
+
+/// Unit length, no value above 0.2, then the root of each one's share of the sum: distances
+/// between the results are Hellinger distances.
+@overflow(wrap)
+priv fn normalize(mut v: [f32]) -> bool {
+    let length = sum(v, true).sqrt()
+    if length < 1e-6 { return false }
+    let cap = std.simd.f32x8.splat(0.2)
+    let by = std.simd.f32x8.splat(length)
+    for i in 0..DESCRIPTOR / 8 {
+        std.simd.f32x8.min(std.simd.f32x8.load_slice(v, i * 8) / by, cap).store_slice(mut v, i * 8)
+    }
+    let by = std.simd.f32x8.splat(std.f32.max(sum(v, false), 1e-6))
+    for i in 0..DESCRIPTOR / 8 {
+        (std.simd.f32x8.load_slice(v, i * 8) / by).sqrt().store_slice(mut v, i * 8)
+    }
+    let by = std.simd.f32x8.splat(1.0 / std.f32.max(sum(v, true).sqrt(), 1e-6))
+    for i in 0..DESCRIPTOR / 8 {
+        (std.simd.f32x8.load_slice(v, i * 8) * by).store_slice(mut v, i * 8)
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn sum(v: [f32], squares: bool) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    for i in 0..v.len() / 8 {
+        let x = std.simd.f32x8.load_slice(v, i * 8)
+        acc = acc + (if squares { x * x } else { x })
+    }
+    acc.reduce_add()
+}
+
+/// Direction and descriptor of the feature at (`x`, `y`) of `img`. False when there is nothing to see.
+fn describe(img: [f32], w: u64, h: u64, x: f32, y: f32, scale: Scale, mut s: Scratch, mut out: [f32]) -> bool {
+    s.look(img, w, h, x.round().to_u64(), y.round().to_u64(), scale.far)
+    let direction = s.direction(scale)
+    s.describe(scale, direction, mut out)
+}

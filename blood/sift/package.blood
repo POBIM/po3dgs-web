@@ -1,0 +1,12 @@
+/// SIFT features and their matching for browsers that cannot run LoMa, as a WebAssembly module of its
+/// own: no host imports, no capabilities. The Rust original is `crates/pomap-core/src/sift.rs`.
+Package {
+    name: "po3dgs-sift"
+    version: "0.1.0"
+    entry: "po3dgs.sift.root"
+    // The language still changes with every release.
+    toolchain: "0.0.23"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["sift_*"] }
+}
