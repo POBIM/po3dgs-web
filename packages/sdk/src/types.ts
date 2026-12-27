@@ -24,8 +24,11 @@ export interface TrainConfig {
   exposure_compensation?: boolean;
   /** Fisheye photos: "gut" is the sharper 3D ray response, "ewa" is about a third faster. */
   renderer?: "gut" | "ewa";
-  /** "fast" trains coarse-to-fine; it needs photo sides divisible by 4. */
-  schedule?: "off" | "fast";
+  /**
+   * "coarse" trains the first half of the steps with photos of half the size. "fast" starts at a
+   * quarter of the size, and works back from half of the pixels only ("off").
+   */
+  schedule?: "off" | "coarse" | "fast";
   /** Passes over the photos before growth starts: 1.5, 2, 3 or 4 (2). */
   warmup_epochs?: number;
   /** Steps between refinements; 0 picks them from the number of photos. */
@@ -137,6 +140,8 @@ export interface StepStats {
   phase: TrainPhase;
   num_splats: number;
   view_index: number;
+  /** The photo was trained at `1/shrink` of its size; steps get slower when that reaches 1. */
+  shrink: number;
   /** The newest loss read back (see `loss_every`), usually that of the step before; NaN before the first one. */
   loss: number;
   /** The newest PSNR of a training photo, in dB. */

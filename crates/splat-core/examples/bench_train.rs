@@ -42,8 +42,7 @@ fn main() {
         image_files: &files(&root.join("images")), mask_files: &files(&root.join("masks")), max_dim, store: Default::default(),
     }, cfg.seed_limit()).unwrap();
     if let Some(s) = settings {
-        let divisible = data.views.iter().all(|v| v.width % 4 == 0 && v.height % 4 == 0);
-        cfg = s.plan(data.views.len(), divisible, u32::MAX as u64).unwrap().options;
+        cfg = s.plan(data.views.len(), u32::MAX as u64).unwrap().options;
     }
     println!("views {} seeds {} size {}x{} loaded in {:.1}s", data.views.len(), data.xyz.len() / 3,
         data.views[0].width, data.views[0].height, start.elapsed().as_secs_f64());

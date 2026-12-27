@@ -51,3 +51,28 @@ fn end_to_end_smoke_synthetic_train_and_ply_export() {
         assert!(ply.len() > 1000);
     });
 }
+
+/// Photos whose sides do not divide by the factors start coarse as well.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn coarse_to_fine_takes_photos_of_any_size() {
+    futures_lite::future::block_on(async {
+        let ctx = splat_core::initialize().await.expect("GPU init");
+        let cfg = splat_core::TrainConfig {
+            total_steps: 20,
+            max_splats: 5_000,
+            loss_every: 1,
+            resolution_schedule: "4:0.3,2:0.6".into(),
+            ..Default::default()
+        };
+        let mut trainer = splat_core::WebTrainerCore::create_synthetic(ctx.device, 4, 67, 50, cfg)
+            .await
+            .expect("Synthetic scene creation failed");
+        for step in 1..=20 {
+            let stats = trainer.step().await.expect("train step");
+            assert_eq!(stats.step, step);
+            assert!(stats.loss.is_finite() && stats.loss > 0.0, "step {step}: {}", stats.loss);
+        }
+        assert_eq!(trainer.render_view_rgba(0).await.expect("render").len(), 67 * 50 * 4);
+    });
+}

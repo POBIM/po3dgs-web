@@ -1,6 +1,6 @@
 //! Downscaled copies of the training views for a coarse-to-fine resolution
-//! schedule. Built once at load; the camera is shared because intrinsics are
-//! stored as field of view and a normalised principal point.
+//! schedule. The camera is shared because intrinsics are stored as field of
+//! view and a normalised principal point.
 use super::{
     manifest::View,
     mask::{MASK_SKY, window_mask},
@@ -8,41 +8,59 @@ use super::{
 use anyhow::{Result, ensure};
 use burn::tensor::TensorData;
 
-/// `factor`× box-downscaled copy of `view`. RGB is the block mean. A block is
-/// kept only when every source pixel is kept (`>= 128`), sky when every source
-/// pixel is sky (`64`), and ignored (`0`) otherwise; the SSIM window rule is
-/// re-derived at the new size so mask semantics match full resolution.
+/// What part of `from` source pixels each of `to` pixels covers: the first source pixel, and the share
+/// of every one from there. All shares are 1 when `to` divides `from`.
+fn spans(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
+    (0..to)
+        .map(|i| {
+            // In parts of a source pixel, `to` to each, so that the edges are exact.
+            let (start, end) = (i * from, (i + 1) * from);
+            let first = start / to;
+            let shares = (first..end.div_ceil(to)).map(|s| (((s + 1) * to).min(end) - (s * to).max(start)) as f32 / to as f32);
+            (first, shares.collect())
+        })
+        .collect()
+}
+
+/// Copy of `view` at `1/factor` of its size, each side rounded to whole pixels. RGB is the mean of
+/// the area a pixel covers, so it lines up with the source to the edges. A pixel is kept only when
+/// every source pixel it touches is kept (`>= 128`), sky when every one is sky (`64`), and ignored
+/// (`0`) otherwise; the SSIM window rule is re-derived at the new size so mask semantics match full
+/// resolution.
 pub fn downscale(view: &View, factor: u32) -> Result<View> {
     ensure!(factor >= 1, "downscale factor must be positive");
     let (w, h) = (view.width as usize, view.height as usize);
-    let k = factor as usize;
-    ensure!(w % k == 0 && h % k == 0, "{} is {w}x{h}, not divisible by {k}", view.name);
+    let size = |side: usize| ((side + factor as usize / 2) / factor as usize).max(1);
+    let (nw, nh) = (size(w), size(h));
     let packed = view.packed_data()?;
     let src = packed.as_slice::<i32>().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let (nw, nh) = (w / k, h / k);
+    let columns = spans(w, nw);
+    let share = (nw * nh) as f32 / (w * h) as f32;
     let mut rgb = Vec::with_capacity(nw * nh);
     let mut keep = Vec::with_capacity(nw * nh);
-    for y in 0..nh {
-        for x in 0..nw {
-            let mut sum = [0u32; 3];
-            let mut all_keep = true;
-            let mut all_sky = true;
-            for sy in y * k..(y + 1) * k {
-                for &p in &src[sy * w + x * k..sy * w + (x + 1) * k] {
-                    let p = p as u32;
-                    let a = (p >> 24) as u8;
-                    for (c, s) in sum.iter_mut().enumerate() {
-                        *s += (p >> (8 * c)) & 255;
-                    }
-                    all_keep &= a >= 128;
-                    all_sky &= a == MASK_SKY;
+    // Of one row: the sums, whether all is kept, and whether all is sky.
+    let mut row = vec![([0f32; 3], true, true); nw];
+    for (first, shares) in spans(h, nh) {
+        row.fill(([0.; 3], true, true));
+        for (sy, down) in (first..).zip(shares) {
+            let line = &src[sy * w..(sy + 1) * w];
+            for ((sum, all_keep, all_sky), (first, shares)) in row.iter_mut().zip(&columns) {
+                for (&p, across) in line[*first..].iter().zip(shares) {
+                    let [r, g, b, a] = p.to_le_bytes();
+                    let part = down * across;
+                    sum[0] += f32::from(r) * part;
+                    sum[1] += f32::from(g) * part;
+                    sum[2] += f32::from(b) * part;
+                    *all_keep &= a >= 128;
+                    *all_sky &= a == MASK_SKY;
                 }
             }
-            let n = (k * k) as u32;
-            rgb.push(sum.map(|s| ((s + n / 2) / n) as u8));
-            keep.push(if all_keep {
+        }
+        for (sum, all_keep, all_sky) in &row {
+            rgb.push(sum.map(|s| (s * share + 0.5) as u8));
+            keep.push(if *all_keep {
                 255u8
-            } else if all_sky {
+            } else if *all_sky {
                 MASK_SKY
             } else {
                 0
@@ -111,7 +129,29 @@ mod tests {
         assert_eq!((out[15] as u32) >> 24, 128, "SSIM window still touches the ignored block");
         assert!(half.masked);
         assert!(!half.has_sky);
-        assert!(downscale(&view, 3).is_err());
+    }
+
+    /// A ramp stays the same ramp, seen from the middle of each larger pixel: nothing moves.
+    #[test]
+    fn sides_that_do_not_divide_keep_the_picture_in_place() {
+        for (w, h, factor) in [(67usize, 45usize, 4u32), (66, 47, 4), (65, 43, 2), (64, 48, 4), (5, 3, 4)] {
+            let ramp = |x: f32, y: f32| [x * 3., y * 5., 200. - x - y];
+            let pixels = (0..w * h).map(|i| {
+                let [r, g, b] = ramp((i % w) as f32 + 0.5, (i / w) as f32 + 0.5).map(|v| v.round() as u8);
+                i32::from_le_bytes([r, g, b, 255])
+            });
+            let view = View::new("v".into(), Default::default(), w as u32, h as u32, pixels.collect(), false).unwrap();
+            let small = downscale(&view, factor).unwrap();
+            let (nw, nh) = (small.width as usize, small.height as usize);
+            assert!((nw as f32 - w as f32 / factor as f32).abs() <= 0.5 && (nh as f32 - h as f32 / factor as f32).abs() <= 0.5);
+            assert_eq!((small.camera, small.masked, small.l1_norm), (view.camera, false, 1.));
+            for (i, p) in small.packed.as_slice::<i32>().unwrap().iter().enumerate() {
+                let want = ramp(((i % nw) as f32 + 0.5) * w as f32 / nw as f32, ((i / nw) as f32 + 0.5) * h as f32 / nh as f32);
+                for (got, want) in p.to_le_bytes().into_iter().zip(want) {
+                    assert!((f32::from(got) - want).abs() <= 1.01, "{w}x{h}/{factor} at {i}: {got} for {want}");
+                }
+            }
+        }
     }
 
     #[test]

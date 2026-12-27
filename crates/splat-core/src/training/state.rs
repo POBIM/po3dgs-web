@@ -9,7 +9,9 @@ use rand::SeedableRng;
 pub(crate) struct Upcoming {
     pub index: usize,
     pub factor: u32,
+    /// Has to be made smaller by `shrink` to be at `1/factor` of the photo's size.
     pub view: View,
+    pub shrink: u32,
 }
 
 /// An [`Upcoming`] photo at its resolution, and on the GPU.
@@ -23,8 +25,8 @@ pub(crate) struct ReadyPhoto {
 impl Upcoming {
     /// `None` when it cannot be read: the step that needs the photo then tries again and reports why.
     pub fn load(self, device: &burn::tensor::Device) -> Option<ReadyPhoto> {
-        let Self { index, factor, view } = self;
-        let view = view.scaled(factor).ok()?;
+        let Self { index, factor, view, shrink } = self;
+        let view = view.scaled(shrink).ok()?;
         let photo = Tensor::from_data(view.packed_data().ok()?, device);
         Some(ReadyPhoto { index, factor, view, photo })
     }

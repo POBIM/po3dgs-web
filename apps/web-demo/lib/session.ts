@@ -85,6 +85,8 @@ export interface ModelSummary {
   psnr: number | null;
   /** Wall-clock time per step over the last second. One step's own time leaves out GPU work. */
   stepMs: number | null;
+  /** The steps so far train small photos, so those to come take longer. */
+  slowerLater: boolean;
 }
 
 /** A saved model or a model file on show, instead of one in training. */
@@ -109,6 +111,8 @@ export interface StudioState {
   settings: SettingsForm;
   /** Compare frames of a video and take the sharpest of each moment, not simply one at its time. */
   pickSharp: boolean;
+  /** Train the first half of the steps with photos of half the size. */
+  smallFirst: boolean;
   /** What to leave out of the photos. With nothing chosen the model for it is not even loaded. */
   leaveOut: MaskTargets;
   /** How stitched 360 degree pictures are cut into flat views. */
@@ -210,6 +214,7 @@ class StudioSession {
     profile: "balanced",
     settings: settingsOf("balanced"),
     pickSharp: false,
+    smallFirst: false,
     leaveOut: {},
     views: DEFAULT_VIEWS,
     staged: null,
@@ -389,13 +394,15 @@ class StudioSession {
     this.toast(this.t("toast.profile_switched", label));
   };
 
-  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera), pickSharp: false });
+  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera), pickSharp: false, smallFirst: false });
 
   editSetting = (key: keyof SettingsForm, value: string): void => {
     this.set({ settings: { ...this.state.settings, [key]: value } });
   };
 
   togglePickSharp = (): void => this.set({ pickSharp: !this.state.pickSharp });
+
+  toggleSmallFirst = (): void => this.set({ smallFirst: !this.state.smallFirst });
 
   toggleLeaveOut = (target: keyof MaskTargets): void => {
     this.leaveOutChosen = { ...this.leaveOutChosen, [target]: !this.state.leaveOut[target] };
@@ -410,7 +417,7 @@ class StudioSession {
   editViews = (views: Partial<ViewSettings>): void => this.set({ views: { ...this.state.views, ...views } });
 
   private get options() {
-    const { settings, profile, pickSharp } = this.state;
+    const { settings, profile, pickSharp, smallFirst } = this.state;
     const p = DEVICE_PROFILES[profile];
     return {
       maxDim: Number(settings.maxDim) || p.trainMaxDim,
@@ -421,6 +428,7 @@ class StudioSession {
       trainConfig: {
         iterations: Number(settings.iterations) || p.trainConfig.iterations,
         max_splats: Number(settings.maxSplats) || p.trainConfig.max_splats,
+        schedule: smallFirst ? ("coarse" as const) : ("off" as const),
       },
     };
   }
@@ -738,6 +746,7 @@ class StudioSession {
         loss: null,
         psnr: null,
         stepMs: null,
+        slowerLater: false,
       },
     });
     this.log(`Loaded ${this.state.scene}: ${views} views, ${trainer.numSplats.toLocaleString()} initial splats.`);
@@ -796,6 +805,7 @@ class StudioSession {
           loss: Number.isFinite(last.loss) ? last.loss : null,
           psnr: last.psnr,
           stepMs,
+          slowerLater: last.shrink > 1,
         },
       });
       if (now > this.cloudDue) void this.requestCloud();

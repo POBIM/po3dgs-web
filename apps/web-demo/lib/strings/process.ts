@@ -15,6 +15,7 @@ export const processStrings = {
   "proc.stat.points": ["จุด 3 มิติ", "3D points"],
   "proc.stat.splats": ["Splat", "Splats"],
   "proc.stat.eta_short": ["เหลือ", "ETA"],
+  "proc.stat.eta_least": ["เหลืออย่างน้อย", "At least"],
   "proc.action.log_show": ["แสดงบันทึก", "Show log"],
   "proc.action.log_hide": ["ซ่อนบันทึก", "Hide log"],
 

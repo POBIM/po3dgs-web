@@ -14,7 +14,9 @@ const SH_BYTES_PER_SPLAT: u64 = 48 * 4;
 #[serde(rename_all = "snake_case")]
 pub enum Schedule {
     Off,
-    /// Coarse-to-fine, with half the pixels in the backward pass.
+    /// The first half of the steps with photos of half the size, which take a quarter of the pixels.
+    Coarse,
+    /// The desktop's: starts at a quarter of the size, with half the pixels in the backward pass.
     Fast,
 }
 
@@ -96,9 +98,9 @@ fn balanced_steps(total: u32, views: usize, epochs: f64, max_splats: u32, refine
 }
 
 impl TrainSettings {
-    /// The trainer options for `views` photos, `divisible` when every side is a multiple of 4.
-    /// `max_binding` is the adapter's largest storage buffer in bytes; the splats must fit it.
-    pub fn plan(&self, views: usize, divisible: bool, max_binding: u64) -> Result<Plan> {
+    /// The trainer options for `views` photos. `max_binding` is the adapter's largest storage
+    /// buffer in bytes; the splats must fit it.
+    pub fn plan(&self, views: usize, max_binding: u64) -> Result<Plan> {
         let mut notes = Vec::new();
         let fits = u32::try_from(max_binding / SH_BYTES_PER_SPLAT).unwrap_or(u32::MAX);
         let max_splats = self.max_splats.min(fits);
@@ -142,7 +144,12 @@ impl TrainSettings {
             total_steps: total,
             max_splats: train_max_splats,
             target_splats,
-            resolution_schedule: if fast && divisible { "4:0.2,2:0.5".into() } else { String::new() },
+            resolution_schedule: match self.schedule {
+                Schedule::Off => "",
+                Schedule::Coarse => "2:0.5",
+                Schedule::Fast => "4:0.2,2:0.5",
+            }
+            .into(),
             bwd_pixel_stride: if fast { 2 } else { 1 },
             hard_view_fraction: if views >= 500 { 0.25 } else { 0.0 },
             pose_lr: 1e-4,
@@ -155,7 +162,7 @@ impl TrainSettings {
 
     /// Seeds to load for this run, before the number of views is known.
     pub fn seed_limit(&self, max_binding: u64) -> Result<usize> {
-        Ok(self.plan(1, false, max_binding)?.options.seed_limit())
+        Ok(self.plan(1, max_binding)?.options.seed_limit())
     }
 }
 
@@ -191,45 +198,46 @@ mod tests {
     /// Worked out from `PO3DGS/src/engine/posplats.rs::plan`.
     #[test]
     fn defaults_match_the_desktop_plan() {
-        let p = TrainSettings::default().plan(60, true, GIB4).unwrap().options;
+        let p = TrainSettings::default().plan(60, GIB4).unwrap().options;
         assert_eq!((p.total_steps, p.max_splats, p.target_splats), (20_000, 9_300_000, 6_000_000));
         assert_eq!((p.pose_lr, p.bwd_pixel_stride, p.hard_view_fraction, p.post_growth_keep), (1e-4, 1, 0., 1.));
         assert_eq!(p.policy["growth_edge_weight"], 2.0);
         assert!(p.resolution_schedule.is_empty());
 
         // 1,000 views: 26 epochs of Compact Sharp beat 20 + 1.625 epochs of the splat budget.
-        let p = TrainSettings::default().plan(1000, true, GIB4).unwrap().options;
+        let p = TrainSettings::default().plan(1000, GIB4).unwrap().options;
         assert_eq!((p.total_steps, p.hard_view_fraction), (26_000, 0.25));
-        let p = settings(json!({"compact_sharp": false})).plan(1200, true, GIB4).unwrap().options;
+        let p = settings(json!({"compact_sharp": false})).plan(1200, GIB4).unwrap().options;
         assert_eq!((p.total_steps, p.max_splats, p.target_splats, p.post_growth_keep), (24_000, 6_000_000, 0, 0.85));
     }
 
     #[test]
     fn short_runs_are_raised_to_what_growth_needs() {
-        let plan = settings(json!({"iterations": 600, "max_splats": 100_000})).plan(20, true, GIB4).unwrap();
+        let plan = settings(json!({"iterations": 600, "max_splats": 100_000})).plan(20, GIB4).unwrap();
         // 150-step interval: 1,000 + 20 refinements.
         assert_eq!(plan.options.total_steps, 4000);
         assert_eq!(plan.notes.len(), 1);
-        let p = settings(json!({"refine_every": 400})).plan(60, true, GIB4).unwrap().options;
+        let p = settings(json!({"refine_every": 400})).plan(60, GIB4).unwrap().options;
         assert_eq!((p.total_steps, &p.policy["refine_every"]), (40_000, &json!(400)));
     }
 
     #[test]
-    fn small_adapters_lower_the_cap_and_fast_needs_divisible_views() {
-        let plan = TrainSettings::default().plan(60, true, 128 << 20).unwrap();
+    fn small_adapters_lower_the_cap_and_fast_starts_coarse() {
+        let plan = TrainSettings::default().plan(60, 128 << 20).unwrap();
         assert_eq!((plan.options.max_splats, plan.options.target_splats), (699_050, 0));
         assert_eq!(plan.notes.len(), 1);
         let fast = settings(json!({"schedule": "fast", "renderer": "ewa"}));
-        let p = fast.plan(60, true, GIB4).unwrap().options;
+        let p = fast.plan(60, GIB4).unwrap().options;
         assert_eq!((p.resolution_schedule.as_str(), p.bwd_pixel_stride, &p.policy["projection"]), ("4:0.2,2:0.5", 2, &json!("ewa")));
-        assert!(fast.plan(60, false, GIB4).unwrap().options.resolution_schedule.is_empty());
+        let p = settings(json!({"schedule": "coarse"})).plan(60, GIB4).unwrap().options;
+        assert_eq!((p.resolution_schedule.as_str(), p.bwd_pixel_stride), ("2:0.5", 1));
     }
 
     #[test]
     fn advanced_options_win_and_typos_are_refused() {
         let s = settings(json!({"advanced": {"total_steps": 300, "policy": {"exposure_version": 4}}}));
-        let p = s.plan(60, true, GIB4).unwrap().options;
+        let p = s.plan(60, GIB4).unwrap().options;
         assert_eq!((p.total_steps, &p.policy["exposure_version"], &p.policy["growth_edge_weight"]), (300, &json!(4), &json!(2.0)));
-        assert!(settings(json!({"advanced": {"total_step": 300}})).plan(60, true, GIB4).is_err());
+        assert!(settings(json!({"advanced": {"total_step": 300}})).plan(60, GIB4).is_err());
     }
 }
