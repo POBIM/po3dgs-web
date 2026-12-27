@@ -214,7 +214,7 @@ class StudioSession {
     profile: "balanced",
     settings: settingsOf("balanced"),
     pickSharp: false,
-    smallFirst: false,
+    smallFirst: true,
     leaveOut: {},
     views: DEFAULT_VIEWS,
     staged: null,
@@ -394,7 +394,7 @@ class StudioSession {
     this.toast(this.t("toast.profile_switched", label));
   };
 
-  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera), pickSharp: false, smallFirst: false });
+  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera), pickSharp: false, smallFirst: true });
 
   editSetting = (key: keyof SettingsForm, value: string): void => {
     this.set({ settings: { ...this.state.settings, [key]: value } });
