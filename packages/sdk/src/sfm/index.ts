@@ -13,8 +13,8 @@ export interface SfmOptions {
   /** Folder with the LoMa models (`manifest.json` and the files it names); without it SIFT is used. */
   lomaModelUrl?: string;
   /**
-   * Experimental: the file `npm run build:blood` writes, a faster SIFT. Only matters where SIFT is
-   * used; without it, or when it does not load, the SIFT inside the mapper is.
+   * Experimental: the file `npm run build:blood` writes, SIFT in another language. Only matters where
+   * SIFT is used; without it, or when it does not load, the SIFT inside the mapper is.
    */
   bloodSiftUrl?: string;
   /**

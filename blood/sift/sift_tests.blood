@@ -123,6 +123,9 @@ test "too few features and too large values" {
     let large = units([0, 1, 2, 3])
     large[5] = 2.0
     assert match_descriptors(large, units([0, 1, 2, 3]), 0.8, mut out) is .None
+    // Each value is small enough here, but not all of them together.
+    for i in 0..DESCRIPTOR { large[i] = 0.3 }
+    assert match_descriptors(large, units([0, 1, 2, 3]), 0.8, mut out) is .None
     large[5] = std.f32.NAN
     assert match_descriptors(large, units([0, 1, 2, 3]), 0.8, mut out) is .None
 }

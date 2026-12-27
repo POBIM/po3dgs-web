@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Compares three SIFT modules in Node, one thread each: the one in the mapper, the one written in
-// Blood, and the algorithm of the latter in Rust.
+// Compares the SIFT in the mapper with the one written in Blood, in Node with one thread each.
 //
-//   npm run build:wasm && node scripts/build-blood.mjs --twin
+//   npm run build:wasm && npm run build:blood
 //   node blood/bench/bench.mjs [first.ppm second.ppm]
 //
 // Without two photos of the same thing (binary PPM) it draws a surface and looks at it twice. It
 // fails when Blood's features or matches are not those of the mapper.
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { bloodSift } from "../../packages/sdk/src/sfm/sift-blood.ts";
@@ -64,6 +63,15 @@ const kb = (bytes) => (bytes / 1000).toFixed(0);
 
 const mapper = await import(file(`${MAPPER}.js`));
 await mapper.default({ module_or_path: readFileSync(file(`${MAPPER}_bg.wasm`)) });
+const blood = file("apps/web-demo/public/blood/sift.wasm");
+let memory;
+// The wrapper of the app keeps the memory to itself, so this looks at the instance it makes.
+const { Instance } = WebAssembly;
+WebAssembly.Instance = function (...args) {
+  const instance = new Instance(...args);
+  memory = instance.exports.memory;
+  return instance;
+};
 const engines = [
   {
     name: "Rust, in the mapper",
@@ -77,28 +85,8 @@ const engines = [
     match: mapper.matchSift,
     memory: () => mapper.memoryBytes(),
   },
+  { name: "Blood", path: blood, ...bloodSift(new WebAssembly.Module(readFileSync(blood))), memory: () => memory.buffer.byteLength },
 ];
-for (const [name, path] of [
-  ["Blood", "apps/web-demo/public/blood/sift.wasm"],
-  ["Rust, Blood's algorithm", "target/sift-twin/wasm32-unknown-unknown/release/sift_twin.wasm"],
-]) {
-  if (!existsSync(file(path))) {
-    console.log(`${name}: not built`);
-    continue;
-  }
-  const module = new WebAssembly.Module(readFileSync(file(path)));
-  let memory;
-  // The wrapper of the app keeps the memory to itself, so this looks at the instance it makes.
-  const { Instance } = WebAssembly;
-  WebAssembly.Instance = function (...args) {
-    const instance = new Instance(...args);
-    memory = instance.exports.memory;
-    return instance;
-  };
-  const engine = bloodSift(module);
-  WebAssembly.Instance = Instance;
-  engines.push({ name, path: file(path), ...engine, memory: () => memory.buffer.byteLength });
-}
 
 const photos = process.argv.length > 3 ? process.argv.slice(2, 4).map(readPpm) : [draw(1280, 960, false), draw(1280, 960, true)];
 
@@ -157,11 +145,8 @@ function shared(mine, other) {
   return count / mine.scores.length;
 }
 
-let wrong = false;
-for (const engine of engines.slice(1)) {
-  const found = engine.features.map((f, i) => shared(f, engines[0].features[i]));
-  const same = engine.matches.length === engines[0].matches.length && engine.matches.every((v, i) => v === engines[0].matches[i]);
-  console.log(`${engine.name}: ${found.map((s) => `${(100 * s).toFixed(2)} %`).join(" and ")} of the features are the mapper's; matches of the same features are ${same ? "identical" : "DIFFERENT"}`);
-  if (!same || found.some((s) => s < 0.995)) wrong = true;
-}
-if (wrong) process.exitCode = 1;
+const [rust, other] = engines;
+const found = other.features.map((f, i) => shared(f, rust.features[i]));
+const same = other.matches.length === rust.matches.length && other.matches.every((v, i) => v === rust.matches[i]);
+console.log(`${found.map((s) => `${(100 * s).toFixed(2)} %`).join(" and ")} of Blood's features are the mapper's; matches of the same features are ${same ? "identical" : "DIFFERENT"}`);
+if (!same || found.some((s) => s < 0.995)) process.exitCode = 1;

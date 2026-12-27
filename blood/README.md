@@ -6,7 +6,7 @@ Blood is an early pre-alpha language (0.0.23 here) that promises no compatibilit
 
 ## What it covers
 
-`sift/` finds the features of a photo and matches those of two photos: what `crates/pomap-core/src/sift.rs` does where a browser cannot run the LoMa networks. It becomes a WebAssembly module of its own, 72 kB (31 kB with gzip), that asks nothing of its host.
+`sift/` finds the features of a photo and matches those of two photos: what `crates/pomap-core/src/sift.rs` does where a browser cannot run the LoMa networks, with the same algorithm. It becomes a WebAssembly module of its own, 72 kB (31 kB with gzip), that asks nothing of its host.
 
 The rest of the app stays as it is:
 
@@ -15,28 +15,29 @@ The rest of the app stays as it is:
 
 ## Results
 
-Measured on 2026-12-27 on a cloud machine with 4 virtual cores (Xeon, 2.3 GHz). The module finds the mapper's features (at least 99.9 % of them, at the same place with the same descriptor) and gives identical matches for the same descriptors.
+**With the same algorithm, Blood is about as fast as Rust here.** The first version of this module was about five times as fast at finding features and nearly three times at matching as the Rust one of that time. That came from its algorithm, so the algorithm moved into `sift.rs`, and since then there is little between them.
+
+Measured on 2026-12-27 on a cloud machine with 4 virtual cores (Xeon, 2.3 GHz). Both find the same features (at least 99.9 % of them at the same place with the same descriptor) and give identical matches for the same descriptors.
 
 One thread, Node 22, a pair of 1280 × 960 pictures made of photos, 3000 features each:
 
 | | features of a photo | matching a pair | memory |
 | --- | --- | --- | --- |
-| Rust, in the mapper today | 409 ms | 111 ms | 90 MiB |
-| **Blood** | 74 ms | 41 ms | 41 MiB |
-| Rust with Blood's algorithm | 70 ms | 36 ms | 42 MiB |
+| Rust before | 406 ms | 107 ms | 90 MiB |
+| Rust now | 72 ms | 38 ms | 40 MiB |
+| Blood | 71 ms | 40 ms | 40 MiB |
 
-**The last row is the one to remember: the gain comes from the algorithm, not from the language.** This version blurs row by row instead of picture by picture, keeps three layers instead of all, works out gradients only around features, compares descriptors as 16-bit whole numbers and uses SIMD throughout. `bench/rust-twin` does the same in Rust and is a little faster still.
-
-Placing the cameras of 16 photos (1600 × 1200, a rendered room whose cameras are known) in Chromium 159, from the choice of the photos to the finished cameras:
+Placing the cameras of 16 photos (1600 × 1200, a rendered room whose cameras are known) in Chromium 159 with one thread, from the choice of the photos to the finished cameras:
 
 | | features | matching | all | placed | error of the rotation between two cameras, median |
 | --- | --- | --- | --- | --- | --- |
-| Rust, one thread | 6.9 s | 8.5 s | 21.1 s | 16 of 16 | 0.01° |
-| **Blood**, one thread | 2.2 s | 3.9 s | 11.0 s | 16 of 16 | 0.01° |
-| Rust, mapper with threads | 6.3 s | 8.6 s | 19.4 s | 16 of 16 | 0.01° |
-| **Blood**, mapper with threads | 1.8 s | 3.7 s | 8.8 s | 16 of 16 | 0.01° |
+| Rust before | 7.1 s | 9.0 s | 22.1 s | 16 of 16 | 0.01° |
+| Rust now | 2.5 s | 4.6 s | 12.0 s | 16 of 16 | 0.01° |
+| Blood | 2.3 s | 4.0 s | 11.2 s | 16 of 16 | 0.01° |
 
-These are single runs of a script that is not in this repository. Not measured: other browsers, phones, and the training that follows, for which that machine has no GPU.
+The second table is from a script that is not in this repository, with one or two runs each. Not measured: other browsers, phones, and the training that follows, for which that machine has no GPU.
+
+What the algorithm does differently: it blurs row by row instead of picture by picture, keeps three layers instead of all, works out gradients only around features, compares descriptors as 16-bit whole numbers first, and uses SIMD throughout.
 
 ## Build and use
 
@@ -64,6 +65,6 @@ With the SDK, pass `sfm: { bloodSiftUrl: "/blood/sift.wasm" }` without a `lomaMo
 (cd blood/sift && blood test && blood lint)
 npm --workspace packages/sdk test       # includes the module once it is built
 
-npm run build:wasm && npm run build:blood -- --twin
+npm run build:wasm && npm run build:blood
 node blood/bench/bench.mjs              # or with two photos of the same thing as .ppm files
 ```

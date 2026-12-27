@@ -11,7 +11,7 @@ upstream code under MIT alone.
 | --- | --- | --- |
 | `crates/pomap-core/` (except `src/sift.rs`), `crates/pomap-wasm/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) at `f4d9086`, or written for it here |
 | `crates/pomap-core/src/sift.rs` | MIT | Original `po3dgs-web` code |
-| `blood/` | MIT | Original `po3dgs-web` code, written after `crates/pomap-core/src/sift.rs` |
+| `blood/` | MIT | Original `po3dgs-web` code, the algorithm of `crates/pomap-core/src/sift.rs` |
 | `packages/sdk/src/loma/`, `packages/sdk/src/sfm/guided.ts`, `tools/loma-bench/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) |
 | `packages/sdk/src/masks/` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0), or written for it here |
 | `packages/sdk/src/cameras/{container,detect,layout,lenses,projector}.ts` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0) at `f4d9086` |

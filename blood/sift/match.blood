@@ -12,17 +12,19 @@ struct Rounded {
     weight: i64
 }
 
-/// Nothing when a value does not fit.
+/// Nothing when one is clearly longer than a unit vector, so that a product could overflow.
 @overflow(wrap)
 priv fn Rounded.of(v: [f32]) -> Option<Rounded> {
     let values: Vec<i16> = Vec.filled<i16>(v.len(), 0)
     let weight: i64 = 0
     for i in 0..v.len() / DESCRIPTOR {
         let sum: i64 = 0
+        let square: f32 = 0.0
         for j in i * DESCRIPTOR..(i + 1) * DESCRIPTOR {
+            square += v[j] * v[j]
+            // Not a number is not less either.
+            if !(square < 2.0) { return .None }
             let x = v[j] * UNIT
-            // Not a number fails this too.
-            if !(x.abs() < 23000.0) { return .None }
             let q = (if x < 0.0 { x - 0.5 } else { x + 0.5 }).to_i32()
             values[j] = q.to_i16()
             sum += q.abs().to_i64()
@@ -173,7 +175,7 @@ priv fn Best.offer(mut best: Best, j: u64, score: f32, slack: i64) {
 ///
 /// The products of all pairs are first taken in whole numbers, which is quick and right to within a
 /// known error. Only pairs that this error leaves open are looked at exactly, so the result is that
-/// of comparing all of them exactly. `.None` when values are far beyond those of unit vectors.
+/// of comparing all of them exactly. `.None` when descriptors are not of unit length.
 @overflow(wrap)
 fn match_descriptors(a: [f32], b: [f32], ratio: f32, mut out: [u32]) -> Option<u64> {
     let (na, nb) = (a.len() / DESCRIPTOR, b.len() / DESCRIPTOR)

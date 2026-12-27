@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 /**
- * SIFT from the WebAssembly module that `npm run build:blood` makes of `blood/sift`. It finds what
- * the one inside the mapper's module finds, in less time and memory. An experiment: the language it
- * is written in, Blood, is not stable yet, so it only runs where asked to.
+ * SIFT from the WebAssembly module that `npm run build:blood` makes of `blood/sift`. It does what the
+ * one inside the mapper's module does, in about the same time. An experiment: the language it is written
+ * in, Blood, is not stable yet, so it only runs where asked to.
  */
 import type { SiftEngine } from "./sift";
 
