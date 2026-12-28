@@ -3,19 +3,13 @@
  * Fills a model up with points: a network tells the depth of every pixel, the points that the mapper
  * measured say how far that is, and only what several photos agree on is kept.
  */
-import { fitDepth, nearest } from "./fit";
+import { nearest } from "./fit";
 import { choosePhotos, groupViews, overlaps, seenBy, witnesses } from "./groups";
 import type { Model, Photo } from "./model";
 import type { DepthMap } from "./net";
-import { APART, Cloud, quantile, type Sheet, sheetOf, thin, vote } from "./votes";
+import type { FitJob, Picture } from "./tasks";
+import { APART, type Cloud, join, quantile, type Seen, type Sheet, thin } from "./votes";
 import { type View, viewsOf } from "./views";
-
-export interface Picture {
-  /** Red, green, blue and anything for every pixel of the view. */
-  rgba: Uint8Array<ArrayBuffer>;
-  /** 0 for pixels that show no scene, such as people and the sky. */
-  keep: Uint8Array | null;
-}
 
 export interface FillOptions {
   /** Pixels along the longer side of what the network looks at. */
@@ -26,11 +20,13 @@ export interface FillOptions {
   pictures: number;
   /** Points that are added at most. */
   points: number;
-  read(view: View, photo: Photo): Promise<Picture>;
-  /** Pictures that are read at a time. */
-  atOnce?: number;
+  /** Reads some views of a photo. */
+  read(photo: Photo, views: View[]): Promise<Picture[]>;
   /** Gives the depth of one picture after the other to `take`. */
   look(width: number, height: number, pictures: Uint8Array<ArrayBuffer>[], take: (i: number, map: DepthMap) => void): Promise<void>;
+  /** `fit` and `vote` of `tasks.ts` and `votes.ts`, in another thread perhaps. */
+  fit(job: FitJob): Promise<Sheet>;
+  vote(me: Seen<Sheet>, others: Seen[]): Promise<Cloud>;
   onProgress?(done: number, total: number): void;
   signal?: AbortSignal;
 }
@@ -54,7 +50,7 @@ const BEYOND = 2;
 const WITNESSES = 20;
 
 export async function fillModel(model: Model, options: FillOptions): Promise<Filling> {
-  const { long, group: size, read, look, atOnce = 1, onProgress, signal } = options;
+  const { long, group: size, look, onProgress, signal } = options;
   const cuts = viewsOf(model.photos[0], 0, long).length;
   const all = choosePhotos(model, Math.ceil(options.pictures / cuts)).flatMap((i) => viewsOf(model.photos[i], i, long));
   const places = seenBy(model, all);
@@ -62,52 +58,71 @@ export async function fillModel(model: Model, options: FillOptions): Promise<Fil
   const views = used.map((i) => all[i]);
   const seen = used.map((i) => places[i]);
   const overlap = overlaps(model, views, seen);
-  const sheets: (Sheet | null)[] = views.map(() => null);
+  const sheets: Sheet[] = [];
 
   const sizes = new Map<string, number[]>();
   views.forEach(({ width, height }, i) => sizes.set(`${width}x${height}`, [...(sizes.get(`${width}x${height}`) ?? []), i]));
   const groups = [...sizes.values()].flatMap((among) => groupViews(overlap, among, size));
   let done = 0;
-  const step = async () => {
+  const step = () => {
+    signal?.throwIfAborted();
     onProgress?.(++done, 2 * views.length);
-    // So that a message to stop gets through, and the graphics card gets its next work.
-    await new Promise((resume) => setTimeout(resume));
     signal?.throwIfAborted();
   };
 
-  const fit = async (members: number[], pictures: Picture[], maps: DepthMap[]) => {
-    const sure = quantile(maps.flatMap(({ confidence }) => Array.from({ length: 4096 }, (_, i) => confidence[Math.floor(((i + 0.5) * confidence.length) / 4096)])), UNSURE);
-    for (const [k, i] of members.entries()) {
-      const { depth, confidence } = maps[k];
-      const { width, height } = views[i];
-      const anchors = nearest(seen[i], width);
-      fitDepth(depth, width, height, anchors);
-      sheets[i] = sheetOf(depth, confidence, pictures[k].rgba, pictures[k].keep, views[i], { confidence: sure, far: BEYOND * quantile(anchors.z, 0.98) });
-      await step();
-    }
-  };
-  // While the graphics card looks at a group, the one before is fitted.
-  let fitting = Promise.resolve();
-  for (const { views: members, own } of groups) {
+  const read = async (members: number[]): Promise<Picture[]> => {
     const pictures: Picture[] = [];
-    for (let from = 0; from < members.length; from += atOnce) {
-      pictures.push(...(await Promise.all(members.slice(from, from + atOnce).map((i) => read(views[i], model.photos[views[i].photo])))));
-      signal?.throwIfAborted();
-    }
+    const photos = new Map<number, number[]>();
+    members.forEach((i, k) => photos.set(views[i].photo, [...(photos.get(views[i].photo) ?? []), k]));
+    await Promise.all(
+      Array.from(photos, async ([photo, places]) => {
+        const some = await options.read(model.photos[photo], places.map((k) => views[members[k]]));
+        places.forEach((k, n) => (pictures[k] = some[n]));
+      })
+    );
+    return pictures;
+  };
+  const fit = async (members: number[], pictures: Picture[], maps: DepthMap[]) => {
+    const confidence = quantile(maps.flatMap(({ confidence }) => Array.from({ length: 4096 }, (_, i) => confidence[Math.floor(((i + 0.5) * confidence.length) / 4096)])), UNSURE);
+    await Promise.all(
+      members.map(async (i, k) => {
+        const anchors = nearest(seen[i], views[i].width);
+        sheets[i] = await options.fit({ view: views[i], anchors, map: maps[k], picture: pictures[k], limits: { confidence, far: BEYOND * quantile(anchors.z, 0.98) } });
+        step();
+      })
+    );
+  };
+  /** Work that goes on beside the graphics card's; if it fails, that shows when it is waited for. */
+  const beside = <T>(work: Promise<T>): Promise<T> => {
+    work.catch(() => undefined);
+    return work;
+  };
+  // While the graphics card looks at a group, the next one is read and the one before is fitted.
+  let reading = groups.length ? beside(read(groups[0].views)) : null;
+  let fitting = Promise.resolve();
+  for (const [g, { views: members, own }] of groups.entries()) {
+    const pictures = await reading!;
+    signal?.throwIfAborted();
+    reading = g + 1 < groups.length ? beside(read(groups[g + 1].views)) : null;
     const maps: DepthMap[] = [];
-    const looking = look(views[members[0]].width, views[members[0]].height, pictures.map((p) => p.rgba), (i, map) => void (i < own && (maps[i] = map)));
-    await Promise.all([looking, fitting]);
-    fitting = fit(members.slice(0, own), pictures, maps);
-    fitting.catch(() => undefined);
+    const { width, height } = views[members[0]];
+    await look(width, height, pictures.map((p) => p.rgba), (i, map) => void (i < own && (maps[i] = map)));
+    await fitting;
+    fitting = beside(fit(members.slice(0, own), pictures, maps));
   }
   await fitting;
 
   const others = witnesses(overlaps(model, views, seen, APART), WITNESSES);
-  const cloud = new Cloud();
-  for (let i = 0; i < views.length; i++) {
-    vote(views, sheets, i, others[i], cloud);
-    await step();
-  }
+  const surface = (i: number): Seen => ({ view: views[i], sheet: { inverse: sheets[i].inverse, unit: sheets[i].unit } });
+  const cloud = join(
+    await Promise.all(
+      views.map(async (view, i) => {
+        const some = await options.vote({ view, sheet: sheets[i] }, others[i].map(surface));
+        step();
+        return some;
+      })
+    )
+  );
   const kept = thin(cloud, model.points, options.points);
   const points = new Float32Array(3 * kept.length);
   const colors = new Uint8Array(3 * kept.length);

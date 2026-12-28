@@ -18,6 +18,8 @@ const TEAR = 0.015;
 /** Errors of the points that count as small, as a share of the depth. */
 const FINE = 0.01;
 const ROUNDS = 4;
+/** Share of what the factors of the solver leave out that their diagonal makes up for; near 1 it needs the fewest rounds. */
+const LEFT_OUT = 0.99;
 const { abs, exp, log, max, min, sqrt } = Math;
 
 export function median(values: ArrayLike<number>): number {
@@ -144,7 +146,25 @@ export function fitDepth(depth: Float32Array, width: number, height: number, { u
     for (let i = 0; i < count; i++) add(i, weight[i] * read(i, x), to);
   };
   const diagonal = new Float64Array(n);
-  const [residual, way, moved] = [new Float64Array(n), new Float64Array(n), new Float64Array(n)];
+  const [residual, way, moved, pivots, eased] = Array.from({ length: 5 }, () => new Float64Array(n));
+  /** Nearly the bend that would take the residual away, and how far that goes along with it. */
+  const ease = () => {
+    for (let i = 0; i < n; i++) {
+      let force = residual[i];
+      if (i > 0) force += right[i - 1] * eased[i - 1];
+      if (i >= w) force += down[i - w] * eased[i - w];
+      eased[i] = force * pivots[i];
+    }
+    let along = 0;
+    for (let i = n - 1; i >= 0; i--) {
+      let force = 0;
+      if (i < n - 1) force += right[i] * eased[i + 1];
+      if (i < n - w) force += down[i] * eased[i + w];
+      eased[i] += force * pivots[i];
+      along += residual[i] * eased[i];
+    }
+    return along;
+  };
   const solve = () => {
     diagonal.fill(1e-3);
     for (let i = 0; i < n; i++) {
@@ -161,13 +181,17 @@ export function fitDepth(depth: Float32Array, width: number, height: number, { u
     let goal = 0;
     for (const x of residual) goal += x * x;
     apply(sheet, moved);
-    let rho = 0;
+    for (let i = 0; i < n; i++) residual[i] -= moved[i];
+    // Factors that nearly give the sheet back from its pull; what they leave out is taken off the diagonal.
     for (let i = 0; i < n; i++) {
-      residual[i] -= moved[i];
-      way[i] = residual[i] / diagonal[i];
-      rho += residual[i] * way[i];
+      let pivot = diagonal[i];
+      if (i > 0) pivot -= right[i - 1] * pivots[i - 1] * (right[i - 1] + LEFT_OUT * down[i - 1]);
+      if (i >= w) pivot -= down[i - w] * pivots[i - w] * (down[i - w] + LEFT_OUT * right[i - w]);
+      pivots[i] = 1 / max(pivot, 0.1 * diagonal[i]);
     }
-    for (let round = 0; round < 400; round++) {
+    let rho = ease();
+    way.set(eased);
+    for (let round = 0; round < 1000; round++) {
       let size = 0;
       for (const x of residual) size += x * x;
       if (!(size > 1e-6 * goal)) return;
@@ -175,13 +199,12 @@ export function fitDepth(depth: Float32Array, width: number, height: number, { u
       let along = 0;
       for (let i = 0; i < n; i++) along += way[i] * moved[i];
       const step = rho / along;
-      let next = 0;
       for (let i = 0; i < n; i++) {
         sheet[i] += step * way[i];
         residual[i] -= step * moved[i];
-        next += residual[i] ** 2 / diagonal[i];
       }
-      for (let i = 0; i < n; i++) way[i] = residual[i] / diagonal[i] + (next / rho) * way[i];
+      const next = ease();
+      for (let i = 0; i < n; i++) way[i] = eased[i] + (next / rho) * way[i];
       rho = next;
     }
   };
