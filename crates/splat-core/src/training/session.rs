@@ -478,10 +478,20 @@ impl Session {
                 let sample = saturation::Sample {
                     step, before: stats.before, after: stats.total_splats, split: stats.num_added, budget: stats.split_budget,
                 };
-                let late = self.trainer.late_anneal();
-                saturated = self.trainer.saturation.observe_for_views(&self.config, sample, late, target, n);
+                if self.factor_at(step) > 1 {
+                    // Small photos have nothing left to grow by: go on with the full ones now.
+                    if self.trainer.saturation.observe_small(&self.config, sample) {
+                        self.levels.clear();
+                    }
+                } else {
+                    let late = self.trainer.late_anneal();
+                    saturated = self.trainer.saturation.observe_for_views(&self.config, sample, late, target, n);
+                }
             }
             refine = Some(stats);
+        }
+        if self.factor_at(step) < factor {
+            self.trainer.saturation.sharpen(step);
         }
         if self.config.end_cleanup > 0. && !self.cleaned && !coarse && self.growth_over() {
             self.cleaned = true;
