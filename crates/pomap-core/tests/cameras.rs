@@ -279,13 +279,6 @@ fn two_fixed_lenses_are_placed_as_one_camera() {
 }
 
 #[test]
-fn the_centre_of_each_lens_is_found() {
-    // A lens seldom sits over the very middle of its sensor; the session starts from there.
-    let lens = |cx: f64, cy: f64| vec![438., 438., cx, cy, 0.062, 0.0019, -0.0038, -0.0006];
-    place_two_lenses([lens(809., 792.), lens(794., 806.5)], None);
-}
-
-#[test]
 fn lenses_with_a_known_model_stay_close_to_it() {
     // About those of an Insta360 X5: unlike a DJI Osmo 360, and a little beside the middle.
     let lens = |focal: f64, cx: f64, cy: f64, k1: f64| vec![focal, focal, cx, cy, k1, 0.0243, -0.0091, 0.0005];

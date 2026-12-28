@@ -11,11 +11,6 @@
 //! the threshold, not the 3% ceiling or the cap, is what holds growth back. A run at
 //! its splat cap also qualifies. Checked only after [`min_step`].
 //!
-//! Photos that are trained at a part of their size first have less to show, so growth
-//! runs out of errors early there. That ends the small photos, not the run: it goes on
-//! with the full ones ([`Saturation::sharpen`]), and only what growth does with those,
-//! over [`MIN_GROWTH_STEPS`] at least, can end it.
-//!
 //! Polish: no more refinement, growth evidence or opacity decay; the position, scale
 //! and rotation learning rates fall geometrically to [`POLISH_LR_END`] and the colour
 //! and opacity rates to the run's `late_lr_anneal`, over [`polish_steps`]. Then the run
@@ -60,9 +55,6 @@ pub struct Saturation {
     /// Learning-rate factor for colour and opacity when polishing started.
     #[serde(default)]
     pub late_start: Option<f64>,
-    /// Step from which the photos have the size they are trained at now.
-    #[serde(default)]
-    pub sharp_from: u32,
 }
 
 /// Why the run saturated, for the log line and the report.
@@ -130,56 +122,6 @@ impl Saturation {
         Some(start * (end / start).powf(t))
     }
 
-    /// The photos are larger after `step`: what growth did before says nothing about them.
-    pub fn sharpen(&mut self, step: u32) {
-        self.window.clear();
-        self.sharp_from = step;
-    }
-
-    /// Whether the last refinements say that growth is over, and by how much the cloud
-    /// grew in them and how much of their budget was used.
-    fn stalled(&self, config: &Config) -> Option<(f64, f64)> {
-        let sample = self.window.last()?;
-        let earliest = if self.sharp_from == 0 { 0 } else { self.sharp_from + MIN_GROWTH_STEPS };
-        if self.window.len() < WINDOW || sample.step < min_step(config).max(earliest) {
-            return None;
-        }
-        let first = self.window[0].before.max(1) as f64;
-        let net: i64 = self.window.iter().map(|s| s.after as i64 - s.before as i64).sum();
-        let split: u64 = self.window.iter().map(|s| u64::from(s.split)).sum();
-        let budget: u64 = self.window.iter().map(|s| u64::from(s.budget)).sum();
-        let net_growth = net as f64 / first;
-        let budget_fill = split as f64 / budget.max(1) as f64;
-        let avg_split_ratio = (split as f64 / WINDOW as f64) / sample.after.max(1) as f64;
-        // With MCMC relocation enabled, hitting `max_splats` early does not end topology
-        // optimization while dead splats are still actively relocating onto high-error surfaces.
-        // At the cap, however, `budget` equals `pruned`, so `budget_fill` stays 1.0 even when
-        // turnover drops to <0.1% per refine. Treat a flat capped window with <0.3% average
-        // per-refine turnover (after the midpoint) as stalled so training enters polish.
-        let mcmc_stalled = budget_fill < BUDGET_FILL
-            || (net_growth < NET_GROWTH && avg_split_ratio < CAP_CHURN_RATE);
-        let capped = sample.after >= config.max_splats
-            && (!config.mcmc_relocate
-                || (sample.step >= config.total_train_iters / 2 && mcmc_stalled));
-        (capped || (net_growth < NET_GROWTH && budget_fill < BUDGET_FILL)).then_some((net_growth, budget_fill))
-    }
-
-    /// Record a growth refinement with photos smaller than they will be; true when these have
-    /// nothing left to grow by.
-    pub fn observe_small(&mut self, config: &Config, sample: Sample) -> bool {
-        config.saturation_stop && !self.saturated() && {
-            self.record(sample);
-            self.stalled(config).is_some()
-        }
-    }
-
-    fn record(&mut self, sample: Sample) {
-        self.window.push(sample);
-        if self.window.len() > WINDOW {
-            self.window.remove(0);
-        }
-    }
-
     /// Record a growth refinement; returns the event when this one saturates the run.
     /// `late` is the colour/opacity factor at this step, `target` the run's last step.
     pub fn observe(&mut self, config: &Config, sample: Sample, late: f64, target: u32) -> Option<Event> {
@@ -199,8 +141,33 @@ impl Saturation {
         if !config.saturation_stop || self.saturated() {
             return None;
         }
-        self.record(sample);
-        let (net_growth, budget_fill) = self.stalled(config)?;
+        self.window.push(sample);
+        if self.window.len() > WINDOW {
+            self.window.remove(0);
+        }
+        if self.window.len() < WINDOW || sample.step < min_step(config) {
+            return None;
+        }
+        let first = self.window[0].before.max(1) as f64;
+        let net: i64 = self.window.iter().map(|s| s.after as i64 - s.before as i64).sum();
+        let split: u64 = self.window.iter().map(|s| u64::from(s.split)).sum();
+        let budget: u64 = self.window.iter().map(|s| u64::from(s.budget)).sum();
+        let net_growth = net as f64 / first;
+        let budget_fill = split as f64 / budget.max(1) as f64;
+        let avg_split_ratio = (split as f64 / WINDOW as f64) / sample.after.max(1) as f64;
+        // With MCMC relocation enabled, hitting `max_splats` early does not end topology
+        // optimization while dead splats are still actively relocating onto high-error surfaces.
+        // At the cap, however, `budget` equals `pruned`, so `budget_fill` stays 1.0 even when
+        // turnover drops to <0.1% per refine. Treat a flat capped window with <0.3% average
+        // per-refine turnover (after the midpoint) as stalled so training enters polish.
+        let mcmc_stalled = budget_fill < BUDGET_FILL
+            || (net_growth < NET_GROWTH && avg_split_ratio < CAP_CHURN_RATE);
+        let capped = sample.after >= config.max_splats
+            && (!config.mcmc_relocate
+                || (sample.step >= config.total_train_iters / 2 && mcmc_stalled));
+        if !(capped || (net_growth < NET_GROWTH && budget_fill < BUDGET_FILL)) {
+            return None;
+        }
         let polish = if views > 0 { polish_steps_for(config, views) } else { polish_steps(config) };
         let end = (sample.step + polish).min(target);
         self.step = Some(sample.step);
@@ -290,30 +257,6 @@ mod tests {
         assert_eq!(event.end, 18_000);
         assert_eq!(s.late_start, Some(0.5));
         assert!((s.late_lr(18_000, 0.3).unwrap() - 0.3).abs() < 1e-12);
-    }
-
-    #[test]
-    fn small_photos_without_growth_give_way_to_the_full_ones() {
-        // A room that starts from a million points: flat from the first refinement on.
-        let c = config(20_000);
-        let flat = |step| sample(step, 860_000, 859_000, 960, 25_000);
-        let mut s = Saturation::default();
-        let over: Vec<u32> = (0..30).map(|i| 3500 + i * 150).filter(|&step| s.observe_small(&c, flat(step))).collect();
-        assert_eq!(over[0], 5000, "at the earliest step that counts");
-        assert!(!s.saturated() && s.run_end(20_000) == 20_000 && s.geometry_lr(9_000).is_none());
-        // With the full photos growth gets its time again, and only refinements of theirs count.
-        s.sharpen(5000);
-        let mut event = None;
-        for step in (5150..).step_by(150) {
-            event = s.observe(&c, flat(step), 1., 20_000);
-            if event.is_some() { break; }
-        }
-        let event = event.unwrap();
-        assert_eq!((event.step, event.end), (7100, 11_100));
-        // Growth that the full photos set off again goes on.
-        s.reopen();
-        s.sharpen(5000);
-        assert!((5150..14_000).step_by(150).all(|step| s.observe(&c, sample(step, 860_000, 875_000, 20_000, 25_000), 1., 20_000).is_none()));
     }
 
     #[test]

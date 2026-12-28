@@ -11,7 +11,7 @@ Open-source **Photo/Video-to-3D Gaussian Splatting** full pipeline in **Rust →
 Give it a **video** or **overlapping photos** and it does what the PO3DGS desktop app does, in the browser:
 
 1. **Frames**: reads the video with WebCodecs, on the graphics chip where possible, and takes three photos a second. The settings change how many, and can have the sharpest frame of each moment picked instead, which takes longer.
-2. **Cameras**: finds and matches features with the LoMa networks on WebGPU, then places the cameras with POMap compiled to WebAssembly. Focal length, lens distortion and, with 8 photos or more, where the middle of the lens is are worked out from the photos. Browsers that cannot run LoMa use SIFT, which finds fewer matches. If you choose so in the settings, people, vehicles, animals and the sky are found first (EoMT on WebGPU) and left out of the cameras and the model. Another choice there, still experimental, lets a network (Depth Anything 3 on WebGPU) look at the photos once the cameras are placed, and add points on plain walls and other surfaces where nothing could be matched. It works for photos, video and 360 degree cameras.
+2. **Cameras**: finds and matches features with the LoMa networks on WebGPU, then places the cameras with POMap compiled to WebAssembly. Focal length and lens distortion are worked out from the photos. Browsers that cannot run LoMa use SIFT, which finds fewer matches. If you choose so in the settings, people, vehicles, animals and the sky are found first (EoMT on WebGPU) and left out of the cameras and the model. Another choice there, still experimental, lets a network (Depth Anything 3 on WebGPU) look at the photos once the cameras are placed, and add points on plain walls and other surfaces where nothing could be matched. It works for photos, video and 360 degree cameras.
 3. **Training**: trains the splats on WebGPU, in a worker of its own, so the page stays smooth.
 4. **Result**: look around in 3D and export `.ply`, `.sog`, `.spz` or COLMAP `.bin`.
 
@@ -63,7 +63,6 @@ Matching finds nothing on a white wall. When the switch in the settings is on, `
 1. Depth Anything 3 (Base, 80 MB with 4-bit weights) looks at up to 32 overlapping pictures at a time, on the WebGPU code of LoMa, and tells the depth of every pixel. Views of stitched panoramas are flat already; the round pictures of a two-lens 360 degree camera are cut into four flat ones each, without their rim.
 2. The depths are bent until they agree with the matched points that each picture shows.
 3. Only what other pictures, taken from elsewhere, confirm within 1.5% becomes a point. The trainer takes these points for unmeasured, and drops them first where there are too many.
-4. Where a surface has a pattern, small patches of the photos themselves, up to 1600 pixels wide, tell more exactly where a point belongs: it slides along its ray to where the photos look the same. Points beside it on the same surface go the same way.
 
 While the graphics card looks at one group, several threads read the pictures of the next and bend the depths of the one before.
 
