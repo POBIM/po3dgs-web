@@ -290,7 +290,7 @@ fn thin_by_morton(seeds: Vec<SeedPoint>, budget: usize, gate: &ErrorGate) -> Vec
 
 /// Filter noisy outlier SfM seeds and thin a huge cloud:
 /// 1. an error gate with separate limits for two-view and multi-view tracks
-///    ([`ErrorGate`]);
+///    ([`ErrorGate`]); points without a track pass it;
 /// 2. two-tier angular-normalized 3D SOR;
 /// 3. equal-count Morton thinning to `max_seeds`, best tracks first
 ///    ([`thin_by_morton`]).
@@ -331,15 +331,19 @@ pub(super) fn filter_seeds(
     }
 
     // 1. Quality gate. Two-view tracks are kept here and lose out in thinning instead,
-    //    where they only fill cells no multi-view track reaches.
+    //    where they only fill cells no multi-view track reaches. Points without any track
+    //    were not triangulated (a depth network or a scan placed them), so there is nothing
+    //    to judge them by, and how many there are says nothing about the tracks.
     let gate = ErrorGate::new(&seeds);
-    let min_keep = (raw_count / 5).max(500).min(raw_count);
-    let filtered: Vec<SeedPoint> = seeds
+    let (placed, tracked): (Vec<SeedPoint>, Vec<SeedPoint>) = seeds.into_iter().partition(|s| s.track_len == 0);
+    let min_keep = (tracked.len() / 5).max(500).min(tracked.len());
+    let filtered: Vec<SeedPoint> = tracked
         .iter()
         .filter(|s| s.track_len >= 2 && gate.passes(s))
         .copied()
         .collect();
-    let kept = if filtered.len() >= min_keep { filtered } else { seeds };
+    let mut kept = if filtered.len() >= min_keep { filtered } else { tracked };
+    kept.extend(placed);
     let after_quality = kept.len();
 
     // 2. Two-tier angular-normalized 3D SOR: snipes isolated floaters AND larger
@@ -511,6 +515,24 @@ mod thinning_tests {
         }
         // Any multi-view track beats the cleanest two-view one.
         assert!(by_priority(p(gate.multi_view, 3), p(0.01, 2)).is_lt());
+    }
+
+    #[test]
+    fn points_without_a_track_stay_whatever_their_share_is() {
+        // A floor that photos measured, a tenth of it badly, and a wall that a network placed.
+        let tracked: Vec<SeedPoint> = (0..1000).map(|i| seed([(i % 40) as f32 * 0.05, 0.0, 1.0 + (i / 40) as f32 * 0.05], if i % 10 == 0 { 9.0 } else { 1.0 }, 3)).collect();
+        let cams = [[0.9f32, 0.9, 0.0], [0.5, 0.9, 0.0], [1.3, 0.9, 0.0]];
+        for rows in [0, 10, 100, 250] {
+            let mut seeds = tracked.clone();
+            seeds.extend((0..rows * 40).map(|i| seed([(i % 40) as f32 * 0.05, 0.05 + (i / 40) as f32 * 0.05, 2.3], 0.0, 0)));
+            let (_, _, stats) = filter_seeds(seeds, 100_000, &cams);
+            assert_eq!(stats.after_quality, 900 + rows * 40, "{stats:?}");
+            assert!(stats.final_count >= stats.after_quality * 98 / 100, "{stats:?}");
+        }
+        // They do not take the place of measured points that all fail either.
+        let mut seeds: Vec<SeedPoint> = tracked.iter().map(|s| SeedPoint { track_len: 1, ..*s }).collect();
+        seeds.extend((0..400).map(|i| seed([(i % 40) as f32 * 0.05, 0.05 + (i / 40) as f32 * 0.05, 2.3], 0.0, 0)));
+        assert_eq!(filter_seeds(seeds, 100_000, &cams).2.after_quality, 1400);
     }
 
     #[test]
