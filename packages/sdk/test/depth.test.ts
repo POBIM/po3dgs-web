@@ -3,6 +3,7 @@ import "./resolve-ts.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { FillOptions } from "../src/depth/fill.ts";
+import type { Tasks } from "../src/depth/tasks.ts";
 import type { View } from "../src/depth/views.ts";
 
 const { readModel, withPoints } = await import("../src/depth/model.ts");
@@ -11,6 +12,7 @@ const { groupViews } = await import("../src/depth/groups.ts");
 const { fitDepth } = await import("../src/depth/fit.ts");
 const { fillModel } = await import("../src/depth/fill.ts");
 const { addDepthPoints } = await import("../src/depth/index.ts");
+const { memoryOf, work } = await import("../src/depth/tasks.ts");
 const { mapOfSaved } = await import("../src/sfm/saved.ts");
 
 type Vector = [number, number, number];
@@ -94,27 +96,29 @@ async function fillWall(
 ) {
   const model = readModel(files(camera, places, onWall(300, 2)));
   const views = model.photos.flatMap((photo, i) => viewsOf(photo, i, 280));
-  let asked: View[] = [];
+  const asked: View[] = [];
   let steps: [number, number] = [0, 0];
   const filling = await fillModel(model, {
     long: 280, group: 8, pictures: 100, points: 1e6,
-    read: async (view) => {
-      asked.push(view);
-      return { rgba: new Uint8Array(view.width * view.height * 4).fill(90), keep: keep ? Uint8Array.from({ length: view.width * view.height }, (_, i) => keep(i)) : null };
-    },
+    // Each picture is as red as its number says.
+    read: async (_photo, some) =>
+      some.map((view) => {
+        const pixels = view.width * view.height;
+        return { rgba: new Uint8Array(pixels * 4).fill(views.findIndex((v) => v.photo === view.photo && String(v.rotation) === String(view.rotation))), keep: keep ? Uint8Array.from({ length: pixels }, (_, i) => keep(i)) : null };
+      }),
+    fit: (job) => work({ kind: "fit", ask: job }) as Promise<Tasks["fit"]["answer"]>,
+    vote: (me, others) => work({ kind: "vote", ask: { me, others } }) as Promise<Tasks["vote"]["answer"]>,
     look: async (width, height, pictures, take) => {
-      const group = asked;
-      asked = [];
-      assert.equal(group.length, pictures.length);
-      group.forEach((view, i) => {
-        const number = views.findIndex((v) => v.photo === view.photo && String(v.rotation) === String(view.rotation));
+      pictures.forEach(([number], i) => {
+        const view = views[number];
+        asked.push(view);
         take(i, { depth: wallDepth(view).map((depth, pixel) => wrong(depth, number, pixel)), confidence: new Float32Array(width * height).fill(2) });
       });
     },
     onProgress: (done, total) => (steps = [done, total]),
     ...settings,
   });
-  return { ...filling, steps, off: Array.from(filling.points).filter((_, i) => i % 3 === 2).map((z) => Math.abs(z - WALL)) };
+  return { ...filling, steps, asked: asked.length, off: Array.from(filling.points).filter((_, i) => i % 3 === 2).map((z) => Math.abs(z - WALL)) };
 }
 
 test("a COLMAP model gives its photos and points, and takes more points", () => {
@@ -222,6 +226,27 @@ test("the round pictures of a 360 degree camera fill the wall too", async () => 
   assert.ok(fitted >= 8, String(fitted));
   assert.ok(points.length / 3 > 3000, String(points.length / 3));
   assert.ok(off.sort((a, b) => a - b)[Math.floor(0.99 * off.length)] < 0.03);
+});
+
+test("threads that finish in any order give the same points as one", async () => {
+  const one = await fillWall(FISHEYE, { group: 6 }, (depth, view) => (0.5 + 0.02 * view) * depth);
+  assert.ok(one.asked >= 16, String(one.asked));
+  let turn = 0;
+  const late = async <T>(answer: Promise<T>) => {
+    await new Promise((resume) => setTimeout(resume, (turn++ * 7) % 11));
+    return answer;
+  };
+  const ask = <K extends "fit" | "vote">(kind: K, job: Tasks[K]["ask"]) => late(work(structuredClone({ kind, ask: job }) as never)) as Promise<Tasks[K]["answer"]>;
+  const many = await fillWall(FISHEYE, { group: 6, fit: (job) => ask("fit", job), vote: (me, others) => ask("vote", { me, others }) }, (depth, view) => (0.5 + 0.02 * view) * depth);
+  assert.deepEqual([many.points, many.colors], [one.points, one.colors]);
+  assert.deepEqual(many.steps, one.steps);
+});
+
+test("the answers of a thread are handed over, but not memory that others look at", () => {
+  const [unit, colors] = [1, new Uint8Array(4)];
+  assert.deepEqual(memoryOf({ inverse: new Uint16Array(new SharedArrayBuffer(8)), unit, colors }), [colors.buffer]);
+  const rgba = new Uint8Array(4);
+  assert.deepEqual(memoryOf([{ rgba, keep: null }]), [rgba.buffer]);
 });
 
 test("what only one photo sees, or is masked, becomes no point", async () => {

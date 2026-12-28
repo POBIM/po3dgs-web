@@ -12,15 +12,18 @@ const SAME = 0.015;
 export const APART = 0.3;
 
 /** The depth of a view after it was fitted, in little memory. */
-export interface Sheet {
+export interface Surface {
   /** `unit` divided by the depth; 0 where nothing is known. This changes evenly along a flat surface. */
   inverse: Uint16Array;
   unit: number;
+}
+
+export interface Sheet extends Surface {
   /** For every `GRID`th pixel of every `GRID`th row: its colour as red, green, blue, and 255 if it may become a point. */
   colors: Uint8Array;
 }
 
-const { abs, floor, max } = Math;
+const { abs, floor, max, min } = Math;
 
 /** The value that so large a share of `values` lies below. */
 export function quantile(values: ArrayLike<number>, share: number): number {
@@ -40,7 +43,9 @@ export interface Limits {
 export function sheetOf(depth: Float32Array, confidence: Float32Array, rgba: Uint8Array, keep: Uint8Array | null, { width, height }: View, limits: Limits): Sheet {
   const nearest = quantile(depth, 0.001) / 2;
   const unit = nearest * 65535;
-  const inverse = new Uint16Array(depth.length);
+  const bytes = 2 * depth.length;
+  // So that the threads that compare it with others need no copy, where the page may share memory.
+  const inverse = new Uint16Array(globalThis.crossOriginIsolated ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes));
   for (let i = 0; i < depth.length; i++) if (depth[i] > nearest && (!keep || keep[i])) inverse[i] = Math.round(unit / depth[i]);
   const [w, h] = [floor(width / GRID), floor(height / GRID)];
   const colors = new Uint8Array(4 * w * h);
@@ -59,44 +64,42 @@ export function sheetOf(depth: Float32Array, confidence: Float32Array, rgba: Uin
 }
 
 /** Points with a colour, and how many photos agree on each. */
-export class Cloud {
-  points = new Float32Array(3 << 16);
-  colors = new Uint8Array(3 << 16);
+export interface Cloud {
+  points: Float32Array<ArrayBuffer>;
+  colors: Uint8Array<ArrayBuffer>;
   /** How wide a pixel of the grid is at each point. */
-  widths = new Float32Array(1 << 16);
-  votes = new Uint8Array(1 << 16);
-  count = 0;
+  widths: Float32Array<ArrayBuffer>;
+  votes: Uint8Array<ArrayBuffer>;
+}
 
-  add(x: number, y: number, z: number, colors: Uint8Array, at: number, width: number, votes: number) {
-    if (this.count === this.votes.length) {
-      const twice = <T extends Float32Array | Uint8Array>(old: T): T => {
-        const made = new (old.constructor as new (length: number) => T)(2 * old.length);
-        made.set(old);
-        return made;
-      };
-      this.points = twice(this.points);
-      this.colors = twice(this.colors);
-      this.widths = twice(this.widths);
-      this.votes = twice(this.votes);
-    }
-    const i = this.count++;
-    this.points[3 * i] = x;
-    this.points[3 * i + 1] = y;
-    this.points[3 * i + 2] = z;
-    for (let c = 0; c < 3; c++) this.colors[3 * i + c] = colors[at + c];
-    this.widths[i] = width;
-    this.votes[i] = Math.min(votes, 255);
+const room = (count: number): Cloud => ({ points: new Float32Array(3 * count), colors: new Uint8Array(3 * count), widths: new Float32Array(count), votes: new Uint8Array(count) });
+
+/** All points of some clouds, in their order. */
+export function join(clouds: Cloud[]): Cloud {
+  const all = room(clouds.reduce((sum, { votes }) => sum + votes.length, 0));
+  let count = 0;
+  for (const { points, colors, widths, votes } of clouds) {
+    all.points.set(points, 3 * count);
+    all.colors.set(colors, 3 * count);
+    all.widths.set(widths, count);
+    all.votes.set(votes, count);
+    count += votes.length;
   }
+  return all;
+}
+
+/** A view and what is known of its depth. */
+export interface Seen<S extends Surface = Surface> {
+  view: View;
+  sheet: S;
 }
 
 /**
- * Adds the points of view `me` that another photo confirms, unless more photos see past them. Each is
- * put where those that agree see it on average.
+ * The points of a view that another photo confirms, unless more photos see past them. Each is put
+ * where those that agree see it on average.
  */
-export function vote(views: View[], sheets: (Sheet | null)[], me: number, others: number[], cloud: Cloud) {
-  const sheet = sheets[me];
-  if (!sheet) return;
-  const { width, height, fx, fy, cx, cy, rotation: r, center } = views[me];
+export function vote({ view: mine, sheet }: Seen<Sheet>, others: Seen[]): Cloud {
+  const { width, height, fx, fy, cx, cy, rotation: r, center } = mine;
   const [w, h] = [floor(width / GRID), floor(height / GRID)];
   const most = Math.cos((APART * Math.PI) / 180) ** 2;
   const count = w * h;
@@ -116,10 +119,8 @@ export function vote(views: View[], sheets: (Sheet | null)[], me: number, others
       list[pixels++] = k;
     }
   }
-  for (const other of others) {
-    const theirs = sheets[other];
-    if (!theirs) continue;
-    const { rotation: q, center: from, ...view } = views[other];
+  for (const { view: other, sheet: theirs } of others) {
+    const { rotation: q, center: from, ...view } = other;
     const { inverse, unit } = theirs;
     const [ox, oy, oz] = [center[0] - from[0], center[1] - from[1], center[2] - from[2]];
     for (let n = 0; n < pixels; n++) {
@@ -147,14 +148,19 @@ export function vote(views: View[], sheets: (Sheet | null)[], me: number, others
       } else if (far > 3 * SAME) through[k]++;
     }
   }
-  for (let n = 0; n < pixels; n++) {
-    const k = list[n];
-    if (!apart[k] || through[k] > agree[k]) continue;
+  const kept = list.subarray(0, pixels).filter((k) => apart[k] && through[k] <= agree[k]);
+  const cloud = room(kept.length);
+  kept.forEach((k, i) => {
     const all = agree[k] + 1;
-    const [x, y, z] = [0, 1, 2].map((c) => center[c] + ways[3 * k + c] + moved[3 * k + c] / all);
+    for (let c = 0; c < 3; c++) {
+      cloud.points[3 * i + c] = center[c] + ways[3 * k + c] + moved[3 * k + c] / all;
+      cloud.colors[3 * i + c] = sheet.colors[4 * k + c];
+    }
     const d = r[6] * ways[3 * k] + r[7] * ways[3 * k + 1] + r[8] * ways[3 * k + 2];
-    cloud.add(x, y, z, sheet.colors, 4 * k, (GRID * d) / max(fx, fy), all);
-  }
+    cloud.widths[i] = (GRID * d) / max(fx, fy);
+    cloud.votes[i] = min(all, 255);
+  });
+  return cloud;
 }
 
 /** A table of small cubes, each known by the numbers of its place. */
@@ -190,9 +196,10 @@ class Cubes {
  * One point for each cube, the one that most photos agree on, and none where the mapper has a point
  * of its own. The cubes are as wide as the pixels were, or wider, so that at most `most` points are left.
  */
-export function thin({ points, votes, widths, count }: Cloud, known: ArrayLike<number>, most: number): number[] {
+export function thin({ points, votes, widths }: Cloud, known: ArrayLike<number>, most: number): number[] {
+  const count = votes.length;
   if (count === 0) return [];
-  let side = quantile(widths.subarray(0, count), 0.5);
+  let side = quantile(widths, 0.5);
   for (;;) {
     const cubes = new Cubes(count + known.length / 3, side);
     const measured = count; // as a value: a point of the mapper

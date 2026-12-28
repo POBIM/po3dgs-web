@@ -3,14 +3,18 @@ import "../resources/probe";
 import { LomaGpu } from "../loma/gpu";
 import { loadFiles, type ModelFile, type Stored } from "../loma/models";
 import { Room, uploadWeights } from "../loma/net";
-import { fillModel, type FillOptions, type Filling, type Picture } from "./fill";
-import { type Model, type Photo, readModel } from "./model";
+import { workerName } from "../resources/names";
+import { photoWorkers, WorkerPool } from "../resources/pool";
+import { fillModel, type FillOptions, type Filling } from "./fill";
+import { type Model, readModel } from "./model";
 import { DepthNet, largestBuffer, PATCH } from "./net";
-import { cutView, reduction, type View, viewsOf } from "./views";
+import type { PhotoFile } from "./pictures";
+import { type Task, type TaskAnswer, type Tasks, work } from "./tasks";
+import { type View, viewsOf } from "./views";
 
 export interface DepthRequest {
   files: Parameters<typeof readModel>[0];
-  photos: { name: string; file: Blob; mask: Blob | null }[];
+  photos: ({ name: string } & PhotoFile)[];
   modelUrl: string;
   settings: DepthSettings;
 }
@@ -29,49 +33,36 @@ export type DepthResponse =
 
 /** Pixels along the longer side of a small picture. */
 const SMALL = 504;
-/** Photos that are decoded at a time, and round pictures that are kept for their next cut. */
-const AT_ONCE = 4;
-/** Values of a mask from here on are kept. */
-const KEPT = 254;
 
 const post = (message: DepthResponse, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
 
-/** The picture at another size; a mask is not smoothed. */
-async function draw(blob: Blob, width: number, height: number, smooth: boolean): Promise<ImageData> {
-  const bitmap = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
-  const context = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
-  if (!context) throw new Error("The photo could not be read.");
-  context.imageSmoothingEnabled = smooth;
-  context.imageSmoothingQuality = "high";
-  context.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
-  return context.getImageData(0, 0, width, height);
-}
+/** Shares the work for single photos and views among some threads, or does it here where these do not start. */
+class Crew {
+  private readonly threads: WorkerPool<Task, TaskAnswer>;
+  private last: Promise<unknown> = Promise.resolve();
 
-/** Reads what the network looks at from the photos and their masks. */
-function reader(photos: DepthRequest["photos"]) {
-  const files = new Map(photos.map((photo) => [photo.name, photo]));
-  const kept = new Map<string, Promise<[ImageData, ImageData | null]>>();
-  /** The mask of a pixel is its red. */
-  const keepOf = (mask: ArrayLike<number>) => Uint8Array.from({ length: mask.length / 4 }, (_, i) => (mask[4 * i] >= KEPT ? 1 : 0));
-  return async (view: View, photo: Photo): Promise<Picture> => {
-    const { file, mask } = files.get(photo.name)!;
-    const at = (width: number, height: number) => Promise.all([draw(file, width, height, true), mask ? draw(mask, width, height, false) : null]);
-    if (!view.turn) {
-      const [picture, masked] = await at(view.width, view.height);
-      return { rgba: new Uint8Array(picture.data.buffer), keep: masked && keepOf(masked.data) };
-    }
-    // The cuts of a round picture follow each other.
-    let round = kept.get(photo.name);
-    if (!round) {
-      const scale = reduction(photo, view);
-      round = at(Math.round(photo.width * scale), Math.round(photo.height * scale));
-      kept.set(photo.name, round);
-      if (kept.size > AT_ONCE) kept.delete(kept.keys().next().value!);
-    }
-    const [picture, masked] = await round;
-    return { rgba: cutView(picture, photo, view, 4), keep: masked && keepOf(cutView(masked, photo, view, 4, true)) };
-  };
+  constructor(photos: number) {
+    this.threads = new WorkerPool(photoWorkers(photos), () => new Worker(new URL("./task.worker.ts", import.meta.url), { type: "module", name: workerName("depth") }));
+  }
+
+  /** What is asked is copied, so that it is still there when a thread crashes. */
+  async do<K extends keyof Tasks>(kind: K, ask: Tasks[K]["ask"]): Promise<Tasks[K]["answer"]> {
+    const task = { kind, ask } as Task;
+    const answer = await this.threads.ask(task);
+    if (answer && "error" in answer) throw new Error(answer.error);
+    return (answer?.done ?? (await this.here(task))) as Tasks[K]["answer"];
+  }
+
+  /** One after the other, with a break before each for the graphics card to get its next work. */
+  private here(task: Task) {
+    const turn = this.last.then(() => new Promise((resume) => setTimeout(resume))).then(() => work(task));
+    this.last = turn.catch(() => undefined);
+    return turn;
+  }
+
+  dispose() {
+    this.threads.dispose();
+  }
 }
 
 /** The network for pictures of one size, and so many at a time, after the other. */
@@ -117,17 +108,31 @@ const FEWEST = 6;
 async function fill(model: Model, { photos, settings }: DepthRequest, network: Stored<Uint8Array<ArrayBuffer>>): Promise<Filling> {
   const cuts = viewsOf(model.photos[0], 0, settings.long).length;
   const long = model.photos.length * cuts > settings.few ? SMALL : settings.long;
+  const files = new Map(photos.map((photo) => [photo.name, photo]));
   for (let group = settings.group; ; ) {
     const looker = await Looker.open(network);
+    const crew = new Crew(model.photos.length);
     try {
       group = looker.fitting(group, viewsOf(model.photos[0], 0, long)[0]);
-      const read = reader(photos);
-      return await fillModel(model, { ...settings, long, group, read, atOnce: AT_ONCE, look: looker.look, onProgress: (done, total) => post({ type: "progress", done, total }) });
+      return await fillModel(model, {
+        ...settings,
+        long,
+        group,
+        read: (photo, views) => {
+          const { file, mask } = files.get(photo.name)!;
+          return crew.do("read", { photo, views, file: { file, mask } });
+        },
+        look: looker.look,
+        fit: (job) => crew.do("fit", job),
+        vote: (me, others) => crew.do("vote", { me, others }),
+        onProgress: (done, total) => post({ type: "progress", done, total }),
+      });
     } catch (error) {
       // Browsers do not say how much memory a graphics card has.
       group = Math.floor(group / 2);
       if (group < FEWEST) throw error;
     } finally {
+      crew.dispose();
       looker.close();
     }
   }

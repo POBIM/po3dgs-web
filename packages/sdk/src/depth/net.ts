@@ -262,12 +262,17 @@ export class DepthNet {
       signal?.throwIfAborted();
     }
     const size = this.w * this.h * PATCH * PATCH;
+    const heads: Promise<ArrayBuffer>[] = [];
     for (let i = 0; i < this.photos; i++) {
-      const both = new Float32Array(
-        await head.program.run(head.result, size * 8, undefined, 0, (encoder) =>
-          this.levels.forEach((level, n) => encoder.copyBufferToBuffer(level, i * head.inputs[n].size, head.inputs[n], 0, head.inputs[n].size))
-        )
-      );
+      // The next ones are on their way before this one is back.
+      for (let next = i + heads.length; heads.length < AHEAD && next < this.photos; next++) {
+        const depth = head.program.run(head.result, size * 8, undefined, 0, (encoder) =>
+          this.levels.forEach((level, n) => encoder.copyBufferToBuffer(level, next * head.inputs[n].size, head.inputs[n], 0, head.inputs[n].size))
+        );
+        depth.catch(() => undefined);
+        heads.push(depth);
+      }
+      const both = new Float32Array(await heads.shift()!);
       signal?.throwIfAborted();
       const map = { depth: new Float32Array(size), confidence: new Float32Array(size) };
       for (let k = 0; k < size; k++) {

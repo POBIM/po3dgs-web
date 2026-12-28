@@ -64,6 +64,8 @@ Matching finds nothing on a white wall. When the switch in the settings is on, `
 2. The depths are bent until they agree with the matched points that each picture shows.
 3. Only what other pictures, taken from elsewhere, confirm within 1.5% becomes a point. The trainer takes these points for unmeasured, and drops them first where there are too many.
 
+While the graphics card looks at one group, several threads read the pictures of the next and bend the depths of the one before.
+
 It needs a GPU with 16-bit shaders (`shader-f16`), like LoMa. Without one, or when anything else fails, the model is built as before and the report says why.
 
 ## Prerequisites

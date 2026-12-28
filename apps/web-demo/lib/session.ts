@@ -39,6 +39,7 @@ import {
 } from "@po3dgs/web-sdk";
 import { jobLog } from "./job-log";
 import { translate, type I18nKey, type Lang } from "./i18n";
+import { restAfterCopy } from "./live-pace";
 import { applyTheme, gpuHelpHidden, isDark, keepGpuHelpHidden, loadPrefs, onSystemThemeChange, savePrefs, type ThemeChoice } from "./theme";
 
 export type PageId = "welcome" | "import" | "settings" | "process" | "result" | "report" | "projects";
@@ -148,10 +149,6 @@ export interface StudioState {
 
 /** Frames compared for each photo when the sharpest is wanted, as in the desktop app. */
 const SHARP_CANDIDATES = 10;
-/** The 3D view gets new splats at most this often while they train, */
-const CLOUD_MS = 2000;
-/** and copying them out takes at most this share of the time. */
-const CLOUD_SHARE = 0.03;
 const SPEED_WINDOW_MS = 1000;
 const PHOTO = /\.(jpe?g|png|webp)$/i;
 /** Cameras whose two fisheye pictures are used as they are. */
@@ -866,7 +863,7 @@ class StudioSession {
       const started = performance.now();
       const cloud = await trainer.splatCloud();
       const ended = performance.now();
-      this.cloudDue = ended + Math.max(CLOUD_MS, (ended - started) / CLOUD_SHARE);
+      this.cloudDue = ended + restAfterCopy(ended - started, cloud?.count ?? 0);
       if (cloud && trainer === this.trainer && !this.state.dustFree) jobLog.setSplats(cloud);
     } catch (err) {
       if (trainer === this.trainer) this.log(`3D view failed: ${String(err)}`);

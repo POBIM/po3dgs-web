@@ -659,21 +659,16 @@ function Live3DStage({ onOpenFrame }: { onOpenFrame: (photo: number) => void }) 
   const t = useT();
   const log = useJobLog();
   const lifecycle = useStudio((s) => s.lifecycle);
-  const model = useStudio((s) => s.model);
   const activity = lifecycle === "sfm" ? activityOf(log, t) : null;
 
-  const latestTrain = log.training.at(-1) ?? null;
-  const splatCount = model?.splats ?? latestTrain?.splats ?? log.splats?.count ?? null;
-  const stepNum = model?.step ?? latestTrain?.step ?? null;
   const camCount = log.map?.photos.length ?? 0;
   const ptCount = log.map ? Math.floor(log.map.points.length / 3) : 0;
 
   let badge: string | null = null;
-  if (splatCount !== null && splatCount > 0) {
-    badge =
-      stepNum !== null
-        ? t("proc.live.splats", stepNum.toLocaleString(), splatCount.toLocaleString())
-        : t("proc.live.splats_only", splatCount.toLocaleString());
+  if (log.splats) {
+    // Of the picture on show, which the training is a little ahead of. A model from a file has no step.
+    const { step, count } = log.splats;
+    badge = step > 0 ? t("proc.live.splats", step.toLocaleString(), count.toLocaleString()) : t("proc.live.splats_only", count.toLocaleString());
   } else if (camCount > 0 || ptCount > 0) {
     badge = t("proc.live.cameras", camCount.toLocaleString(), ptCount.toLocaleString());
   }
