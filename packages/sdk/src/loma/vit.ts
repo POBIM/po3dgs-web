@@ -110,6 +110,8 @@ export interface Attention {
   last?: string;
   /** The first token and the first head of a pass that makes only some of them. */
   from?: [token: string, head: string];
+  /** For thousands of keys: what each step adds would be lost next to a sum of 16 bits, so the sum has 32. */
+  many?: boolean;
 }
 
 /** Tokens that a workgroup of the attention makes; all of them see the same keys. */
@@ -129,12 +131,19 @@ export const attention = (options: Attention, tile: Tile) => (tile.woven ? woven
 const SPAN = "let begin = 0u; let stop = N; let end = N;";
 const START: [string, string] = ["0u", "0u"];
 
-const plainAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN, last = "stop", from = START }: Attention, tile: Tile) => {
+/** The type of the sums over all keys, the names of those of one step, and what adds these to them. */
+const sums = (many: boolean) =>
+  many
+    ? { SUM: "vec4f", o: "p", u: "q", gathered: range(8).map((r) => `o${r} += vec4f(p${r}); u${r} += vec4f(q${r});`).join(" ") }
+    : { SUM: "V", o: "o", u: "u", gathered: "" };
+
+const plainAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN, last = "stop", from = START, many = false }: Attention, tile: Tile) => {
   const J2 = HEAD_GROUPS / 2;
   const rows = range(8);
   const quads = range(8); // of keys
   const matrix = (name: string, side: string) => `M(${range(4).map((i) => `${side}(${name}${i})`).join(", ")})`;
   const down = tile.wide ? 1 : 1 / SCALE;
+  const { SUM, o, u, gathered } = sums(many);
   return `${CONVERT}
 ${numbers(tile)}
 @group(0) @binding(0) var<storage, read> qkv: array<vec4u>;
@@ -149,7 +158,7 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
   if (first >= end) { return; }
   let over = me & 7u; let tokens = me & ~7u; let mine = tokens * 8u;
   let queries = (head * ROOM + first + tokens) * J; let keys = ((${keys * heads}u + head) * ROOM + 4u * over) * J; let values = (${values * heads}u + head) * ROOM * J + over;
-  ${rows.map((r) => `var o${r} = V(); var u${r} = V();`).join(" ")}
+  ${rows.map((r) => `var o${r} = ${SUM}(); var u${r} = ${SUM}();`).join(" ")}
   var top = -1e9f; var sum = 0f;
   for (var t = begin; t < stop; t += 32u) {
     let last = ${last};
@@ -173,12 +182,14 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
     }
     workgroupBarrier();
     {
-      ${rows.map((r) => `{ let fade = V(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${rows.map((r) => `{ let fade = ${SUM}(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${many ? rows.map((r) => `var p${r} = V(); var q${r} = V();`).join(" ") : ""}
       for (var c = 0u; c < 8u; c++) {
         let v = values + (t + 4u * c) * J; let p = mine + c; ${range(4).map((i) => `let v${i} = qkv[v + ${i * J2}u];`).join(" ")}
         let a = ${matrix("v", "low")}; let b = ${matrix("v", "high")};
-        ${rows.map((r) => `{ let w = V(shares[p + ${8 * r}u]); o${r} = add(o${r}, a, w); u${r} = add(u${r}, b, w); }`).join(" ")}
+        ${rows.map((r) => `{ let w = V(shares[p + ${8 * r}u]); ${o}${r} = add(${o}${r}, a, w); ${u}${r} = add(${u}${r}, b, w); }`).join(" ")}
       }
+      ${gathered}
     }
     workgroupBarrier();
   }
@@ -193,11 +204,12 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
  * an invocation compares 8 with 8 tokens. Neighbours read numbers that lie side by side. The shares of
  * eight keys are packed into 128 bits before the values are added up.
  */
-const wovenAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN, last = "stop", from = START }: Attention, tile: Tile) => {
+const wovenAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN, last = "stop", from = START, many = false }: Attention, tile: Tile) => {
   const J = HEAD_GROUPS / 2;
   const rows = range(8);
   const [halves, quads, eights] = [range(2), range(BESIDE / 4), range(BESIDE / 8)];
   const matrix = (names: string[], side: string) => `M(${names.map((name) => `${side}(${name})`).join(", ")})`;
+  const { SUM, o, u, gathered } = sums(many);
   return `${CONVERT}
 ${numbers(tile)}
 @group(0) @binding(0) var<storage, read> qkv: array<vec4u>;
@@ -212,7 +224,7 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
   if (first >= end) { return; }
   let over = me & 7u; let tokens = me & ~7u; let mine = tokens * ${quads.length}u;
   let queries = head * SET + first * J + tokens / 8u; let values = (${values * heads}u + head) * SET + over;
-  ${rows.map((r) => `var o${r} = V(); var u${r} = V();`).join(" ")}
+  ${rows.map((r) => `var o${r} = ${SUM}(); var u${r} = ${SUM}();`).join(" ")}
   var top = -1e9f; var sum = 0f;
   for (var t = begin; t < stop; t += ${BESIDE}u) {
     let last = ${last};
@@ -236,13 +248,15 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
     }
     workgroupBarrier();
     {
-      ${rows.map((r) => `{ let fade = V(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${rows.map((r) => `{ let fade = ${SUM}(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${many ? rows.map((r) => `var p${r} = V(); var q${r} = V();`).join(" ") : ""}
       for (var c = 0u; c < ${eights.length}u; c++) {
         // What lies past the last key has no share, but might be no number at all.
         ${range(8).map((i) => `let v${i} = qkv[values + min(t + 8u * c + ${i}u, last - 1u) * J];`).join(" ")}
         ${halves.map((h) => `let a${h} = ${matrix(range(4).map((i) => `v${4 * h + i}`), "low")}; let b${h} = ${matrix(range(4).map((i) => `v${4 * h + i}`), "high")};`).join(" ")}
-        ${rows.map((r) => `{ let p = shares[mine + ${r * quads.length}u + c]; let w0 = low(p); let w1 = high(p); o${r} = add(add(o${r}, a0, w0), a1, w1); u${r} = add(add(u${r}, b0, w0), b1, w1); }`).join(" ")}
+        ${rows.map((r) => `{ let p = shares[mine + ${r * quads.length}u + c]; let w0 = low(p); let w1 = high(p); ${o}${r} = add(add(${o}${r}, a0, w0), a1, w1); ${u}${r} = add(add(${u}${r}, b0, w0), b1, w1); }`).join(" ")}
       }
+      ${gathered}
     }
     workgroupBarrier();
   }

@@ -21,6 +21,8 @@ const LEVELS = [96, 192, 384, 768];
 const FEATURES = 128;
 /** Bytes of a token. */
 const TOKEN = 2 * WIDTH;
+/** Keys from which on 16 bits are too few for their sums. */
+const MANY = 1500;
 /** Products of queries and keys, for each of a head's numbers, that a graphics card gets at a time; Windows ends what takes longer than two seconds. */
 const AT_ONCE = 2 ** 29;
 /** Pieces of work that wait for the graphics card, so that it always has some and the page can still stop it. */
@@ -237,7 +239,7 @@ export class DepthNet {
     for (let head = 0; head < HEADS; head += heads) {
       for (let token = 0; token < rows; token += some) {
         passes.push({
-          options: { span, last, from: ["part.x", "part.y"], extra: "@group(0) @binding(2) var<uniform> part: vec4u;" },
+          options: { span, last, many: keys > MANY, from: ["part.x", "part.y"], extra: "@group(0) @binding(2) var<uniform> part: vec4u;" },
           bindings: [p.strip(token, head)],
           tokens: Math.min(some, rows - token),
           heads: Math.min(heads, HEADS - head),
