@@ -25,6 +25,10 @@ export function activityOf(log: typeof jobLog, t: Translate): string | null {
     const model = awaited("masks");
     return model && t("proc.now.masks", megabytes(model.done), megabytes(model.total));
   }
+  if (running?.step === "depth") {
+    const model = awaited("depth");
+    return model && t("proc.now.depth", megabytes(model.done), megabytes(model.total));
+  }
   if (running) return null;
 
   const photos = log.loading.get("photos");

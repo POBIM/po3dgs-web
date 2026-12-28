@@ -17,6 +17,8 @@ const FIELDS: Array<{ key: keyof SettingsForm; label: I18nKey; min: number; max:
 const LEAVE_OUT: Array<keyof MaskTargets> = ["people", "animals", "sky", "vehicles"];
 /** Size of the model that finds them, from `npm run build:models`. */
 const LEAVE_OUT_MB = 48;
+/** Size of the model that adds points. */
+const ADD_POINTS_MB = 80;
 
 const VIEW_CHOICES: { [K in keyof ViewSettings]: readonly ViewSettings[K][] } = {
   layout: ["interior", "exterior", "triple-ring"],
@@ -38,6 +40,9 @@ export function SettingsPage() {
   const settings = useStudio((s) => s.settings);
   const pickSharp = useStudio((s) => s.pickSharp);
   const smallFirst = useStudio((s) => s.smallFirst);
+  const addPoints = useStudio((s) => s.addPoints);
+  // A COLMAP project comes with its points.
+  const colmap = useStudio((s) => s.staged?.kind === "colmap");
   const hasInput = useStudio((s) => s.staged !== null);
 
   return (
@@ -109,6 +114,17 @@ export function SettingsPage() {
           </label>
         </div>
         <p className="small muted">{t("settings.pick_sharp.hint")}</p>
+        {!colmap && (
+          <>
+            <div className="check-choices">
+              <label>
+                <input type="checkbox" checked={addPoints} onChange={studio.toggleAddPoints} />
+                {t("settings.add_points")}
+              </label>
+            </div>
+            <p className="small muted">{t("settings.add_points.hint", ADD_POINTS_MB)}</p>
+          </>
+        )}
       </div>
 
       <PanoramaViews />

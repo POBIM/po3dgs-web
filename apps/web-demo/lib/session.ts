@@ -113,6 +113,8 @@ export interface StudioState {
   pickSharp: boolean;
   /** Train the first half of the steps with photos of half the size. */
   smallFirst: boolean;
+  /** Whether a network adds points on plain surfaces once the cameras are placed. */
+  addPoints: boolean;
   /** What to leave out of the photos. With nothing chosen the model for it is not even loaded. */
   leaveOut: MaskTargets;
   /** How stitched 360 degree pictures are cut into flat views. */
@@ -215,6 +217,7 @@ class StudioSession {
     settings: settingsOf("balanced"),
     pickSharp: false,
     smallFirst: true,
+    addPoints: false,
     leaveOut: {},
     views: DEFAULT_VIEWS,
     staged: null,
@@ -394,7 +397,7 @@ class StudioSession {
     this.toast(this.t("toast.profile_switched", label));
   };
 
-  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera), pickSharp: false, smallFirst: true });
+  resetProfile = (): void => this.set({ settings: settingsOf(this.state.profile, this.state.staged?.camera), pickSharp: false, smallFirst: true, addPoints: false });
 
   editSetting = (key: keyof SettingsForm, value: string): void => {
     this.set({ settings: { ...this.state.settings, [key]: value } });
@@ -403,6 +406,7 @@ class StudioSession {
   togglePickSharp = (): void => this.set({ pickSharp: !this.state.pickSharp });
 
   toggleSmallFirst = (): void => this.set({ smallFirst: !this.state.smallFirst });
+  toggleAddPoints = (): void => this.set({ addPoints: !this.state.addPoints });
 
   toggleLeaveOut = (target: keyof MaskTargets): void => {
     this.leaveOutChosen = { ...this.leaveOutChosen, [target]: !this.state.leaveOut[target] };
@@ -535,7 +539,7 @@ class StudioSession {
 
   /** Build the model from the chosen input, from photos to the trained splats. */
   build = async (): Promise<void> => {
-    const { staged, views, leaveOut } = this.state;
+    const { staged, views, leaveOut, addPoints, profile } = this.state;
     if (!staged) return;
     const { maxDim, videoFps, videoFrames, candidates, pictureBytes, trainConfig } = this.options;
 
@@ -560,7 +564,8 @@ class StudioSession {
         },
         sfm: {
           ...matcher(),
-          denseFeatures: DEVICE_PROFILES[this.state.profile].denseFeatures,
+          denseFeatures: DEVICE_PROFILES[profile].denseFeatures,
+          depth: addPoints ? { modelUrl: new URL("models/da3/", document.baseURI).href, settings: DEVICE_PROFILES[profile].depth } : undefined,
           // The masks of a stitched panorama would have to reach its flat views too, which is not done yet.
           masks: camera === "equirect" ? undefined : { modelUrl: new URL("models/eomt/", document.baseURI).href, targets: leaveOut },
           focal35mm: (camera === "normal" && seen?.focal35mm) || undefined,

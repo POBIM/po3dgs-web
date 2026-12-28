@@ -33,7 +33,7 @@ function stepLabelKey(step: PipelineStep) {
 /** The steps of this job. Most jobs leave nothing out of their photos, and only videos have to be cut into photos. */
 function stepsOf(steps: readonly StepTiming[], source: StudioState["source"]): readonly PipelineStep[] {
   const seen = (step: PipelineStep) => steps.some((s) => s.step === step);
-  return PIPELINE_STEPS.filter((step) => seen(step) || (step !== "masks" && (step !== "frames" || source === "video")));
+  return PIPELINE_STEPS.filter((step) => seen(step) || (step !== "masks" && step !== "depth" && (step !== "frames" || source === "video")));
 }
 
 /** Decide which view matches what the job is currently doing when Follow is on. */
@@ -70,7 +70,7 @@ function followTargetTab(
     if (current.step === "matching" || current.step === "radius" || current.step === "completion") {
       return hasPairs ? "pairs" : hasPhotos ? "frames" : "pairs";
     }
-    if (current.step === "cameras" || current.step === "refine" || current.step === "export") {
+    if (current.step === "cameras" || current.step === "refine" || current.step === "export" || current.step === "depth") {
       return "3d";
     }
   }

@@ -42,12 +42,14 @@ export const processStrings = {
   "proc.step.refine": ["ปรับกล้องละเอียด", "Refine cameras"],
   "proc.step.completion": ["เติมจุด 3 มิติ", "Complete points"],
   "proc.step.export": ["ส่งออก", "Export"],
+  "proc.step.depth": ["เติมพื้นผิว", "Fill surfaces"],
 
   // What goes on where the strip does not tell
   "proc.now.reading": ["กำลังอ่านไฟล์…", "Reading the file…"],
   "proc.now.frames": ["กำลังดึงภาพจากวิดีโอ {0}/{1}", "Taking photos from the video {0}/{1}"],
   "proc.now.masks": ["กำลังโหลดโมเดลหาคนและฟ้า {0}/{1} MB", "Loading the model that finds people and sky {0}/{1} MB"],
   "proc.now.matcher": ["กำลังโหลดโมเดลจับคู่ภาพ {0}/{1} MB", "Loading the model that matches photos {0}/{1} MB"],
+  "proc.now.depth": ["กำลังโหลดโมเดลเติมจุด {0}/{1} MB", "Loading the model that adds points {0}/{1} MB"],
   "proc.now.preparing": ["กำลังเตรียมรูปภาพ…", "Preparing the photos…"],
   "proc.now.photos": ["กำลังส่งรูปเข้าตัวเทรน {0}/{1}", "Loading photos for training {0}/{1}"],
   "proc.now.training": ["กำลังเตรียมเทรน…", "Preparing the training…"],

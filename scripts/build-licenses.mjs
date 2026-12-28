@@ -111,6 +111,7 @@ function others() {
     { name: "ONNX Runtime", version, license: "MIT", source: `https://github.com/microsoft/onnxruntime/tree/v${version}`, texts: [read(notices)] },
     { name: "LoMa models", version: "B, commercial weights", license: "MIT AND Apache-2.0", source: "https://github.com/davnords/LoMa", texts: [read("docs/LICENSE-loma.txt")] },
     { name: "EoMT model", version: "small, COCO panoptic 640", license: "MIT AND Apache-2.0", source: "https://github.com/tue-mps/eomt", texts: [read("docs/LICENSE-eomt.txt")] },
+    { name: "Depth Anything 3 model", version: "Base", license: "Apache-2.0", source: "https://github.com/ByteDance-Seed/Depth-Anything-3", texts: [read("docs/LICENSE-da3.txt")] },
     { name: "Sarabun", version: "font", license: "OFL-1.1", source: "https://github.com/cadsondemak/Sarabun", texts: [read("docs/licenses/sarabun.txt")] },
   ];
 }

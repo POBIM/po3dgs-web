@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * WGSL for the layers of the LoMa detector and descriptor. Everything computes with 16-bit floats.
+ * WGSL for the layers of the LoMa detector and descriptor, and of other networks. Everything computes with 16-bit floats.
  *
  * Feature maps are rows of pixels, each pixel `c` groups of four channels: `(y * w + x) * c + group`.
  * Matrices are 4x4 blocks: output group, input group, then input channel (column) and output channel
@@ -87,7 +87,11 @@ export const tileFor = (vendor: string | undefined): Tile =>
 /** Invocations of a workgroup along the columns and the rows, for `outputs` groups of columns. */
 const PRODUCT = 32;
 const columnsOf = (outputs: number, tile: Tile) => (outputs % tile.columns ? 1 : tile.columns);
-const across = (outputs: number, tile: Tile) => Math.min(outputs / columnsOf(outputs, tile), 8);
+/** All workgroups have the same number of columns, because their weights are woven in stretches of one length. */
+const across = (outputs: number, tile: Tile) => {
+  const n = outputs / columnsOf(outputs, tile);
+  return n <= 8 ? n : n % 8 ? n & -n : 8;
+};
 
 /**
  * How many groups of columns have their weights side by side: first the first 128 bits of each, then
@@ -293,12 +297,12 @@ ${storage(1, "y", FOUR, c, "read_write")}
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) { if (id.x < ${c}u) { y[id.x] = a[id.x]; } }`;
 }
 
-/** The two cells of an axis around an output cell, as ONNX's `half_pixel` resize picks them. */
-const cells = (name: string, at: string, from: number, to: number) =>
-  `let ${name}s = clamp((f32(${at}) + 0.5) * ${from / to} - 0.5, 0.0, ${from - 1}.0); let ${name}0 = u32(${name}s); let ${name}1 = min(${name}0 + 1u, ${from - 1}u); let ${name}f = ${name}s - f32(${name}0);`;
+/** The two cells of an axis around an output cell, as ONNX's `half_pixel` resize picks them, or with `corners` its `align_corners`. */
+const cells = (name: string, at: string, from: number, to: number, corners = false) =>
+  `let ${name}s = clamp(${corners ? `f32(${at}) * ${(from - 1) / Math.max(to - 1, 1)}` : `(f32(${at}) + 0.5) * ${from / to} - 0.5`}, 0.0, ${from - 1}.0); let ${name}0 = u32(${name}s); let ${name}1 = min(${name}0 + 1u, ${from - 1}u); let ${name}f = ${name}s - f32(${name}0);`;
 
-/** Bilinear resize; with `rows`, so many rows of the result as a strip. */
-export function resize(w: number, h: number, c: number, ow: number, oh: number, rows?: number): string {
+/** Bilinear resize; with `rows`, so many rows of the result as a strip. `corners`: the outermost pixels stay in their places. */
+export function resize(w: number, h: number, c: number, ow: number, oh: number, rows?: number, corners = false): string {
   const part = lot(c);
   const n = c / part.size;
   return `${CONVERT}
@@ -307,7 +311,7 @@ ${storage(1, "y", part.type, padded(ow * (rows ?? oh)) * n, "read_write")}
 ${rows ? STRIP(2) : "const strip = vec4u();"}
 @compute @workgroup_size(8, 4, 2) fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= ${n}u || id.y >= ${ow}u || id.z >= ${rows ?? oh}u) { return; }
-  ${cells("x", "id.y", w, ow)} ${cells("y", "(strip.x + id.z)", h, oh)}
+  ${cells("x", "id.y", w, ow, corners)} ${cells("y", "(strip.x + id.z)", h, oh, corners)}
   let fx = f16(xf); let fy = f16(yf); let top = y0 * ${w}u; let low = y1 * ${w}u;
   let p = a[(top + x0) * ${n}u + id.x]; let q = a[(top + x1) * ${n}u + id.x]; let r = a[(low + x0) * ${n}u + id.x]; let s = a[(low + x1) * ${n}u + id.x];
   y[(id.z * ${ow}u + id.y) * ${n}u + id.x] = ${part.put(
@@ -386,8 +390,8 @@ fn put(at: u32, m: mat4x4f) {
 }`;
 }
 
-/** 6x6 pixels of each tile to 36 sums. `tiles`: room for tiles in the buffer. */
-export function winogradIn(w: number, h: number, c: number, tiles: number, tile: Tile): string {
+/** 6x6 pixels of each tile, after a ReLU if asked for, to 36 sums. `tiles`: room for tiles in the buffer. */
+export function winogradIn(w: number, h: number, c: number, tiles: number, tile: Tile, relu = false): string {
   const across = Math.ceil(w / 4);
   const part = lot(c, together(tile));
   const n = c / part.size;
@@ -405,7 +409,7 @@ ${STRIP(2)}
     (j) => `{
     let row = down * 4u + ${j}u - 1u; let inside = row < ${h}u; let first = min(row, ${h - 1}u) * ${w * n}u;
     ${lines(6, (i) => `let q${i} = select(${part.type}(), a[first + c${i}], inside && in${i});`, " ")}
-    ${part.each((g) => `{ ${toPoints(range(6).map((i) => part.of(`q${i}`, g)), range(6).map((i) => `d${g}_${j * 6 + i}`))} }`)}
+    ${part.each((g) => `{ ${toPoints(range(6).map((i) => (relu ? `max(${part.of(`q${i}`, g)}, ${VEC}())` : part.of(`q${i}`, g))), range(6).map((i) => `d${g}_${j * 6 + i}`))} }`)}
   }`
   )}
   let at = (id.z * ${across}u + id.y) * ${n}u + c;
@@ -420,16 +424,21 @@ ${STRIP(2)}
 }`;
 }
 
-/** 36 results of each tile to 4x4 pixels, with bias and ReLU. */
-export function winogradOut(w: number, h: number, c: number, tiles: number, tile: Tile): string {
+/** 36 results of each tile to 4x4 pixels, with bias and, unless told otherwise, ReLU. `plus`: maps of the same size that are added. */
+export function winogradOut(w: number, h: number, c: number, tiles: number, tile: Tile, relu = true, plus = 0): string {
   const across = Math.ceil(w / 4);
   const part = lot(c, together(tile));
   const n = c / part.size;
+  const made = (g: number, j: number) => {
+    const v = [`q${g}_${j}`, `b${g}`, ...range(plus).map((k) => part.of(`v${k}`, g))].join(" + ");
+    return relu ? `max(${v}, ${VEC}())` : v;
+  };
   return `${CONVERT}
 ${storage(0, "a", part.type, 36 * tiles * n)}
 ${storage(1, "y", part.type, padded(w * h) * n, "read_write")}
 ${STRIP(2)}
 ${storage(3, "b", FOUR, c)}
+${lines(plus, (i) => storage(4 + i, `r${i}`, part.type, padded(w * h) * n), "\n")}
 @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
   let c = id.x; let down = id.z + strip.x;
   if (c >= ${n}u || id.y >= ${across}u || down >= ${Math.ceil(h / 4)}u) { return; }
@@ -448,25 +457,24 @@ ${storage(3, "b", FOUR, c)}
     (i) => `if (x + ${i}u < ${w}u) {
     ${part.each((g) => `${lines(4, (j) => `var q${g}_${j}: ${VEC};`, " ")}
     { ${toPixels(range(6).map((j) => `d${g}_${j * 4 + i}`), range(4).map((j) => `q${g}_${j}`))} }`)}
-    ${lines(4, (j) => `if (y0 + ${j}u < ${h}u) { y[((y0 + ${j}u) * ${w}u + x + ${i}u) * ${n}u + c] = ${part.put((g) => `max(q${g}_${j} + b${g}, ${VEC}())`)}; }`)}
+    ${lines(4, (j) => `if (y0 + ${j}u < ${h}u) { let to = ((y0 + ${j}u) * ${w}u + x + ${i}u) * ${n}u + c; ${lines(plus, (k) => `let v${k} = r${k}[to];`, " ")} y[to] = ${part.put((g) => made(g, j))}; }`)}
   }`
   )}
 }`;
 }
 
-/** The photo, resized to `grid` x `grid` patches of 14 x 14 pixels, as a row of numbers for each patch: channel, row, column. */
-export function patches(side: number, grid: number): string {
-  const to = grid * 14;
+/** The photo, resized to a grid of `gw` x `gh` patches of 14 x 14 pixels, as a row of numbers for each patch: channel, row, column. */
+export function patches(w: number, h: number, gw: number, gh: number): string {
   return `${CONVERT}
-${storage(0, "a", "u32", side * side)}
-${storage(1, "y", FOUR, padded(grid * grid) * 147, "read_write")}
-fn pixel(x: u32, y: u32) -> vec3f { return unpack4x8unorm(a[y * ${side}u + x]).rgb; }
+${storage(0, "a", "u32", w * h)}
+${storage(1, "y", FOUR, padded(gw * gh) * 147, "read_write")}
+fn pixel(x: u32, y: u32) -> vec3f { return unpack4x8unorm(a[y * ${w}u + x]).rgb; }
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
-  if (id.x >= 147u || id.y >= ${grid * grid}u) { return; }
+  if (id.x >= 147u || id.y >= ${gw * gh}u) { return; }
   var v = vec4f();
   for (var k = 0u; k < 4u; k++) {
     let n = id.x * 4u + k; let cell = n % 196u;
-    ${cells("x", `(id.y % ${grid}u) * 14u + cell % 14u`, side, to)} ${cells("y", `(id.y / ${grid}u) * 14u + cell / 14u`, side, to)}
+    ${cells("x", `(id.y % ${gw}u) * 14u + cell % 14u`, w, 14 * gw)} ${cells("y", `(id.y / ${gw}u) * 14u + cell / 14u`, h, 14 * gh)}
     v[k] = mix(mix(pixel(x0, y0), pixel(x1, y0), xf), mix(pixel(x0, y1), pixel(x1, y1), xf), yf)[n / 196u];
   }
   y[id.y * 147u + id.x] = bits(${VEC}(v));

@@ -29,6 +29,10 @@ affiliates), converted for WebGPU; see docs/LICENSE-eomt.txt. The mask code (pac
 is adapted from the PO3DGS desktop app and POMap and retains the Apache License, Version 2.0
 (LICENSE-APACHE).
 
+A built app also includes the Base version of the Depth Anything 3 model (Apache-2.0, Copyright (c)
+2025 ByteDance Ltd. and/or its affiliates), which builds on DINOv2 (Apache-2.0, Copyright (c) Meta
+Platforms, Inc. and affiliates), rounded and converted for WebGPU; see docs/LICENSE-da3.txt.
+
 This product includes rendering, loss, prefix-sum, radix-sort, Adam, scale initialization,
 and refinement components adapted from POSplats (MIT AND Apache-2.0) and upstream Brush
 (https://github.com/ArthurBrussee/brush), licensed under Apache-2.0:

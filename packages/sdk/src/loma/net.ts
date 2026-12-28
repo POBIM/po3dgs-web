@@ -5,7 +5,8 @@ import * as wgsl from "./shaders";
 import type { Stored } from "./models";
 import { DESCRIPTOR_NORMALIZATION, DETECTOR_NORMALIZATION, type Normalization } from "./preprocess";
 import { DESCRIPTOR_SIDE, type DescriptorTaps } from "./taps";
-import { attention, ATTENTION_ROWS, GELU, layerNorm, linear, NORM_ROWS, TOKEN_WIDTH, VIT_HEADS, VIT_LAYERS } from "./vit";
+import { Transformer } from "./transformer";
+import { TOKEN_WIDTH, VIT_HEADS, VIT_LAYERS } from "./vit";
 
 /** The weights of a network on the GPU, and those of them that were woven already. */
 export type Weights = Stored<GPUBuffer> & { woven: Map<string, Promise<void>> };
@@ -127,7 +128,7 @@ export class Program {
   /** The weights `name`: `groups` vectors of four 16-bit numbers, if given. */
   weight(name: string, groups?: number): GPUBufferBinding {
     const at = this.weights.index[name];
-    if (!at) throw new Error(`The LoMa weights have no ${name}.`);
+    if (!at) throw new Error(`The weights have no ${name}.`);
     if (groups !== undefined && at[2] !== groups * 8) throw new Error(`${name} has ${at[2] / 8} vectors, not ${groups}.`);
     return { buffer: this.weights.parts[at[0]], offset: at[1], size: at[2] };
   }
@@ -190,8 +191,8 @@ export class Program {
     return to;
   }
 
-  /** 3x3 convolution with a ReLU. */
-  convolution(name: string, from: Map2, outputs: number): Map2 {
+  /** 3x3 convolution with a ReLU after it, unless told otherwise, or also before it. Maps in `plus` are added to the result. */
+  convolution(name: string, from: Map2, outputs: number, { before = false, relu = true, plus = [] }: { before?: boolean; relu?: boolean; plus?: Map2[] } = {}): Map2 {
     const { w, h, c } = from;
     const to = this.map(w, h, outputs);
     const [across, down] = [ceil(w / 4), ceil(h / 4)];
@@ -205,9 +206,9 @@ export class Program {
       const rows = min(high, down - first);
       const [input, output] = [{ buffer: this.strips.in, size: 36 * 8 * tiles * c }, { buffer: this.strips.out, size: 36 * 8 * tiles * outputs }];
       // One invocation makes one tile of one group of channels.
-      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles, this.tile), [from, input, strip], c / 8, across / 8, rows);
+      this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles, this.tile, before), [from, input, strip], c / 8, across / 8, rows);
       this.add("3x3 mul", wgsl.dense({ count: tiles, inputs: [c], outputs, batch: 36 }, this.tile), [{ buffer: matrices }, input, output], ...wgsl.productGroups(outputs, wgsl.padded(rows * across), this.tile), 36);
-      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles, this.tile), [output, to, strip, this.weight(`${name}.b`, outputs)], outputs / 8, across / 8, rows);
+      this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles, this.tile, relu, plus.length), [output, to, strip, this.weight(`${name}.b`, outputs), ...plus], outputs / 8, across / 8, rows);
     }
     return to;
   }
@@ -219,11 +220,11 @@ export class Program {
     return to;
   }
 
-  /** The whole map, or the rows of `strip` as a map of its own. */
-  resize(from: Map2, w: number, h: number, strip?: { rows: number; at: GPUBufferBinding }): Map2 {
+  /** The whole map, or the rows of `strip` as a map of its own. `corners`: the outermost pixels stay in their places. */
+  resize(from: Map2, w: number, h: number, strip?: { rows: number; at: GPUBufferBinding }, corners = false): Map2 {
     const rows = strip?.rows ?? h;
     const to = this.map(w, rows, from.c);
-    this.add("resize", wgsl.resize(from.w, from.h, from.c, w, h, strip?.rows), [from, to, ...(strip ? [strip.at] : [])], from.c / 8, w / 4, rows / 2);
+    this.add("resize", wgsl.resize(from.w, from.h, from.c, w, h, strip?.rows, corners), [from, to, ...(strip ? [strip.at] : [])], from.c / 8, w / 4, rows / 2);
     return to;
   }
 
@@ -301,6 +302,11 @@ export class Program {
   /** Runs the first `count` passes, then what `after` adds. */
   begin(count: number, extent: Extent, after: (encoder: GPUCommandEncoder) => void) {
     this.submit(this.groups.slice(0, count), extent, after);
+  }
+
+  /** Runs the passes from number `first` to before `end`. */
+  part(first: number, end: number) {
+    this.submit(this.groups.slice(first, end));
   }
 
   private encode(encoder: GPUCommandEncoder, groups: Program["groups"], extent?: Extent) {
@@ -501,43 +507,21 @@ export class DescriptorNet {
   private transformer(p: Program, grid: number): Map2 {
     const count = grid * grid + 1;
     const row = TOKEN_WIDTH * 2;
-    const rows = wgsl.ROWS;
     const half = TOKEN_WIDTH / 4;
+    const vit = new Transformer(p, count, TOKEN_WIDTH, VIT_HEADS);
+    const { buffer } = vit.tokens;
     const cut = p.map(grid, grid, 147);
-    p.add("patches", wgsl.patches(DESCRIPTOR_SIDE, grid), [{ buffer: this.image }, cut], 147 / 64, grid * grid);
+    p.add("patches", wgsl.patches(DESCRIPTOR_SIDE, DESCRIPTOR_SIDE, grid, grid), [{ buffer: this.image }, cut], 147 / 64, grid * grid);
     const position = p.weight("vit.position");
     // The class token is the first row; the patches follow it.
-    const tokens = p.map(count + rows, 1, half);
-    p.add("patches", wgsl.dense({ count: grid * grid, inputs: [147], outputs: half, bias: true, add: true }, p.tile), [p.woven("vit.patch.w", 2 * 147, wgsl.wovenColumns(half, p.tile)), cut, { buffer: tokens.buffer, offset: row }, p.weight("vit.patch.b"), position], ...wgsl.productGroups(half, wgsl.padded(grid * grid), p.tile));
-    p.add("patches", wgsl.copy(half), [p.weight("vit.class"), { buffer: tokens.buffer }], half / 64, 1);
+    p.add("patches", wgsl.dense({ count: grid * grid, inputs: [147], outputs: half, bias: true, add: true }, p.tile), [p.woven("vit.patch.w", 2 * 147, wgsl.wovenColumns(half, p.tile)), cut, { buffer, offset: row }, p.weight("vit.patch.b"), position], ...wgsl.productGroups(half, wgsl.padded(grid * grid), p.tile));
+    p.add("patches", wgsl.copy(half), [p.weight("vit.class"), { buffer }], half / 64, 1);
     p.free(cut);
-    const x = { buffer: tokens.buffer };
-    // Tokens whose queries and keys lie side by side are always together.
-    const room = p.tile.woven ? ceil(count / wgsl.BESIDE) * wgsl.BESIDE : count;
-    const held = [1, 3, 1, 4].map((times) => p.map(max(count + rows, room), times, half));
-    const [h, qkv, a, up] = held.map(({ buffer }) => ({ buffer }));
-    // Weights of 4 bits have to be unpacked, so as many rows as possible make use of that.
-    const tile = p.tile.wide ? p.tile : { ...p.tile, rows: 16, columns: 1 };
-    const matrix = (name: string) => [p.weight(`${name}.w`), p.weight(`${name}.s`), p.weight(`${name}.b`)];
-    const product = (width: number) => wgsl.productGroups(width, count, tile);
-    const residual = { at: `row * ${half}u + col`, value: "old + v * half(gamma[col])", extra: "@group(0) @binding(5) var<storage, read> gamma: array<vec2u>;" };
-    const norm = layerNorm(count, half, 1e-6);
-    const [part, plain] = [`col % ${wgsl.SET}u / 2u`, { ...tile, woven: false }];
-    const matched = tile.woven ? `select(${wgsl.tokenAt("row", part, plain)}, ${wgsl.tokenAt("row", part, tile)}, col < ${2 * VIT_HEADS * wgsl.SET}u)` : wgsl.tokenAt("row", part, plain);
-    for (let k = 0; k < VIT_LAYERS; k++) {
-      const name = `vit.${k}`;
-      p.add("norm", norm, [x, p.weight(`${name}.norm1.s`), p.weight(`${name}.norm1.b`), h], count / NORM_ROWS, 1);
-      p.add("qkv", linear(count, TOKEN_WIDTH, tile, { at: `2u * (col / ${wgsl.SET}u * ${(room * wgsl.SET) / 2}u + ${matched}) + col % 2u`, value: "v" }), [h, ...matrix(`${name}.qkv`), qkv], ...product(3 * half));
-      p.add("attention", attention({ tokens: count, room, heads: VIT_HEADS }, p.tile), [qkv, a], count / ATTENTION_ROWS, VIT_HEADS);
-      p.add("proj", linear(count, TOKEN_WIDTH, tile, residual), [a, ...matrix(`${name}.proj`), x, p.weight(`${name}.ls1`)], ...product(half));
-      p.add("norm", norm, [x, p.weight(`${name}.norm2.s`), p.weight(`${name}.norm2.b`), h], count / NORM_ROWS, 1);
-      p.add("fc1", linear(count, TOKEN_WIDTH, tile, { at: `row * ${4 * half}u + col`, value: "gelu(v)", extra: GELU }), [h, ...matrix(`${name}.fc1`), up], ...product(4 * half));
-      p.add("fc2", linear(count, 4 * TOKEN_WIDTH, tile, residual), [up, ...matrix(`${name}.fc2`), x, p.weight(`${name}.ls2`)], ...product(half));
-    }
-    p.add("norm", norm, [x, p.weight("vit.norm.s"), p.weight("vit.norm.b"), h], count / NORM_ROWS, 1);
+    for (let k = 0; k < VIT_LAYERS; k++) vit.layer(`vit.${k}`);
+    vit.norm("vit.norm");
     const side = DESCRIPTOR_SIDE / 14;
-    const patches = p.resize({ ...held[0], offset: row, w: grid, h: grid }, side, side);
-    p.free(tokens, ...held);
+    const patches = p.resize({ ...vit.normed, offset: row, w: grid, h: grid }, side, side);
+    vit.free();
     return patches;
   }
 

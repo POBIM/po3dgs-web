@@ -18,11 +18,11 @@ Every weight goes into the order in which the shaders read it: 4x4 blocks for mo
 usage: convert.py MODELS_DIR OUT_DIR    (needs numpy and onnx; 2 GB of memory, no GPU)
 """
 import argparse
-import hashlib
 import json
 import mmap
 import pickle
 import struct
+import sys
 import zipfile
 from collections import OrderedDict
 from pathlib import Path
@@ -30,6 +30,9 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx import numpy_helper as N
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from weights import Weights, checked, half, write  # noqa: E402
 
 SOURCES = {  # assets of github.com/davnords/storage, release `loma`
     'loma_detector.onnx': 'b6af99c5e730034ac9b675d1ebe05d0679af4569a3c26f10a6a50f91e02dc512',
@@ -39,15 +42,6 @@ HEADS, DIM, LAYERS = 4, 64, 9
 WIDTH = HEADS * DIM
 # Head dimensions as [even | odd]: the interleaved rotary pairs become two halves.
 PERM = np.concatenate([np.arange(0, DIM, 2), np.arange(1, DIM, 2)])
-
-
-def checked(models, name):
-    digest = hashlib.sha256()
-    with open(models / name, 'rb') as f:
-        while block := f.read(1 << 24):
-            digest.update(block)
-    assert digest.hexdigest() == SOURCES[name], f'unexpected {name}'
-    return models / name
 
 
 def checkpoint(path):
@@ -96,17 +90,9 @@ def checkpoint(path):
     return Tensors()
 
 
-def half(value):
-    out = value.astype(np.float16)
-    assert np.isfinite(out).all()
-    return out
-
-
 DESCRIPTOR = 256
 VIT_LAYERS = 24
 VIT_GRID = 32  # patches a side, of 14 pixels each
-BLOCK = 32  # weights that share a scale and an offset
-PART_SIZE = 80_000_000  # bytes of a file at most: GitHub takes none over 100 MB
 
 
 def cubic_matrix(source, target):
@@ -121,54 +107,6 @@ def cubic_matrix(source, target):
             weight = (a + 2) * d ** 3 - (a + 3) * d ** 2 + 1 if d <= 1 else a * (d ** 3 - 5 * d ** 2 + 8 * d - 4) if d < 2 else 0
             matrix[i, min(max(cell + k, 0), source - 1)] += weight
     return matrix
-
-
-class Weights:
-    """FP16 weights in the order the shaders read them, in parts that GitHub and WebGPU take."""
-
-    def __init__(self):
-        self.index, self.parts = {}, [bytearray()]
-
-    def add(self, name, value):
-        raw = np.ascontiguousarray(value).tobytes()
-        if len(self.parts[-1]) and len(self.parts[-1]) + len(raw) > PART_SIZE:
-            self.parts.append(bytearray())
-        part = self.parts[-1]
-        self.index[name] = [len(self.parts) - 1, len(part), len(raw)]
-        part.extend(raw + bytes(-len(raw) % 256))  # WebGPU binds at multiples of 256
-
-    def vector(self, name, value):
-        self.add(name, half(np.pad(value, (0, -len(value) % 4))))
-
-    def dense(self, name, weight, bias=None):
-        """(outputs, inputs, taps...) as 4x4 blocks: output group, input group, tap, input, output."""
-        out, inp = weight.shape[:2]
-        x = np.pad(weight.reshape(out, inp, -1), ((0, -out % 4), (0, -inp % 4), (0, 0)))
-        x = x.reshape(x.shape[0] // 4, 4, x.shape[1] // 4, 4, x.shape[2]).transpose(0, 2, 4, 3, 1)
-        self.add(name + '.w', half(x))
-        if bias is not None:
-            self.vector(name + '.b', bias)
-
-    def depthwise(self, name, weight, bias):
-        """(channels, 1, 5, 5) as channel group, tap, channel."""
-        x = weight.reshape(len(weight) // 4, 4, 25).transpose(0, 2, 1)
-        self.add(name + '.w', half(x))
-        self.vector(name + '.b', bias)
-
-    def packed(self, name, weight, bias):
-        """(inputs, outputs) with 4 bits a weight."""
-        inputs, outputs = weight.shape
-        x = weight.T.reshape(outputs, inputs // BLOCK, BLOCK)
-        low, high = np.minimum(x.min(axis=2), 0), np.maximum(x.max(axis=2), 0)
-        scale = half((high - low) / 15)
-        safe = np.where(scale == 0, 1, scale).astype(np.float32)
-        zero = np.clip(np.round(-low / safe), 0, 15)
-        q = np.clip(np.round(x / safe[:, :, None]) + zero[:, :, None], 0, 15).astype(np.uint8)
-        b = q.reshape(outputs // 4, 4, inputs // 4, 4).transpose(0, 2, 3, 1)  # (column group, input group, input, column)
-        self.add(name + '.w', np.stack([b[:, :, 0] | b[:, :, 1] << 4, b[:, :, 2] | b[:, :, 3] << 4], axis=2).astype(np.uint8))
-        both = np.stack([scale, half((-zero * scale).astype(np.float32))], axis=0)  # (2, outputs, blocks)
-        self.add(name + '.s', both.reshape(2, outputs // 4, 4, -1).transpose(1, 3, 0, 2).astype(np.float16))
-        self.vector(name + '.b', bias)
 
 
 def stage(s, name, read, hidden, joined):
@@ -284,15 +222,6 @@ def matcher(s, w):
     s.dense('final', w[final + 'weight'], w[final + 'bias'])
 
 
-def write(out, name, data):
-    """A file named by its hash, and its entry in the manifest."""
-    digest = hashlib.sha256(data).hexdigest()
-    file = f'{name}.{digest[:12]}.bin'
-    (out / file).write_bytes(data)
-    print(f'{file}: {len(data) / 1e6:.1f} MB', flush=True)
-    return {'file': file, 'bytes': len(data), 'sha256': digest}
-
-
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('models', type=Path)
@@ -301,9 +230,9 @@ def main():
     a.out.mkdir(parents=True, exist_ok=True)
     for old in a.out.glob('loma_*'):
         old.unlink()
-    tensors = checkpoint(checked(a.models, 'commercial_loma_B.pt'))
+    tensors = checkpoint(checked(a.models, SOURCES, 'commercial_loma_B.pt'))
     extractor, pairs = Weights(), Weights()
-    detector(extractor, onnx.load(checked(a.models, 'loma_detector.onnx')))
+    detector(extractor, onnx.load(checked(a.models, SOURCES, 'loma_detector.onnx')))
     descriptor(extractor, tensors)
     matcher(pairs, tensors)
     stored = lambda name, weights: {'index': weights.index, 'parts': [write(a.out, name, part) for part in weights.parts]}

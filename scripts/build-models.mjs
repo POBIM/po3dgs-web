@@ -1,12 +1,12 @@
 // Put the AI models into the web app's public folder, unless they are there already.
 //
-//   node scripts/build-models.mjs [--key loma|eomt]
+//   node scripts/build-models.mjs [--key loma|eomt|da3]
 //
 // The models are not in Git. Their authors publish them, and the converters in tools/ check those
 // files and write the smaller versions that run on WebGPU. Each converter gets a Python environment
 // of its own; the one for EoMT needs Python 3.12 or newer, which `uv` provides where it is installed.
 // The app works without the models: it then finds points with SIFT, and leaves nothing out of the
-// photos. So a failure only stops the build on CI. `--key` prints the key of a result for CI caches.
+// photos and adds no points on plain surfaces. So a failure only stops the build on CI. `--key` prints the key of a result for CI caches.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -23,6 +23,7 @@ const MODELS = {
     files: ["loma_detector.onnx", "commercial_loma_B.pt"],
     requirements: ["numpy>=2,<3", "onnx>=1.19,<2"],
     converter: join(root, "tools/loma-bench/convert.py"),
+    shared: join(root, "tools/weights.py"),
     license: join(root, "docs/LICENSE-loma.txt"),
   },
   eomt: {
@@ -37,10 +38,20 @@ const MODELS = {
     converter: join(root, "tools/masks/convert.py"),
     license: join(root, "docs/LICENSE-eomt.txt"),
   },
+  da3: {
+    name: "Depth Anything 3 model",
+    without: "The app cannot add points on plain surfaces.",
+    source: "https://huggingface.co/depth-anything/DA3-BASE/resolve/f4a6c9b3c95e41c82048423d3493a81ec3fa810e",
+    files: ["model.safetensors"],
+    requirements: ["numpy>=2,<3"],
+    converter: join(root, "tools/depth/convert.py"),
+    shared: join(root, "tools/weights.py"),
+    license: join(root, "docs/LICENSE-da3.txt"),
+  },
 };
 
-const keyOf = ({ converter, license, requirements }) =>
-  [converter, license]
+const keyOf = ({ converter, shared, license, requirements }) =>
+  [converter, ...(shared ? [shared] : []), license]
     .reduce((hash, path) => hash.update(readFileSync(path)), createHash("sha256").update(requirements.join()))
     .digest("hex")
     .slice(0, 20);
