@@ -18,6 +18,8 @@ export const PIPELINE_STEPS = [
   "completion",
   /** Straightening the photos for training. */
   "export",
+  /** Points on plain surfaces, from what a network makes of the photos, when they are wanted. */
+  "depth",
 ] as const;
 export type PipelineStep = (typeof PIPELINE_STEPS)[number];
 
@@ -68,9 +70,10 @@ export type PipelineEvent =
   | { type: "frame"; picture: Blob }
   /**
    * How far something is loaded that a step waits for, in bytes, or in photos for `photos`: the model
-   * that finds people and sky, the one that matches photos, and the photos on their way to the training.
+   * that finds people and sky, the one that matches photos, the one that adds points, and the photos on
+   * their way to the training.
    */
-  | { type: "loading"; what: "masks" | "matcher" | "photos"; done: number; total: number }
+  | { type: "loading"; what: "masks" | "matcher" | "depth" | "photos"; done: number; total: number }
   /** What is left out of a photo: `removed` and `sky` are shares of it, `mask` is null when nothing is. */
   | { type: "mask"; photo: number; mask: Blob | null; removed: number; sky: number }
   /** `kept` features place the cameras; all `count` of them may become points at the end. */

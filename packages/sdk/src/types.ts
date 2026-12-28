@@ -189,6 +189,8 @@ export interface SfmStats {
   verified_pairs: number;
   mean_reproj_error_px: number;
   elapsed_ms: number;
+  /** Points among them that a network added on plain surfaces. */
+  depth_points?: number;
   /** Photos that found no place. */
   missing: string[];
   /** What the user should know, e.g. that a weaker method was used. */

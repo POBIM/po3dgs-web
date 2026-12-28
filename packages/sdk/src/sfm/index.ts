@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 import type { LensCapture, PanoramaCapture } from "../cameras";
+import { addDepthPoints, type DepthOptions } from "../depth";
 import { makeMasks, type MaskTargets } from "../masks";
-import type { PipelineListener } from "../pipeline";
+import type { MapSnapshot, PipelineListener } from "../pipeline";
 import type { SfmReconstruction } from "../types";
 import type { MappingOptions, SfmOutput, SfmPhoto } from "./reconstruct";
 import type { SfmRequest, SfmResponse, SfmSetup } from "./sfm.worker";
@@ -33,6 +34,8 @@ export interface SfmOptions {
   fieldOfView?: number;
   /** What to leave out of the cameras and the model; without it the photos are used as they are. */
   masks?: { modelUrl: string; targets: MaskTargets };
+  /** Adds points on plain surfaces once the cameras are placed; without it only matched points are there. */
+  depth?: Pick<DepthOptions, "modelUrl" | "settings">;
   signal?: AbortSignal;
   onProgress?: (stage: string, progress: number) => void;
   /** What each step does. Nothing is prepared for it when it is left out. */
@@ -44,6 +47,8 @@ const wantsMasks = ({ masks }: SfmOptions) => masks !== undefined && Object.valu
 
 /** Share of the whole that the masks are. */
 const MASKS_SHARE = 0.1;
+/** Share of the whole that the added points are. */
+const DEPTH_SHARE = 0.3;
 
 /** The options with progress that goes on from `from` to `to`. */
 const within = (options: SfmOptions, from: number, to: number): SfmOptions => ({
@@ -166,6 +171,15 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
   options.onEvents?.([{ type: "photos", photos: chosen }]);
   const photos: SfmPhoto[] = chosen.map((file) => ({ name: file.name, file }));
   const share = !camera.panoramas && wantsMasks(options) ? MASKS_SHARE : 0;
+  const added = options.depth ? DEPTH_SHARE : 0;
+  let shown: MapSnapshot | null = null;
+  const watched: SfmOptions = {
+    ...options,
+    onEvents: options.onEvents && ((events) => {
+      for (const event of events) if (event.type === "map") shown = event.map;
+      options.onEvents!(events);
+    }),
+  };
   const map = startMapper(
     {
       mapping: { photoMaxDim: options.photoMaxDim ?? 1920, focal35mm: options.focal35mm, fieldOfView: options.fieldOfView, ...camera },
@@ -175,10 +189,11 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
       events: options.onEvents !== undefined,
       alarm: `po3dgs-mapper-${Math.random().toString(36).slice(2)}`,
     },
-    within(options, share, 1)
+    within(watched, share, 1 - added)
   );
   const problem = camera.panoramas ? whyNoPanoramaMasks(options) : await addMasks(photos, within(options, 0, share));
-  const { photos: straight, ...model } = await map(photos);
+  const { photos: straight, ...placed } = await map(photos);
+  const model = options.depth ? await addDepthPoints(placed, straight, shown, { ...within(options, 1 - added, 1), ...options.depth }) : placed;
   if (problem) model.stats.warnings.unshift(`People and sky were not taken out (${problem}).`);
   const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
   const masked = straight.filter((p) => p.mask);

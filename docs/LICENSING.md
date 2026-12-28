@@ -14,6 +14,7 @@ upstream code under MIT alone.
 | `blood/` | MIT | Original `po3dgs-web` code, the algorithm of `crates/pomap-core/src/sift.rs` |
 | `packages/sdk/src/loma/`, `packages/sdk/src/sfm/guided.ts`, `tools/loma-bench/` | Apache-2.0 | Adapted from `POMap` (Apache-2.0) |
 | `packages/sdk/src/masks/` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0), or written for it here |
+| `packages/sdk/src/depth/`, `tools/depth/`, `tools/weights.py` | Apache-2.0 | Written for it here, on the WebGPU code of `packages/sdk/src/loma/`; the network follows Depth Anything 3 (Apache-2.0) |
 | `packages/sdk/src/cameras/{container,detect,layout,lenses,projector}.ts` | Apache-2.0 | Adapted from the PO3DGS desktop app and `POMap` (Apache-2.0) at `f4d9086` |
 | `packages/sdk/src/viewer/{camera,cloud,scene-viewer,shaders,sort}.ts`, `packages/sdk/test/viewer.test.ts` | Apache-2.0 | Adapted from the viewer of the PO3DGS desktop app (Apache-2.0) at `f4d9086` |
 | `crates/splat-core/src/gpu/` (except `context.rs`, `capabilities.rs`), `rendering/`, `objective/loss/`, `model/{splats,bounds,quaternion,initialize}.rs`, `dataset/camera.rs`, `optimization/adam.rs`, `refinement/{statistics,policy,constraints,apply}.rs` | Apache-2.0 | Adapted from POSplats / Brush (`a6abbf42`, `5ee20534`) |
@@ -27,6 +28,7 @@ upstream code under MIT alone.
 | Runtime and standard library of [Blood](https://github.com/anomalyco/blood), not in this repository; parts of them are in `blood/sift.wasm` of an app built with `npm run build:blood` | MIT | [docs/LICENSE-blood.txt](LICENSE-blood.txt) |
 | LoMa model weights, not in this repository; the build puts converted copies into the web app | MIT; the matcher builds on LightGlue and the descriptor contains DINOv2 (both Apache-2.0) | [docs/LICENSE-loma.txt](LICENSE-loma.txt) |
 | EoMT model weights, not in this repository; the build puts a converted copy into the web app | MIT; builds on DINOv2 (Apache-2.0) | [docs/LICENSE-eomt.txt](LICENSE-eomt.txt) |
+| Weights of Depth Anything 3 (Base), not in this repository; the build puts a converted copy into the web app | Apache-2.0; builds on DINOv2 (Apache-2.0). Some larger versions of it are non-commercial; they are not used | [docs/LICENSE-da3.txt](LICENSE-da3.txt) |
 
 ## Redistribution requirements
 
@@ -38,12 +40,13 @@ When redistributing source or compiled WASM/JS bundles from this repository, ret
 - `licenses/third-party.txt` of the built app: `scripts/build-licenses.mjs` writes the license texts of all
   its dependencies there, and fails on a license that does not allow free use
 - [docs/LICENSE-loma.txt](LICENSE-loma.txt), where the built app includes the LoMa models (the build copies it beside them),
-  and [docs/LICENSE-eomt.txt](LICENSE-eomt.txt), where it includes the EoMT model
+  [docs/LICENSE-eomt.txt](LICENSE-eomt.txt), where it includes the EoMT model, and
+  [docs/LICENSE-da3.txt](LICENSE-da3.txt), where it includes Depth Anything 3
 - [docs/LICENSE-blood.txt](LICENSE-blood.txt), where the built app includes `blood/sift.wasm` (the build copies it beside it)
 
 ## Model weights policy
 
 No neural model weights (`.onnx`, etc.) or AGPL-licensed assets are committed to this
-repository. `scripts/build-models.mjs` downloads the LoMa and EoMT models from their authors,
+repository. `scripts/build-models.mjs` downloads the LoMa, EoMT and Depth Anything 3 models from their authors,
 checks them against fixed SHA-256 sums, converts them for WebGPU and adds their licenses. The
-app works without them: it then uses the built-in SIFT, and leaves nothing out of the photos.
+app works without them: it then uses the built-in SIFT, leaves nothing out of the photos and adds no points on plain surfaces.

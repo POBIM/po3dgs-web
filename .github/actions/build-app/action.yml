@@ -37,6 +37,7 @@ runs:
       run: |
         echo "loma=$(node scripts/build-models.mjs --key loma)" >> "$GITHUB_OUTPUT"
         echo "eomt=$(node scripts/build-models.mjs --key eomt)" >> "$GITHUB_OUTPUT"
+        echo "da3=$(node scripts/build-models.mjs --key da3)" >> "$GITHUB_OUTPUT"
 
     - name: Cached LoMa models
       uses: actions/cache@v4
@@ -49,6 +50,12 @@ runs:
       with:
         path: apps/web-demo/public/models/eomt
         key: eomt-${{ steps.models.outputs.eomt }}
+
+    - name: Cached Depth Anything 3 model
+      uses: actions/cache@v4
+      with:
+        path: apps/web-demo/public/models/da3
+        key: da3-${{ steps.models.outputs.da3 }}
 
     - name: Install Rust toolchain & wasm32 target
       if: steps.wasm.outputs.cache-hit != 'true'

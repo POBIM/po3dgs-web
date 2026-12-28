@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-/** WGSL for the layers of DINOv2 ViT-L/14 with 4-bit weights and 16-bit arithmetic. */
+/** WGSL for the layers of DINOv2 with 4-bit weights and 16-bit arithmetic. */
 import { BESIDE, CONVERT, EIGHT, FOUR, numbers, SET, type Tile } from "./shaders";
 
 export const TOKEN_WIDTH = 1024;
@@ -106,6 +106,12 @@ export interface Attention {
   /** Declarations, and what gives the `ATTENTION_ROWS` tokens from `first` their keys `begin`..`stop`; tokens end at `end`. */
   extra?: string;
   span?: string;
+  /** The end of the keys among those from `t` on that the shader takes at a time; `stop`, if not given. */
+  last?: string;
+  /** The first token and the first head of a pass that makes only some of them. */
+  from?: [token: string, head: string];
+  /** For thousands of keys: what each step adds would be lost next to a sum of 16 bits, so the sum has 32. */
+  many?: boolean;
 }
 
 /** Tokens that a workgroup of the attention makes; all of them see the same keys. */
@@ -123,13 +129,21 @@ const SCALE = 1024;
 export const attention = (options: Attention, tile: Tile) => (tile.woven ? wovenAttention(options, tile) : plainAttention(options, tile));
 
 const SPAN = "let begin = 0u; let stop = N; let end = N;";
+const START: [string, string] = ["0u", "0u"];
 
-const plainAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN }: Attention, tile: Tile) => {
+/** The type of the sums over all keys, the names of those of one step, and what adds these to them. */
+const sums = (many: boolean) =>
+  many
+    ? { SUM: "vec4f", o: "p", u: "q", gathered: range(8).map((r) => `o${r} += vec4f(p${r}); u${r} += vec4f(q${r});`).join(" ") }
+    : { SUM: "V", o: "o", u: "u", gathered: "" };
+
+const plainAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN, last = "stop", from = START, many = false }: Attention, tile: Tile) => {
   const J2 = HEAD_GROUPS / 2;
   const rows = range(8);
   const quads = range(8); // of keys
   const matrix = (name: string, side: string) => `M(${range(4).map((i) => `${side}(${name}${i})`).join(", ")})`;
   const down = tile.wide ? 1 : 1 / SCALE;
+  const { SUM, o, u, gathered } = sums(many);
   return `${CONVERT}
 ${numbers(tile)}
 @group(0) @binding(0) var<storage, read> qkv: array<vec4u>;
@@ -139,14 +153,15 @@ const N = ${N}u; const ROOM = ${room}u; const J = ${J2}u;
 var<workgroup> shares: array<vec4f, ${ATTENTION_ROWS * 8}>;
 var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
 @compute @workgroup_size(${ATTENTION_ROWS}) fn main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) me: u32) {
-  let first = id.x * ${ATTENTION_ROWS}u; let head = id.y;
+  let first = ${from[0]} + id.x * ${ATTENTION_ROWS}u; let head = ${from[1]} + id.y;
   ${span}
   if (first >= end) { return; }
   let over = me & 7u; let tokens = me & ~7u; let mine = tokens * 8u;
   let queries = (head * ROOM + first + tokens) * J; let keys = ((${keys * heads}u + head) * ROOM + 4u * over) * J; let values = (${values * heads}u + head) * ROOM * J + over;
-  ${rows.map((r) => `var o${r} = V(); var u${r} = V();`).join(" ")}
+  ${rows.map((r) => `var o${r} = ${SUM}(); var u${r} = ${SUM}();`).join(" ")}
   var top = -1e9f; var sum = 0f;
   for (var t = begin; t < stop; t += 32u) {
+    let last = ${last};
     {
       ${rows.map((r) => `var s${r} = vec4f();`).join(" ")}
       for (var g = 0u; g < J; g++) {
@@ -159,7 +174,7 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
     workgroupBarrier();
     {
       let at = me * 8u;
-      ${quads.map((c) => `let f${c} = select(vec4f(-1e9), ${1 / down / 8} * shares[at + ${c}u], vec4u(t) + vec4u(${range(4).map((i) => 4 * c + i).join(", ")}) < vec4u(stop));`).join("\n      ")}
+      ${quads.map((c) => `let f${c} = select(vec4f(-1e9), ${1 / down / 8} * shares[at + ${c}u], vec4u(t) + vec4u(${range(4).map((i) => 4 * c + i).join(", ")}) < vec4u(last));`).join("\n      ")}
       let best = ${quads.reduce((a, c) => (c ? `max(${a}, f${c})` : "f0"), "")};
       let n = max(top, max(max(best.x, best.y), max(best.z, best.w)));
       let fade = exp(top - n); row[me] = fade; sum *= fade; top = n;
@@ -167,12 +182,14 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
     }
     workgroupBarrier();
     {
-      ${rows.map((r) => `{ let fade = V(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${rows.map((r) => `{ let fade = ${SUM}(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${many ? rows.map((r) => `var p${r} = V(); var q${r} = V();`).join(" ") : ""}
       for (var c = 0u; c < 8u; c++) {
         let v = values + (t + 4u * c) * J; let p = mine + c; ${range(4).map((i) => `let v${i} = qkv[v + ${i * J2}u];`).join(" ")}
         let a = ${matrix("v", "low")}; let b = ${matrix("v", "high")};
-        ${rows.map((r) => `{ let w = V(shares[p + ${8 * r}u]); o${r} = add(o${r}, a, w); u${r} = add(u${r}, b, w); }`).join(" ")}
+        ${rows.map((r) => `{ let w = V(shares[p + ${8 * r}u]); ${o}${r} = add(${o}${r}, a, w); ${u}${r} = add(${u}${r}, b, w); }`).join(" ")}
       }
+      ${gathered}
     }
     workgroupBarrier();
   }
@@ -187,11 +204,12 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
  * an invocation compares 8 with 8 tokens. Neighbours read numbers that lie side by side. The shares of
  * eight keys are packed into 128 bits before the values are added up.
  */
-const wovenAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN }: Attention, tile: Tile) => {
+const wovenAttention = ({ tokens: N, room = N, heads, keys = 1, values = 2, extra = "", span = SPAN, last = "stop", from = START, many = false }: Attention, tile: Tile) => {
   const J = HEAD_GROUPS / 2;
   const rows = range(8);
   const [halves, quads, eights] = [range(2), range(BESIDE / 4), range(BESIDE / 8)];
   const matrix = (names: string[], side: string) => `M(${names.map((name) => `${side}(${name})`).join(", ")})`;
+  const { SUM, o, u, gathered } = sums(many);
   return `${CONVERT}
 ${numbers(tile)}
 @group(0) @binding(0) var<storage, read> qkv: array<vec4u>;
@@ -201,14 +219,15 @@ const N = ${N}u; const J = ${J}u; const SET = ${room * J}u;
 var<workgroup> shares: array<vec4u, ${ATTENTION_ROWS * quads.length}>;
 var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
 @compute @workgroup_size(${ATTENTION_ROWS}) fn main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) me: u32) {
-  let first = id.x * ${ATTENTION_ROWS}u; let head = id.y;
+  let first = ${from[0]} + id.x * ${ATTENTION_ROWS}u; let head = ${from[1]} + id.y;
   ${span}
   if (first >= end) { return; }
   let over = me & 7u; let tokens = me & ~7u; let mine = tokens * ${quads.length}u;
   let queries = head * SET + first * J + tokens / 8u; let values = (${values * heads}u + head) * SET + over;
-  ${rows.map((r) => `var o${r} = V(); var u${r} = V();`).join(" ")}
+  ${rows.map((r) => `var o${r} = ${SUM}(); var u${r} = ${SUM}();`).join(" ")}
   var top = -1e9f; var sum = 0f;
   for (var t = begin; t < stop; t += ${BESIDE}u) {
+    let last = ${last};
     {
       ${rows.map((r) => halves.map((h) => `var s${r}_${h} = vec4f();`).join(" ")).join(" ")}
       let keys = (${keys * heads}u + head) * SET + t * J + over;
@@ -221,7 +240,7 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
     workgroupBarrier();
     {
       let at = me * ${quads.length}u;
-      ${quads.map((c) => `let f${c} = select(vec4f(-1e9), 0.125 * bitcast<vec4f>(shares[at + ${c}u]), vec4u(t) + vec4u(${range(4).map((i) => 4 * c + i).join(", ")}) < vec4u(stop));`).join("\n      ")}
+      ${quads.map((c) => `let f${c} = select(vec4f(-1e9), 0.125 * bitcast<vec4f>(shares[at + ${c}u]), vec4u(t) + vec4u(${range(4).map((i) => 4 * c + i).join(", ")}) < vec4u(last));`).join("\n      ")}
       let best = ${quads.reduce((a, c) => (c ? `max(${a}, f${c})` : "f0"), "")};
       let n = max(top, max(max(best.x, best.y), max(best.z, best.w)));
       let fade = exp(top - n); row[me] = fade; sum *= fade; top = n;
@@ -229,13 +248,15 @@ var<workgroup> row: array<f32, ${ATTENTION_ROWS}>;
     }
     workgroupBarrier();
     {
-      ${rows.map((r) => `{ let fade = V(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${rows.map((r) => `{ let fade = ${SUM}(vec4f(row[tokens + ${r}u])); o${r} *= fade; u${r} *= fade; }`).join(" ")}
+      ${many ? rows.map((r) => `var p${r} = V(); var q${r} = V();`).join(" ") : ""}
       for (var c = 0u; c < ${eights.length}u; c++) {
         // What lies past the last key has no share, but might be no number at all.
-        ${range(8).map((i) => `let v${i} = qkv[values + min(t + 8u * c + ${i}u, stop - 1u) * J];`).join(" ")}
+        ${range(8).map((i) => `let v${i} = qkv[values + min(t + 8u * c + ${i}u, last - 1u) * J];`).join(" ")}
         ${halves.map((h) => `let a${h} = ${matrix(range(4).map((i) => `v${4 * h + i}`), "low")}; let b${h} = ${matrix(range(4).map((i) => `v${4 * h + i}`), "high")};`).join(" ")}
-        ${rows.map((r) => `{ let p = shares[mine + ${r * quads.length}u + c]; let w0 = low(p); let w1 = high(p); o${r} = add(add(o${r}, a0, w0), a1, w1); u${r} = add(add(u${r}, b0, w0), b1, w1); }`).join(" ")}
+        ${rows.map((r) => `{ let p = shares[mine + ${r * quads.length}u + c]; let w0 = low(p); let w1 = high(p); ${o}${r} = add(add(${o}${r}, a0, w0), a1, w1); ${u}${r} = add(add(${u}${r}, b0, w0), b1, w1); }`).join(" ")}
       }
+      ${gathered}
     }
     workgroupBarrier();
   }

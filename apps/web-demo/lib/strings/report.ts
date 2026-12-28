@@ -94,6 +94,7 @@ export const reportStrings = {
   "report.step_refine": ["ปรับกล้องละเอียด", "Refine cameras"],
   "report.step_completion": ["เติมจุด 3 มิติ", "Complete points"],
   "report.step_export": ["เตรียมภาพสำหรับเทรน", "Prepare training views"],
+  "report.step_depth": ["เติมจุดบนพื้นผิวเรียบ", "Add points on plain surfaces"],
   "report.step_sfm": ["จัดตำแหน่งกล้อง", "Place cameras"],
   "report.step_training": ["เทรน Splat", "Train splats"],
 

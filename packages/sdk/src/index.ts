@@ -11,6 +11,7 @@ export * from "./resources/types";
 export { resourceMonitor } from "./resources/monitor";
 export * from "./trainer";
 export * from "./viewer";
+export type { DepthOptions, DepthSettings } from "./depth";
 export { MaskUnsupportedError, type MaskTargets } from "./masks";
 export { reconstructFromLenses, reconstructFromPanoramas, reconstructFromPhotoFiles, type SfmOptions } from "./sfm";
 export { mapOfSaved } from "./sfm/saved";

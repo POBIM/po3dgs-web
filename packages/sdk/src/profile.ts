@@ -1,3 +1,4 @@
+import type { DepthSettings } from "./depth";
 import type { AdapterSummary, TrainConfig } from "./types";
 
 /** Storage buffers one training kernel needs. WebGPU only guarantees 8. */
@@ -32,6 +33,8 @@ export interface DeviceProfile {
   pictureBytes: number;
   /** Features per photo for the points added after the cameras are placed; they take memory. */
   denseFeatures: number;
+  /** For the points a network adds on plain surfaces, where they are wanted. */
+  depth: DepthSettings;
   trainConfig: Required<Pick<TrainConfig, "iterations" | "max_splats">>;
 }
 
@@ -44,6 +47,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     videoFrames: 480,
     pictureBytes: 800_000_000,
     denseFeatures: 8192,
+    depth: { long: 504, few: 0, group: 16, pictures: 200, points: 200_000 },
     trainConfig: { iterations: QUALITY_STEPS.fast, max_splats: 400_000 },
   },
   balanced: {
@@ -54,6 +58,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     videoFrames: 600,
     pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
+    depth: { long: 504, few: 0, group: 32, pictures: 400, points: 600_000 },
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 1_500_000 },
   },
   high: {
@@ -65,6 +70,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     // WebAssembly has 4 GB for everything.
     pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
+    depth: { long: 756, few: 60, group: 32, pictures: 600, points: 1_000_000 },
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 6_000_000 },
   },
 };

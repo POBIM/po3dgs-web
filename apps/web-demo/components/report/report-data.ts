@@ -82,6 +82,7 @@ const STEP_LABELS: Record<PipelineStep, string> = {
   refine: "report.step_refine",
   completion: "report.step_completion",
   export: "report.step_export",
+  depth: "report.step_depth",
 };
 
 const MAX_DRAWN_POINTS = 12_000;

@@ -147,7 +147,8 @@ const STRINGS = {
   "welcome.part.loma": ["โมเดล AI ที่หาและจับคู่จุดระหว่างภาพ", "AI models that find and match points between photos"],
   "welcome.part.lightglue": ["โครงสร้างที่ตัวจับคู่ของ LoMa ต่อยอดมา", "The design that LoMa's matcher builds on"],
   "welcome.part.eomt": ["โมเดล AI ที่หาคน รถ สัตว์ และท้องฟ้าในภาพ", "The AI model that finds people, vehicles, animals and sky in photos"],
-  "welcome.part.dinov2": ["โมเดลพื้นฐานที่อยู่ใน LoMa และ EoMT", "The base model inside LoMa and EoMT"],
+  "welcome.part.da3": ["โมเดล AI ที่เติมจุดบนพื้นผิวเรียบ", "The AI model that adds points on plain surfaces"],
+  "welcome.part.dinov2": ["โมเดลพื้นฐานที่อยู่ใน LoMa, EoMT และ Depth Anything 3", "The base model inside LoMa, EoMT and Depth Anything 3"],
   "welcome.part.brush": ["ส่วนเรนเดอร์และเทรน splat ที่เรานำมาดัดแปลง", "Rendering and training code for splats, which we adapted"],
   "welcome.part.burn": ["คำนวณบนการ์ดจอผ่าน WebGPU", "Computing on the graphics card through WebGPU"],
   "welcome.part.onnx": ["รันโมเดล AI ในเบราว์เซอร์", "Runs the AI models in the browser"],
@@ -163,6 +164,11 @@ const STRINGS = {
   "parts.eomt.text": [
     "ผู้พัฒนาเผยแพร่ EoMT ภายใต้ MIT โมเดลนี้เทรนด้วยชุดภาพสาธารณะ COCO ซึ่งภาพแต่ละภาพเป็นลิขสิทธิ์ของผู้ถ่าย ถ้างานของคุณต้องการหลักประกันเรื่องข้อมูลที่ใช้เทรน ควรสอบถามผู้พัฒนาก่อน",
     "Its authors publish EoMT under MIT. It was trained on COCO, a public set of photos that belong to the people who took them. If your work needs a guarantee about the training data, ask the authors first.",
+  ],
+  "parts.da3.title": ["เรื่องที่ควรรู้เกี่ยวกับโมเดล Depth Anything 3", "Worth knowing about the Depth Anything 3 model"],
+  "parts.da3.text": [
+    "แอปนี้ใช้รุ่น Base ซึ่งผู้พัฒนาเผยแพร่ภายใต้ Apache-2.0 ส่วนรุ่นที่ใหญ่กว่าบางรุ่นห้ามใช้เชิงพาณิชย์ จึงไม่ได้นำมาใช้ โมเดลนี้เทรนด้วยชุดข้อมูลวิจัยหลายชุด ถ้างานของคุณต้องการหลักประกันเรื่องข้อมูลที่ใช้เทรน ควรสอบถามผู้พัฒนาก่อน",
+    "This app uses the Base version, which its authors publish under Apache-2.0. Some of the larger versions do not allow commercial use, so they are not used here. The model was trained on many research datasets. If your work needs a guarantee about the training data, ask the authors first.",
   ],
   "parts.summary": [
     "หน้านี้เป็นบทสรุป ให้ถือข้อความในสัญญาอนุญาตแต่ละฉบับเป็นหลัก ไฟล์ด้านล่างรวมข้อความเต็มของทุกส่วน รวมถึงไลบรารีเล็กๆ ที่ไม่ได้อยู่ในตาราง และที่อยู่ของซอร์สโค้ด",
@@ -284,6 +290,11 @@ const STRINGS = {
   "media.fps_lowered_room": [
     "ลดจาก {0} เป็น {1} ภาพต่อวินาที เพราะพื้นที่ว่างในเครื่องพอสำหรับ {3} ภาพ ล้างพื้นที่หรือลดขนาดภาพเทรนเพื่อให้ได้ครบ",
     "Lowered from {0} to {1} a second, because this device has room for {3} photos. Free some storage or train with smaller photos to get all of them.",
+  ],
+  "settings.add_points": ["เติมจุดบนผนังและพื้นผิวเรียบด้วย AI (ทดลอง)", "Add points on walls and plain surfaces with AI (experimental)"],
+  "settings.add_points.hint": [
+    "หลังวางกล้องเสร็จ โมเดล Depth Anything 3 จะดูภาพทั้งหมดแล้วเติมจุด 3 มิติในบริเวณที่จับคู่จุดไม่ได้ เช่น ผนังสีเดียว ตำแหน่งกล้องไม่เปลี่ยน ใช้ได้กับรูป วิดีโอ และกล้อง 360 ครั้งแรกต้องดาวน์โหลดโมเดลประมาณ {0} MB และใช้เวลานานขึ้น",
+    "Once the cameras are placed, the model Depth Anything 3 looks at the photos and adds 3D points where none could be matched, on plain walls for example. The cameras stay where they are. Works with photos, video and 360 degree cameras. The first time downloads about {0} MB, and the job takes longer.",
   ],
   "settings.reset_profile": ["คืนค่าเริ่มต้นของโปรไฟล์นี้", "Reset profile defaults"],
   "leave_out.title": ["สิ่งที่ไม่ต้องการในโมเดล", "Leave out of the model"],

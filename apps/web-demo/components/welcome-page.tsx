@@ -34,6 +34,12 @@ const PARTS: ReadonlyArray<{ name: string; url: string; does: I18nKey; license: 
     license: "MIT",
   },
   {
+    name: "Depth Anything 3",
+    url: "https://github.com/ByteDance-Seed/Depth-Anything-3",
+    does: "welcome.part.da3",
+    license: "Apache-2.0",
+  },
+  {
     name: "DINOv2",
     url: "https://github.com/facebookresearch/dinov2",
     does: "welcome.part.dinov2",
@@ -167,6 +173,10 @@ export function WelcomePage() {
         <div className="parts-note">
           <h3>{t("parts.eomt.title")}</h3>
           <p>{t("parts.eomt.text")}</p>
+        </div>
+        <div className="parts-note">
+          <h3>{t("parts.da3.title")}</h3>
+          <p>{t("parts.da3.text")}</p>
         </div>
         <p className="small muted">{t("parts.summary")}</p>
         <div className="action-bar">
