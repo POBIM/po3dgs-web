@@ -164,7 +164,7 @@ export function vote({ view: mine, sheet }: Seen<Sheet>, others: Seen[]): Cloud 
 }
 
 /** A table of small cubes, each known by the numbers of its place. */
-class Cubes {
+export class Cubes {
   private readonly keys: Int32Array;
   readonly values: Int32Array;
   private readonly mask: number;

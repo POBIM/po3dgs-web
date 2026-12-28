@@ -59,9 +59,10 @@ export async function addDepthPoints<Model extends Placed>(model: Model, photos:
   const step = (finished: boolean) => onEvents?.([{ type: "step", step: "depth", done: finished ? 1 : 0, total: finished ? 1 : 0, finished }]);
   step(false);
   try {
-    const { points, colors } = await lookAt({ files: { camerasBin, imagesBin, points3dBin }, photos, modelUrl: new URL(modelUrl, globalThis.location?.href).href, settings }, options);
+    const { points, colors, unmoved } = await lookAt({ files: { camerasBin, imagesBin, points3dBin }, photos, modelUrl: new URL(modelUrl, globalThis.location?.href).href, settings }, options);
     const added = colors.length / 3;
-    const filled = { ...model, points3dBin: withPoints(points3dBin, points, colors), stats: { ...stats, num_points: stats.num_points + added, depth_points: added } };
+    const warnings = unmoved ? [...stats.warnings, `The points added on plain surfaces could not be compared with the photos (${unmoved}).`] : stats.warnings;
+    const filled = { ...model, points3dBin: withPoints(points3dBin, points, colors), stats: { ...stats, num_points: stats.num_points + added, depth_points: added, warnings } };
     if (shown) {
       const { points, colors } = mapOfSaved(filled);
       onEvents?.([{ type: "map", map: { ...shown, points, colors } }]);

@@ -23,6 +23,8 @@ export interface DepthRequest {
 export interface DepthSettings extends Pick<FillOptions, "long" | "group" | "pictures" | "points"> {
   /** With more pictures than this the network looks at small pictures, or it would take too long. */
   few: number;
+  /** Pixels along the longer side of the pictures that show where the points belong exactly; 0 to leave the points where the network has them. */
+  fine: number;
 }
 
 export type DepthResponse =
@@ -108,7 +110,8 @@ const FEWEST = 6;
 async function fill(model: Model, { photos, settings }: DepthRequest, network: Stored<Uint8Array<ArrayBuffer>>): Promise<Filling> {
   const cuts = viewsOf(model.photos[0], 0, settings.long).length;
   const long = model.photos.length * cuts > settings.few ? SMALL : settings.long;
-  const files = new Map(photos.map((photo) => [photo.name, photo]));
+  const files = new Map(photos.map(({ name, file, mask }) => [name, { file, mask }]));
+  const fileOf = ({ name }: { name: string }) => files.get(name)!;
   for (let group = settings.group; ; ) {
     const looker = await Looker.open(network);
     const crew = new Crew(model.photos.length);
@@ -118,13 +121,17 @@ async function fill(model: Model, { photos, settings }: DepthRequest, network: S
         ...settings,
         long,
         group,
-        read: (photo, views) => {
-          const { file, mask } = files.get(photo.name)!;
-          return crew.do("read", { photo, views, file: { file, mask } });
-        },
+        read: (photo, views) => crew.do("read", { photo, views, file: fileOf(photo) }),
         look: looker.look,
         fit: (job) => crew.do("fit", job),
         vote: (me, others) => crew.do("vote", { me, others }),
+        fine: settings.fine
+          ? {
+              long: settings.fine,
+              shades: (photo, views) => crew.do("shades", { photo, views, file: fileOf(photo) }),
+              slide: (me, others, points) => crew.do("slide", { me, others, points }),
+            }
+          : undefined,
         onProgress: (done, total) => post({ type: "progress", done, total }),
       });
     } catch (error) {
