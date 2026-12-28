@@ -4,6 +4,7 @@ import { type Anchors, fitDepth } from "./fit";
 import type { DepthMap } from "./net";
 import { readPictures, type PhotoFile } from "./pictures";
 import type { Photo } from "./model";
+import { type Fine, fineOf, type Shown, slide, type Slid } from "./slide";
 import { type Cloud, type Limits, type Seen, type Sheet, sheetOf, vote } from "./votes";
 import type { View } from "./views";
 
@@ -32,6 +33,9 @@ export interface Tasks {
   read: { ask: { photo: Photo; views: View[]; file: PhotoFile }; answer: Picture[] };
   fit: { ask: FitJob; answer: Sheet };
   vote: { ask: { me: Seen<Sheet>; others: Seen[] }; answer: Cloud };
+  /** The brightness of some views, for `slide`. */
+  shades: { ask: { photo: Photo; views: View[]; file: PhotoFile }; answer: Fine[] };
+  slide: { ask: { me: Shown<Sheet>; others: Shown[]; points: Float32Array }; answer: Slid };
 }
 
 export type Task = { [K in keyof Tasks]: { kind: K; ask: Tasks[K]["ask"] } }[keyof Tasks];
@@ -45,11 +49,17 @@ export async function work(task: Task): Promise<Tasks[keyof Tasks]["answer"]> {
       return fit(task.ask);
     case "vote":
       return vote(task.ask.me, task.ask.others);
+    case "shades": {
+      const { photo, views, file } = task.ask;
+      return (await readPictures(photo, views, file)).map(({ rgba }, i) => fineOf(rgba, views[i].width, views[i].height));
+    }
+    case "slide":
+      return slide(task.ask.me, task.ask.others, task.ask.points);
   }
 }
 
 /** The memory of an answer that can be handed over without a copy. */
 export function memoryOf(answer: Tasks[keyof Tasks]["answer"]): ArrayBuffer[] {
-  const parts = Array.isArray(answer) ? answer.flatMap(({ rgba, keep }) => [rgba, keep]) : Object.values(answer);
+  const parts = Array.isArray(answer) ? answer.flatMap((some) => ("rgba" in some ? [some.rgba, some.keep] : [some.half.data, some.full.data])) : Object.values(answer);
   return parts.flatMap((part) => (ArrayBuffer.isView(part) && part.buffer instanceof ArrayBuffer ? [part.buffer] : []));
 }

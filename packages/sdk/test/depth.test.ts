@@ -11,6 +11,7 @@ const { cutView, sizeFor, viewsOf } = await import("../src/depth/views.ts");
 const { groupViews } = await import("../src/depth/groups.ts");
 const { fitDepth } = await import("../src/depth/fit.ts");
 const { fillModel } = await import("../src/depth/fill.ts");
+const { fineOf, settle, slide } = await import("../src/depth/slide.ts");
 const { addDepthPoints } = await import("../src/depth/index.ts");
 const { memoryOf, work } = await import("../src/depth/tasks.ts");
 const { mapOfSaved } = await import("../src/sfm/saved.ts");
@@ -86,15 +87,18 @@ const onWall = (count: number, reach: number): Vector[] =>
   Array.from({ length: count }, (_, i) => [reach * (((i * 0.618034) % 1) * 2 - 1), reach * 0.7 * (((i * 0.754878) % 1) * 2 - 1), WALL]);
 
 const places: Place[] = [-0.6, -0.2, 0.2, 0.6].map((x) => ({ yaw: -x / 8, center: [x, 0, 0] }));
+/** Farther apart, to measure a depth from. */
+const wide: Place[] = [-1.2, -0.4, 0.4, 1.2].map((x) => ({ yaw: -x / 5, center: [x, 0, 0] }));
 
 /** Fills the model of the wall with a network that is as wrong about distances as a real one: `wrong` changes each picture's. */
 async function fillWall(
   camera: typeof PINHOLE,
   settings: Partial<FillOptions> = {},
   wrong = (depth: number, _view: number, _pixel: number) => depth,
-  keep?: (pixel: number) => number
+  keep?: (pixel: number) => number,
+  from = places
 ) {
-  const model = readModel(files(camera, places, onWall(300, 2)));
+  const model = readModel(files(camera, from, onWall(300, 2)));
   const views = model.photos.flatMap((photo, i) => viewsOf(photo, i, 280));
   const asked: View[] = [];
   let steps: [number, number] = [0, 0];
@@ -228,6 +232,76 @@ test("the round pictures of a 360 degree camera fill the wall too", async () => 
   assert.ok(off.sort((a, b) => a - b)[Math.floor(0.99 * off.length)] < 0.03);
 });
 
+/** What the wall looks like: a pattern up to x = 0 and nothing from there on. */
+const paint = (x: number, y: number) => (x > 0 ? 128 : 128 + 40 * Math.sin(150 * x + 3 * Math.sin(7 * y)) + 40 * Math.sin(130 * y + 2 * Math.sin(9 * x)) + 30 * Math.sin(83 * x - 91 * y));
+
+/** The picture of the wall in a view. */
+function wallPicture(view: View): Uint8Array {
+  const { width, fx, fy, cx, cy, rotation: r, center } = view;
+  const out = new Uint8Array(4 * width * view.height);
+  wallDepth(view).forEach((d, i) => {
+    const [a, b] = [(((i % width) + 0.5 - cx) / fx) * d, ((Math.floor(i / width) + 0.5 - cy) / fy) * d];
+    out.fill(paint(center[0] + r[0] * a + r[3] * b + r[6] * d, center[1] + r[1] * a + r[4] * b + r[7] * d), 4 * i, 4 * i + 4);
+  });
+  return out;
+}
+
+test("points slide to where the photos agree, and take those beside them along", () => {
+  const model = readModel(files(PINHOLE, wide, onWall(30, 2)));
+  // The network has the wall 1 % too far away in all photos.
+  const shown = model.photos.map((photo, i) => {
+    const [view] = viewsOf(photo, i, 280);
+    const [large] = viewsOf(photo, i, 1120);
+    const unit = 65535;
+    const inverse = Uint16Array.from(wallDepth(view), (d) => unit / (1.01 * d));
+    return { view, sheet: { inverse, unit, colors: new Uint8Array(0) }, fine: fineOf(wallPicture(large), large.width, large.height) };
+  });
+  const [, me] = shown;
+  const [ox, , oz] = me.view.center;
+  // On the rays of points of the wall: with the pattern, just beside it, and far from it.
+  const on = (x: number, y: number): Vector => [ox + 1.01 * (x - ox), 1.01 * y, oz + 1.01 * (WALL - oz)];
+  const [marked, beside, away] = [[-1, -0.1], [0.1, 0.3], [1.3, 1.6]].map(([from, to]) => Array.from({ length: 200 }, (_, i) => on(from + ((i * 0.618034) % 1) * (to - from), ((i * 0.754878) % 1) - 0.5)));
+  const points = Float32Array.from([marked, beside, away].flat(2));
+  const slid = slide(me, shown.filter((other) => other !== me), points);
+  const placed = Array.from(slid.shifts.subarray(0, 200)).filter((shift) => shift);
+  assert.ok(placed.length > 100, String(placed.length));
+  assert.ok(placed.every((shift) => Math.abs(shift + 0.01) < 0.002), String(placed));
+  assert.ok(slid.shifts.subarray(200).every((shift) => shift === 0), "nothing to go by");
+  for (let i = 0; i < 600; i++) assert.ok(Math.abs(slid.normals[3 * i + 2]) > 0.995, "the wall faces the photos");
+
+  const before = points.slice();
+  const moved = settle(points, points.map((value, i) => value - me.view.center[i % 3]), slid);
+  const off = (from: number) => Array.from({ length: 200 }, (_, i) => Math.abs(points[3 * (from + i) + 2] - WALL)).sort((a, b) => a - b);
+  assert.ok(off(0)[190] < 0.008 && off(200)[190] < 0.008, `${off(0)[190]} ${off(200)[190]}`);
+  assert.deepEqual(points.subarray(1200), before.subarray(1200), "too far from any that is known");
+  assert.equal(moved, 400);
+});
+
+test("the photos put right what the network has wrong", async () => {
+  const ripple = (depth: number, _view: number, pixel: number) => depth * (1 + 0.008 * Math.sin((pixel % 280) / 14));
+  const rough = await fillWall(PINHOLE, {}, ripple, undefined, wide);
+  const fine: FillOptions["fine"] = {
+    long: 1120,
+    shades: async (_photo, views) => views.map((view) => fineOf(wallPicture(view), view.width, view.height)),
+    slide: (me, others, points) => work({ kind: "slide", ask: { me, others, points } }) as Promise<Tasks["slide"]["answer"]>,
+  };
+  const good = await fillWall(PINHOLE, { fine }, ripple, undefined, wide);
+  assert.deepEqual([rough.steps, good.steps, rough.moved], [[8, 8], [16, 16], 0]);
+  assert.equal(good.points.length, rough.points.length);
+  assert.ok(good.moved > good.points.length / 3 / 4, String(good.moved));
+  // Where the wall has its pattern and all photos see it.
+  const [now, then] = [good, rough].map(({ points, off }) => {
+    const some = off.filter((_, i) => points[3 * i] > -1.2 && points[3 * i] < -0.1).sort((a, b) => a - b);
+    return some[some.length >> 1];
+  });
+  assert.ok(now < then / 2, `${now}, before ${then}`);
+
+  // When that goes wrong the points stay as they were, unless the job was stopped.
+  const failing = { ...fine, shades: () => Promise.reject(new Error("no memory")) };
+  const bad = await fillWall(PINHOLE, { fine: failing }, ripple, undefined, wide);
+  assert.deepEqual([bad.points, bad.moved, bad.unmoved], [rough.points, 0, "no memory"]);
+});
+
 test("threads that finish in any order give the same points as one", async () => {
   const one = await fillWall(FISHEYE, { group: 6 }, (depth, view) => (0.5 + 0.02 * view) * depth);
   assert.ok(one.asked >= 16, String(one.asked));
@@ -247,6 +321,9 @@ test("the answers of a thread are handed over, but not memory that others look a
   assert.deepEqual(memoryOf({ inverse: new Uint16Array(new SharedArrayBuffer(8)), unit, colors }), [colors.buffer]);
   const rgba = new Uint8Array(4);
   assert.deepEqual(memoryOf([{ rgba, keep: null }]), [rgba.buffer]);
+  const { half, full } = fineOf(new Uint8Array(16).fill(90), 2, 2);
+  assert.deepEqual([full.data, half.data], [new Uint8Array(4).fill(90), Uint8Array.of(90)]);
+  assert.deepEqual(memoryOf([{ half, full }]), [half.data.buffer, full.data.buffer]);
 });
 
 test("what only one photo sees, or is masked, becomes no point", async () => {
@@ -295,7 +372,7 @@ test("the points join the model and the map; when it fails, the model stays and 
   const good = await run([
     { type: "loading", done: 1, total: 2 },
     { type: "progress", done: 1, total: 2 },
-    { type: "result", filling: { points: Float32Array.of(1, 2, 3), colors: Uint8Array.of(4, 5, 6), views: 1, fitted: 1 } },
+    { type: "result", filling: { points: Float32Array.of(1, 2, 3), colors: Uint8Array.of(4, 5, 6), views: 1, fitted: 1, moved: 1 } },
   ]);
   assert.equal(good.model.stats.num_points, 6);
   assert.equal(good.model.stats.depth_points, 1);
@@ -304,6 +381,10 @@ test("the points join the model and the map; when it fails, the model stays and 
   const { map } = good.events[3];
   assert.deepEqual([map!.points.length, map!.up], [18, [0, -1, 0]]);
   assert.equal(good.events[4].finished, true);
+
+  const unmoved = await run([{ type: "result", filling: { points: Float32Array.of(1, 2, 3), colors: Uint8Array.of(4, 5, 6), views: 1, fitted: 1, moved: 0, unmoved: "no memory" } }]);
+  assert.equal(unmoved.model.stats.depth_points, 1);
+  assert.match(unmoved.model.stats.warnings.join(), /no memory/);
 
   const bad = await run([{ type: "error", message: "This browser has no WebGPU." }]);
   assert.equal(bad.model.points3dBin, given.points3dBin);

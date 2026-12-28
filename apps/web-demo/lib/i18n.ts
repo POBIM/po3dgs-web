@@ -275,8 +275,8 @@ const STRINGS = {
   "settings.video_frames": ["จำนวนภาพสูงสุดจากวิดีโอ", "Most photos from a video"],
   "settings.small_first": ["เริ่มเทรนจากภาพเล็กก่อน (เร็วขึ้น)", "Start training with small photos (faster)"],
   "settings.small_first.hint": [
-    "ครึ่งแรกของการเทรนใช้ภาพที่ย่อเหลือครึ่งหนึ่ง แล้วครึ่งหลังใช้ภาพขนาดเต็ม ยิ่งภาพใหญ่ยิ่งประหยัดเวลา",
-    "The first half of the training uses the photos at half their size, the second half at full size. The larger the photos, the more time it saves.",
+    "ครึ่งแรกของการเทรนใช้ภาพที่ย่อเหลือครึ่งหนึ่ง แล้วครึ่งหลังใช้ภาพขนาดเต็ม ถ้าภาพเล็กไม่ช่วยให้โมเดลละเอียดขึ้นแล้ว จะเปลี่ยนไปใช้ภาพเต็มก่อนกำหนด ยิ่งภาพใหญ่ยิ่งประหยัดเวลา",
+    "The first half of the training uses the photos at half their size, the second half at full size; sooner, when the small ones add no more detail. The larger the photos, the more time it saves.",
   ],
   "settings.pick_sharp": ["คัดภาพที่คมที่สุดจากวิดีโอ", "Pick the sharpest video frames"],
   "settings.pick_sharp.hint": [

@@ -47,7 +47,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     videoFrames: 480,
     pictureBytes: 800_000_000,
     denseFeatures: 8192,
-    depth: { long: 504, few: 0, group: 16, pictures: 200, points: 200_000 },
+    depth: { long: 504, few: 0, group: 16, pictures: 200, points: 200_000, fine: 1024 },
     trainConfig: { iterations: QUALITY_STEPS.fast, max_splats: 400_000 },
   },
   balanced: {
@@ -58,7 +58,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     videoFrames: 600,
     pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
-    depth: { long: 504, few: 0, group: 32, pictures: 400, points: 600_000 },
+    depth: { long: 504, few: 0, group: 32, pictures: 400, points: 600_000, fine: 1600 },
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 1_500_000 },
   },
   high: {
@@ -70,7 +70,7 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
     // WebAssembly has 4 GB for everything.
     pictureBytes: 2_000_000_000,
     denseFeatures: 16384,
-    depth: { long: 756, few: 60, group: 32, pictures: 600, points: 1_000_000 },
+    depth: { long: 756, few: 60, group: 32, pictures: 600, points: 1_000_000, fine: 1600 },
     trainConfig: { iterations: QUALITY_STEPS.balanced, max_splats: 6_000_000 },
   },
 };
