@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from POMap src/pinhole_ba.rs (f4d9086); see NOTICE.
 //! Joint shared-focal, pose and point LM in source-image pixels.
-//! Principal point and aspect ratio stay fixed. No ERP/Cube6 state enters here.
+//! The aspect ratio stays fixed, and so does the principal point but in [`refine`], which has all
+//! photos and moves it if they are clear about it. No ERP/Cube6 state enters here.
 use super::*;
 use crate::scene::{Scene, Sensor};
 
@@ -13,6 +14,7 @@ fn intrinsics(s: &Sensor) -> [f64; 4] {
     }
 }
 
+type Matrix2x4 = nalgebra::SMatrix<f64, 2, 4>;
 type Matrix2x6 = nalgebra::SMatrix<f64, 2, 6>;
 
 pub fn jacobians_pixel(
@@ -176,6 +178,68 @@ fn pixel_cost(r: f64) -> f64 {
 /// the scale by 2 to 3 %, and units differ by a little.
 const KNOWN_FOCAL: f64 = 0.05;
 const KNOWN_K1: f64 = 0.02;
+
+/// How far the centre of a lens usually is from where it is said to be, as a share of the photo's
+/// long side: from the middle of the photo, or from where the maker measured it. And the farthest.
+const CENTRE_SIGMA: f64 = 0.01;
+const KNOWN_CENTRE_SIGMA: f64 = 0.003;
+const CENTRE_SIGMAS: f64 = 3.;
+/// Fewer photos than this do not tell the centre of their lens from their own turns.
+const CENTRE_PHOTOS: usize = 8;
+/// By how much a moved centre has to explain the photos better, in variances of an observation.
+/// By chance it does so by 2 for each lens.
+const CENTRE_GAIN: f64 = 50.;
+
+/// Whether an adjustment may move the centres of the lenses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Centre {
+    Fixed,
+    Free,
+}
+
+/// Holds the centre of a lens where it is said to be, as far as the photos do not know better.
+struct CentrePrior {
+    sensor: u32,
+    /// Of its two values in the system: how far the centre moves, in focal lengths.
+    slot: usize,
+    expected: [f64; 2],
+    sigma: f64,
+}
+
+impl CentrePrior {
+    fn new(s: &Sensor, slot: usize) -> Self {
+        let [_, _, cx, cy] = intrinsics(s);
+        let expected = if s.known.is_some() { [cx, cy] } else { [f64::from(s.width) / 2., f64::from(s.height) / 2.] };
+        let share = if s.known.is_some() { KNOWN_CENTRE_SIGMA } else { CENTRE_SIGMA };
+        Self { sensor: s.id, slot, expected, sigma: share * f64::from(s.width.max(s.height)) }
+    }
+
+    fn cost(&self, scene: &Scene) -> f64 {
+        let Ok(s) = scene.sensor(self.sensor) else { return f64::INFINITY };
+        let [_, _, cx, cy] = intrinsics(s);
+        0.5 * ((cx - self.expected[0]).powi(2) + (cy - self.expected[1]).powi(2)) / self.sigma.powi(2)
+    }
+
+    fn add_to_normal(&self, scene: &Scene, a: &mut DMatrix<f64>, rhs: &mut DVector<f64>) -> Result<()> {
+        let [fx, fy, cx, cy] = intrinsics(scene.sensor(self.sensor)?);
+        for (i, (f, off)) in [(fx, cx - self.expected[0]), (fy, cy - self.expected[1])].into_iter().enumerate() {
+            let j = f / self.sigma;
+            a[(self.slot + i, self.slot + i)] += j * j;
+            rhs[self.slot + i] -= j * off / self.sigma;
+        }
+        Ok(())
+    }
+
+    fn moved(&self, s: &mut Sensor, step: &DVector<f64>) {
+        let [fx, fy, ..] = intrinsics(s);
+        let first = if s.model == "SIMPLE_RADIAL" || s.model == "SIMPLE_PINHOLE" { 1 } else { 2 };
+        for (i, f) in [fx, fy].into_iter().enumerate() {
+            let reach = CENTRE_SIGMAS * self.sigma;
+            let c = &mut s.params[first + i];
+            *c = (*c + f * step[self.slot + i]).clamp(self.expected[i] - reach, self.expected[i] + reach);
+        }
+    }
+}
 
 const RIG_HUBER: f64 = 12.0;
 const RIG_ROT_SIGMA_DEG: f64 = 0.25;
@@ -446,6 +510,8 @@ pub fn refine(model: &mut Model, scene: &mut Scene) -> Result<serde_json::Value>
     eprintln!("{}", serde_json::json!({"stage":"calibration_refine","state":"started","cameras":model.poses.len(),"points":initial_points}));
     let iterations = optimize(model, scene, 120)?;
     eprintln!("{}", serde_json::json!({"stage":"calibration_refine","state":"refined","iterations":iterations.len(),"seconds":started.elapsed().as_secs_f64()}));
+    let (centre, centring) = find_centres(model, scene)?;
+    eprintln!("{}", serde_json::json!({"stage":"calibration_refine","state":"centred","detail":centring,"seconds":started.elapsed().as_secs_f64()}));
     crate::memory::log("after_calibration_refine");
     let unfiltered = quality(model, scene);
     let mut candidate = model.clone();
@@ -478,7 +544,7 @@ pub fn refine(model: &mut Model, scene: &mut Scene) -> Result<serde_json::Value>
     let mut polish = Vec::new();
     if filter_accepted {
         let mut calibration = scene.clone();
-        polish = optimize(&mut candidate, &mut calibration, 30)?;
+        polish = optimize_selected(&mut candidate, &mut calibration, 30, None, centre)?;
         *model = candidate;
         *scene = calibration;
     }
@@ -490,8 +556,30 @@ pub fn refine(model: &mut Model, scene: &mut Scene) -> Result<serde_json::Value>
         "initial_points":initial_points,"retained_points":model.points.len(),
         "filter_accepted":filter_accepted,"candidate_retained_observations":retained_observations,
         "candidate_retained_support":retained_support,"initial_support":initial_support,
-        "iterations":iterations,"polish":polish,"distortion":"shared SIMPLE_RADIAL k or OPENCV_FISHEYE k1 where configured"}),
+        "iterations":iterations,"centre":centring,"polish":polish,"distortion":"shared SIMPLE_RADIAL k or OPENCV_FISHEYE k1 where configured"}),
     )
+}
+
+/// Adjusts everything once more with the centres of the lenses free. A lens rarely looks through the
+/// very middle of its sensor, and what that is off turns every camera a little. The result is kept
+/// if the photos fit it clearly better; else nothing changes. `model` has to be adjusted already.
+fn find_centres(model: &mut Model, scene: &mut Scene) -> Result<(Centre, serde_json::Value)> {
+    if model.poses.len() < CENTRE_PHOTOS {
+        return Ok((Centre::Fixed, serde_json::json!({"accepted":false,"reason":"too few photos"})));
+    }
+    let (mut moved, mut lenses) = (model.clone(), scene.clone());
+    let iterations = optimize_selected(&mut moved, &mut lenses, 60, None, Centre::Free)?.len();
+    let (before, after) = (objective(model, scene), objective(&moved, &lenses));
+    // An observation that fits by chance costs its variance.
+    let observations: usize = model.points.iter().map(|p| p.observations.len()).sum();
+    let gain = 2. * (before - after) / (before / observations.max(1) as f64).max(1e-12);
+    let accepted = after.is_finite() && gain >= CENTRE_GAIN * scene.sensors.len() as f64;
+    let centres: Vec<[f64; 2]> = lenses.sensors.iter().map(|s| { let [_, _, cx, cy] = intrinsics(s); [cx, cy] }).collect();
+    if accepted {
+        (*model, *scene) = (moved, lenses);
+    }
+    let centre = if accepted { Centre::Free } else { Centre::Fixed };
+    Ok((centre, serde_json::json!({"accepted":accepted,"gain":gain,"iterations":iterations,"centres":centres})))
 }
 
 /// Refine neighboring poses and their points in pixels, retaining all boundary observations.
@@ -505,7 +593,7 @@ pub fn local(model: &mut Model, scene: &Scene, active: &BTreeSet<u32>, iteration
     let nothing = || crate::model::Point { id: 0, xyz: Vector3::zeros(), rgb: [0; 3], observations: Vec::new() };
     let points = indices.iter().map(|&i| std::mem::replace(&mut model.points[i], nothing())).collect();
     let mut window = Model { poses: model.poses.clone(), points, first: model.first, second: model.second };
-    let history = optimize_selected(&mut window, &mut scene.clone(), iterations, Some(active));
+    let history = optimize_selected(&mut window, &mut scene.clone(), iterations, Some(active), Centre::Fixed);
     for (i, point) in indices.into_iter().zip(window.points) { model.points[i] = point; }
     model.poses = window.poses;
     history
@@ -517,9 +605,10 @@ struct Linearized {
     /// Camera block (offset, columns) and its first `columns` columns.
     camera: Option<(usize, usize)>,
     jc: Matrix2x6,
-    /// Shared calibration block (offset, columns) and its first `columns` columns.
+    /// Shared calibration block (offset, columns) and its first `columns` columns: the focal length,
+    /// the distortion if the lens has one, then both directions of the centre if it is free.
     focal: Option<(usize, usize)>,
-    jf: nalgebra::Matrix2<f64>,
+    jf: Matrix2x4,
     /// Shared 6-DOF sensor rig extrinsics block (offset) for non-reference rig sensors.
     rig: Option<usize>,
     jr: Matrix2x6,
@@ -604,13 +693,18 @@ fn assemble(
                 add_cross(offset, n, j.transpose() * jp);
             }
             if let Some(&(offset, n)) = focal_layout.get(&o.sensor) {
-                debug_assert_eq!(n, columns);
-                let mut j = jf * weight;
-                if n == 1 { j.column_mut(1).fill(0.); }
+                debug_assert!(n == columns || n == columns + 2);
+                let mut j = Matrix2x4::zeros();
+                j.columns_mut(0, columns).copy_from(&(jf * weight).columns(0, columns));
+                if n > columns {
+                    let [fx, fy, ..] = intrinsics(scene.sensor(o.sensor)?);
+                    j[(0, columns)] = fx * weight;
+                    j[(1, columns + 1)] = fy * weight;
+                }
                 slot.focal = Some((offset, n));
                 slot.jf = j;
                 let mut v = nalgebra::SMatrix::<f64, 6, 3>::zeros();
-                v.fixed_view_mut::<2, 3>(0, 0).copy_from(&(j.transpose() * jp));
+                v.fixed_view_mut::<4, 3>(0, 0).copy_from(&(j.transpose() * jp));
                 add_cross(offset, n, v);
             }
             if let Some(&offset) = rig_layout.get(&o.sensor) {
@@ -743,10 +837,10 @@ fn assemble(
 }
 
 pub fn optimize(model: &mut Model, scene: &mut Scene, iterations: usize) -> Result<Vec<Iteration>> {
-    optimize_selected(model, scene, iterations, None)
+    optimize_selected(model, scene, iterations, None, Centre::Fixed)
 }
 
-fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, active: Option<&BTreeSet<u32>>) -> Result<Vec<Iteration>> {
+fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, active: Option<&BTreeSet<u32>>, centre: Centre) -> Result<Vec<Iteration>> {
     if !scene.uses_pixel_ba() {
         return Ok(vec![]);
     }
@@ -768,6 +862,7 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
         dimension += n;
     }
     let mut focal_layout = BTreeMap::new();
+    let mut centre_priors = Vec::new();
     let mut rig_layout = BTreeMap::new();
     let ref_sensor = scene.sensors.first().map(|s| s.id);
     let seen_by_three = |sensor: u32| {
@@ -778,7 +873,11 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
     };
     for s in &scene.sensors {
         if active.is_none() && seen_by_three(s.id) {
-            let n = if s.model == "SIMPLE_RADIAL" || s.model == "OPENCV_FISHEYE" { 2 } else { 1 };
+            let mut n = if s.model == "SIMPLE_RADIAL" || s.model == "OPENCV_FISHEYE" { 2 } else { 1 };
+            if centre == Centre::Free {
+                centre_priors.push(CentrePrior::new(s, dimension + n));
+                n += 2;
+            }
             focal_layout.insert(s.id, (dimension, n));
             dimension += n;
             if scene.is_rig() && Some(s.id) != ref_sensor {
@@ -789,6 +888,7 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
     }
     let mut rig_prior = RigPrior::build(model, scene, &layout, active.is_none(), &mut dimension);
     let mut current = objective(model, scene)
+        + centre_priors.iter().map(|c| c.cost(scene)).sum::<f64>()
         + rig_prior
             .as_ref()
             .map_or(0.0, |rp| rp.cost(model, &rp.back_from_front, rp.baseline_in_front));
@@ -813,6 +913,9 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
         assemble(model, scene, &layout, &focal_layout, &rig_layout, basis, lambda, &mut a, &mut rhs, &mut work)?;
         if let Some(rp) = &rig_prior {
             rp.add_to_normal(model, &layout, basis, &mut a, &mut rhs);
+        }
+        for c in &centre_priors {
+            c.add_to_normal(scene, &mut a, &mut rhs)?;
         }
         for i in 0..dimension {
             a[(i, i)] += lambda * a[(i, i)].max(1e-8);
@@ -844,13 +947,16 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
             }
         }
         for s in &mut scene.sensors {
-            if let Some(&(offset, n)) = focal_layout.get(&s.id) {
+            if let Some(&(offset, _)) = focal_layout.get(&s.id) {
+                if let Some(c) = centre_priors.iter().find(|c| c.sensor == s.id) {
+                    c.moved(s, &step);
+                }
                 let scale = step[offset].exp();
                 s.params[0] *= scale;
                 if s.model == "PINHOLE" || s.model == "OPENCV_FISHEYE" {
                     s.params[1] *= scale;
                 }
-                if n == 2 {
+                if s.model == "SIMPLE_RADIAL" || s.model == "OPENCV_FISHEYE" {
                     // SIMPLE_RADIAL k sits after f,cx,cy; fisheye k1 after fx,fy,cx,cy.
                     s.params[if s.model == "OPENCV_FISHEYE" { 4 } else { 3 }] += step[offset + 1];
                 }
@@ -905,6 +1011,7 @@ fn optimize_selected(model: &mut Model, scene: &mut Scene, iterations: usize, ac
         move_points(model, &work.blocks, &step);
         let trial = if valid {
             objective(model, scene)
+                + centre_priors.iter().map(|c| c.cost(scene)).sum::<f64>()
                 + rig_prior
                     .as_ref()
                     .zip(trial_rig.as_ref())
