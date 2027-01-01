@@ -28,10 +28,14 @@ function cameras(photo = 50_000): SfmReconstruction {
     maskNames: ["a.jpg"], maskBlobs: [bytes(700, 9)],
   };
 }
-const sameCameras = (a: SfmReconstruction | null, b: SfmReconstruction) =>
-  !!a && same(a.camerasBin, b.camerasBin) && same(a.imagesBin, b.imagesBin) && same(a.points3dBin, b.points3dBin)
-  && a.imageBlobs.length === b.imageBlobs.length && a.imageBlobs.every((blob, i) => same(blob, b.imageBlobs[i]))
-  && same(a.maskBlobs![0], b.maskBlobs![0]) && JSON.stringify([a.stats, a.imageNames]) === JSON.stringify([b.stats, b.imageNames]);
+const bytesOf = async (file: Blob | Uint8Array) => (file instanceof Blob ? new Uint8Array(await file.arrayBuffer()) : file);
+const sameCameras = async (saved: SfmReconstruction | null, b: SfmReconstruction) => {
+  const read = (files: SfmReconstruction["imageBlobs"] = []) => Promise.all(files.map(bytesOf));
+  const a = saved && { ...saved, imageBlobs: await read(saved.imageBlobs), maskBlobs: await read(saved.maskBlobs) };
+  return !!a && same(a.camerasBin, b.camerasBin) && same(a.imagesBin, b.imagesBin) && same(a.points3dBin, b.points3dBin)
+  && a.imageBlobs.length === b.imageBlobs.length && a.imageBlobs.every((blob, i) => same(blob, b.imageBlobs[i] as Uint8Array))
+  && same(a.maskBlobs[0], b.maskBlobs![0] as Uint8Array) && JSON.stringify([a.stats, a.imageNames]) === JSON.stringify([b.stats, b.imageNames]);
+};
 
 /** Every file in the browser's storage for this page, with its size. */
 async function files(): Promise<Record<string, number>> {
@@ -135,7 +139,7 @@ const actions = {
     await saveSfmSessionToOpfs(cameras(), "lobby.mp4");
     const store = createProjectStore();
     const list = await store.list();
-    const ok = list.length === 1 && sameCameras(await store.openSfm(list[0].id), cameras());
+    const ok = list.length === 1 && (await sameCameras(await store.openSfm(list[0].id), cameras()));
     const result = { ok, name: list[0]?.name, source: list[0]?.source, left: await getOpfsSessionMeta() };
     await store.remove(list[0].id);
     return { ...result, files: await files() };
@@ -160,7 +164,7 @@ const actions = {
     const list = await createProjectStore().list();
     const image = await store.thumbnail(id);
     return {
-      cameras: sameCameras(await store.openSfm(id), sfm), model: !!model && same(model, ply),
+      cameras: await sameCameras(await store.openSfm(id), sfm), model: !!model && same(await bytesOf(model), ply),
       thumbnail: image?.type === "image/jpeg" && image.size === thumbnail.size, report: (await store.openReport(id))?.trainMs,
       list: list.map(({ name, state, splats, bytes }) => ({ name, state, splats, bytes })),
       usage: await store.usage(), files: await files(),
@@ -182,7 +186,7 @@ const actions = {
     await store.create({ name: "x", source: "photos" }, cameras(10_000_000)).catch(note);
     navigator.storage.estimate = estimate;
     const list = await createProjectStore().list();
-    return { errors, untouched: list.length === 1 && list[0].bytes === before, model: (await store.openModel(id))?.length, files: await files() };
+    return { errors, untouched: list.length === 1 && list[0].bytes === before, model: (await store.openModel(id))?.size, files: await files() };
   },
 
   /** Saves until the browser is killed. */
@@ -206,8 +210,8 @@ const actions = {
       const sfm = cameras(name.startsWith("extra") ? 3_000_000 : 50_000);
       const model = await store.openModel(id);
       whole.push({
-        name, cameras: sameCameras(await store.openSfm(id), sfm), saves: splats === null || splats === FIRST_MODEL ? 0 : splats - NEXT_MODEL + 1,
-        model: splats === null ? model === null : !!model && same(model, bytes(splats, splats === FIRST_MODEL ? 3 : 7)),
+        name, cameras: await sameCameras(await store.openSfm(id), sfm), saves: splats === null || splats === FIRST_MODEL ? 0 : splats - NEXT_MODEL + 1,
+        model: splats === null ? model === null : !!model && same(await bytesOf(model), bytes(splats, splats === FIRST_MODEL ? 3 : 7)),
       });
     }
     return { projects: list.length, whole, before, after: await files() };
