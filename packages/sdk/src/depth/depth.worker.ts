@@ -2,7 +2,8 @@
 import "../resources/probe";
 import { LomaGpu } from "../loma/gpu";
 import { loadFiles, type ModelFile, type Stored } from "../loma/models";
-import { Room, uploadWeights } from "../loma/net";
+import { Room, type Weights } from "../loma/net";
+import { uploadPart } from "../loma/upload";
 import { workerName } from "../resources/names";
 import { photoWorkers, WorkerPool } from "../resources/pool";
 import { fillModel, type FillOptions, type Filling } from "./fill";
@@ -71,12 +72,13 @@ class Looker {
 
   private constructor(
     private readonly gpu: LomaGpu,
-    private readonly weights: ReturnType<typeof uploadWeights>
+    private readonly weights: Weights
   ) {}
 
   static async open(network: Stored<Uint8Array<ArrayBuffer>>): Promise<Looker> {
     const gpu = await LomaGpu.open();
-    return new Looker(gpu, await gpu.run("load the depth network", async () => uploadWeights(gpu.device, network)));
+    const parts = await gpu.run("load the depth network", () => Promise.all(network.parts.map((data) => uploadPart(gpu.device, data))));
+    return new Looker(gpu, { index: network.index, parts, woven: new Map() });
   }
 
   /** The most photos, of those wanted, that fit into a buffer of this graphics card together. */

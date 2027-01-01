@@ -197,6 +197,9 @@ export interface SfmStats {
   warnings: string[];
 }
 
+/** An image file; a blob is only a reference, whose bytes the browser need not hold in the page. */
+export type ImageFile = Blob | Uint8Array;
+
 export interface SfmReconstruction {
   camerasBin: Uint8Array;
   imagesBin: Uint8Array;
@@ -204,8 +207,8 @@ export interface SfmReconstruction {
   stats: SfmStats;
   cameras: CameraPoseExport[];
   imageNames: string[];
-  imageBlobs: Uint8Array[];
+  imageBlobs: ImageFile[];
   /** Masks of the photos that have a rim without a picture, by photo name. */
   maskNames?: string[];
-  maskBlobs?: Uint8Array[];
+  maskBlobs?: ImageFile[];
 }

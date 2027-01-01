@@ -1,10 +1,10 @@
-import { DEVICE_PROFILES, gpuKind, viewCount, type DeviceProfileId, type MaskTargets, type ViewSettings } from "@po3dgs/web-sdk";
+import { DEVICE_PROFILES, HANDHELD, gpuKind, viewCount, type DeviceProfileId, type MaskTargets, type ViewSettings } from "@po3dgs/web-sdk";
 import type { I18nKey, Lang } from "../lib/i18n";
 import { studio, type SettingsForm } from "../lib/session";
 import type { ThemeChoice } from "../lib/theme";
 import { useStudio, useT } from "../lib/use-studio";
 
-const PROFILES: DeviceProfileId[] = ["lite", "balanced", "high"];
+const PROFILES: DeviceProfileId[] = HANDHELD ? ["mobile", "lite", "balanced"] : ["lite", "balanced", "high"];
 
 const FIELDS: Array<{ key: keyof SettingsForm; label: I18nKey; min: number; max: number; step: number }> = [
   { key: "iterations", label: "settings.total_steps", min: 50, max: 200_000, step: 50 },

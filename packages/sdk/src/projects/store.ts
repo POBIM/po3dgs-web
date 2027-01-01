@@ -198,13 +198,12 @@ class OpfsProjectStore implements ProjectStore {
     return this.read(id, "cameras", async (file, _, open) => {
       const { stats, cameras, imageNames, maskNames, sizes } = JSON.parse(await (await open("index")).text()) as CameraIndex;
       let at = 0;
-      // Every part gets memory of its own, as callers hand single photos over to workers.
-      const parts = await Promise.all(sizes.map(async (size) => {
-        const from = at;
-        at += size;
-        return new Uint8Array(await file.slice(from, from + size).arrayBuffer());
-      }));
-      const [camerasBin, imagesBin, points3dBin, ...blobs] = parts;
+      const parts = sizes.map((size) => file.slice(at, (at += size)));
+      const [camerasBin, imagesBin, points3dBin] = await Promise.all(
+        parts.slice(0, 3).map(async (part) => new Uint8Array(await part.arrayBuffer()))
+      );
+      // The photos stay in the file until they are used. It is never written again, only deleted with the project.
+      const blobs = parts.slice(3);
       return {
         camerasBin, imagesBin, points3dBin, stats, cameras, imageNames, maskNames,
         imageBlobs: blobs.slice(0, imageNames.length),

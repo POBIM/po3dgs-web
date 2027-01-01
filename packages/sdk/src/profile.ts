@@ -1,4 +1,5 @@
 import type { DepthSettings } from "./depth";
+import { HANDHELD } from "./resources/device";
 import type { AdapterSummary, TrainConfig } from "./types";
 
 /** Storage buffers one training kernel needs. WebGPU only guarantees 8. */
@@ -16,7 +17,7 @@ export const QUALITY_STEPS: Record<QualityId, number> = {
 /** Photos taken per second of video, as in the desktop app. */
 export const VIDEO_FPS = 3;
 
-export type DeviceProfileId = "lite" | "balanced" | "high";
+export type DeviceProfileId = "mobile" | "lite" | "balanced" | "high";
 
 /** How much a device can hold. How long to train is the quality preset's job. */
 export interface DeviceProfile {
@@ -39,10 +40,22 @@ export interface DeviceProfile {
 }
 
 export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
+  // A phone's browser ends a page that takes much memory, whatever the device has.
+  mobile: {
+    id: "mobile",
+    label: "Mobile",
+    description: "Phones and tablets",
+    trainMaxDim: 800,
+    videoFrames: 360,
+    pictureBytes: 250_000_000,
+    denseFeatures: 4096,
+    depth: { long: 504, few: 0, group: 8, pictures: 100, points: 100_000 },
+    trainConfig: { iterations: 7_000, max_splats: 250_000 },
+  },
   lite: {
     id: "lite",
     label: "Lite",
-    description: "Integrated and mobile GPUs",
+    description: "Integrated GPUs",
     trainMaxDim: 960,
     videoFrames: 480,
     pictureBytes: 800_000_000,
@@ -80,7 +93,8 @@ export const DEVICE_PROFILES: Record<DeviceProfileId, DeviceProfile> = {
  * Browsers do not say how much GPU memory there is, so "high" is never chosen for the user
  * unless the browser names a discrete GPU.
  */
-export function recommendDeviceProfile(adapter: AdapterSummary): DeviceProfile {
+export function recommendDeviceProfile(adapter: AdapterSummary, handheld = HANDHELD): DeviceProfile {
+  if (handheld) return DEVICE_PROFILES.mobile;
   const storageMiB = adapter.max_storage_buffer_binding_size / (1024 * 1024);
   if (adapter.device_type.toLowerCase().includes("discrete") && storageMiB >= 2047) {
     return DEVICE_PROFILES.high;

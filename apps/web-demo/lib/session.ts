@@ -20,6 +20,7 @@ import {
   recognizePhotos,
   recognizeVideo,
   recommendDeviceProfile,
+  resourceMonitor,
   runSmokeTest,
   viewSplats,
   type AdapterSummary,
@@ -37,6 +38,7 @@ import {
   type StepStats,
   type ViewSettings,
 } from "@po3dgs/web-sdk";
+import { endedAt, noteJob } from "./handheld";
 import { jobLog } from "./job-log";
 import { translate, type I18nKey, type Lang } from "./i18n";
 import { restAfterCopy } from "./live-pace";
@@ -191,7 +193,7 @@ const colmapOf = ({ camerasBin, imagesBin, points3dBin }: ColmapFiles): ColmapFi
  */
 /** A small picture of the photo a third of the way in, because the first ones are often dark or moving. */
 async function thumbnailOf(sfm: SfmReconstruction): Promise<Blob> {
-  const photo = sfm.imageBlobs[Math.floor(sfm.imageBlobs.length / 3)] as Uint8Array<ArrayBuffer>;
+  const photo = sfm.imageBlobs[Math.floor(sfm.imageBlobs.length / 3)] as Blob | Uint8Array<ArrayBuffer>;
   const small = await createImageBitmap(new Blob([photo]), { resizeWidth: 320, resizeQuality: "medium" });
   const canvas = new OffscreenCanvas(small.width, small.height);
   canvas.getContext("2d")!.drawImage(small, 0, 0);
@@ -270,7 +272,12 @@ class StudioSession {
   };
 
   private set(patch: Partial<StudioState>): void {
-    this.state = { ...this.state, ...patch };
+    const before = this.state;
+    this.state = { ...before, ...patch };
+    const { lifecycle, sfmStage } = this.state;
+    if (lifecycle !== before.lifecycle || (lifecycle === "sfm" && sfmStage !== before.sfmStage)) {
+      noteJob(lifecycle === "sfm" ? sfmStage : lifecycle === "ready" || lifecycle === "training" ? this.t("proc.stage.training") : null);
+    }
     for (const listener of this.listeners) listener();
   }
 
@@ -291,6 +298,12 @@ class StudioSession {
     onSystemThemeChange(() => this.set({ dark: isDark() }));
 
     void this.refreshLatest();
+    const ended = endedAt();
+    if (ended) {
+      const note = this.t("handheld.ended", ended);
+      this.log(note);
+      this.toast(note);
+    }
     try {
       const adapter = await initWebGpu();
       const { id, label } = recommendDeviceProfile(adapter);
@@ -1040,4 +1053,4 @@ class StudioSession {
 export const studio = new StudioSession();
 
 // Lets tests feed the pages without a GPU. Not in the published app.
-if (process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_TEST_HOOKS) Object.assign(globalThis, { po3dgs: { studio, jobLog } });
+if (process.env.NODE_ENV !== "production" || process.env.NEXT_PUBLIC_TEST_HOOKS) Object.assign(globalThis, { po3dgs: { studio, jobLog, resourceMonitor } });

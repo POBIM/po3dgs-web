@@ -5,6 +5,7 @@ use burn::cubecl::wgpu::{WgpuDevice, WgpuDeviceKind};
 use burn::tensor::Device;
 use serde::Serialize;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdapterSummary {
@@ -40,8 +41,13 @@ pub fn preferred_device() -> WgpuDevice {
     }
 }
 
-/// Free buffers over 8 MiB go back to the driver once the large pool holds more than this.
-const RECLAIM_MIB: u64 = 3072;
+/// Free buffers over 8 MiB go back to the driver once the large pool holds more than this many MiB.
+static RECLAIM_MIB: AtomicU32 = AtomicU32::new(3072);
+
+/// For devices with little memory. Has to be called before `initialize`.
+pub fn reclaim_gpu_memory_at(mib: u32) {
+    RECLAIM_MIB.store(mib, Ordering::Relaxed);
+}
 
 /// The large-buffer pool of the desktop app on Windows (`POSplats/src/gpu/context.rs`). Training
 /// sizes most large buffers by the visible splat count, which changes every step, and exclusive
@@ -67,7 +73,7 @@ fn memory_config() -> burn_wgpu::MemoryConfiguration {
         .collect();
     pool_options.push(MemoryPoolOptions {
         pool_type: PoolType::Direct {
-            reclaim_at: Some(RECLAIM_MIB << 20),
+            reclaim_at: Some(u64::from(RECLAIM_MIB.load(Ordering::Relaxed)) << 20),
         },
         dealloc_period: None,
     });

@@ -5,7 +5,7 @@ import { registerHooks } from "node:module";
 import { beforeEach, test } from "node:test";
 
 // The sources are written for a bundler: no file extensions, and a WASM package that is built.
-const WASM = `data:text/javascript,${encodeURIComponent("export const { default: init, decodePhoto, initWebGpu, runSmokeTest, WebTrainer } = globalThis.fakeWasm; export default init;")}`;
+const WASM = `data:text/javascript,${encodeURIComponent("export const { default: init, decodePhoto, initWebGpu, reclaimGpuMemoryAt, runSmokeTest, WebTrainer } = globalThis.fakeWasm; export default init;")}`;
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier.endsWith("/splat_wasm.js")) return { url: WASM, shortCircuit: true };
@@ -88,7 +88,7 @@ function decodePhoto(name: string, photo: Uint8Array, mask: Uint8Array | undefin
   return { width: 1, height: 1, masked: Boolean(mask), pixels: Int32Array.of(photo[0]) };
 }
 Object.assign(globalThis, {
-  fakeWasm: { default: async () => undefined, initWebGpu: async () => ({ name: "gpu", max_storage_buffers_per_shader_stage: storageBuffers }), runSmokeTest: async () => undefined, WebTrainer, decodePhoto },
+  fakeWasm: { default: async () => undefined, initWebGpu: async () => ({ name: "gpu", max_storage_buffers_per_shader_stage: storageBuffers }), reclaimGpuMemoryAt: () => undefined, runSmokeTest: async () => undefined, WebTrainer, decodePhoto },
 });
 const gpu = { requestAdapter: async () => ({}) };
 Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });

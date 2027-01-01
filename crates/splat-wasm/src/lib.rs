@@ -101,6 +101,12 @@ fn to_js(value: &impl serde::Serialize) -> Result<JsValue, JsValue> {
     value.serialize(&serde_wasm_bindgen::Serializer::json_compatible()).map_err(to_js_err)
 }
 
+/// Give free GPU memory back once more than `mib` MiB are held. Only counts before the GPU is first used.
+#[wasm_bindgen(js_name = reclaimGpuMemoryAt)]
+pub fn reclaim_gpu_memory_at(mib: u32) {
+    splat_core::reclaim_gpu_memory_at(mib);
+}
+
 /// Initialize the browser WebGPU adapter and return adapter metadata as a JS object.
 #[wasm_bindgen(js_name = initWebGpu)]
 pub async fn init_webgpu() -> Result<JsValue, JsValue> {

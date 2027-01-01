@@ -69,7 +69,7 @@ impl SplatBwdOps for CubeBackend {
         LOGGED.call_once(|| {
             eprintln!(
                 "POSPLATS_RASTER_BWD_ATOMICS {}",
-                if hard_floats { "native_f32" } else { "cas_u32" }
+                if hard_floats { "native_f32" } else { "exchange_u32" }
             )
         });
 
@@ -100,7 +100,7 @@ impl SplatBwdOps for CubeBackend {
         };
         tracing::trace_span!("RasterizeBackwards").in_scope(|| {
             use kernels::rasterize_backwards_pixel::rasterize_backwards_pixel_kernel;
-            use kernels::rasterize_backwards::{CasAtomicAdd as Cas, HfAtomicAdd as Hf};
+            use kernels::rasterize_backwards::{ExchangeAtomicAdd as Exchange, HfAtomicAdd as Hf};
             if pixel_bwd {
                 macro_rules! launch_pixel { ($a:ty, $s:expr) => {
                     crate::gpu::launch_kernel!(rasterize_backwards_pixel_kernel, [$a],
@@ -129,13 +129,13 @@ impl SplatBwdOps for CubeBackend {
                 match (hard_floats, stride) {
                     (true, 2) => launch_pixel!(Hf, 2u32),
                     (true, _) => launch_pixel!(Hf, 1u32),
-                    (false, 2) => launch_pixel!(Cas, 2u32),
-                    (false, _) => launch_pixel!(Cas, 1u32),
+                    (false, 2) => launch_pixel!(Exchange, 2u32),
+                    (false, _) => launch_pixel!(Exchange, 1u32),
                 }
                 return;
             }
             use kernels::rasterize_backwards::{
-                CasAtomicAdd, HfAtomicAdd, rasterize_backwards_kernel,
+                ExchangeAtomicAdd, HfAtomicAdd, rasterize_backwards_kernel,
             };
             macro_rules! launch_bwd {
                 ($a:ty, $s:expr) => {
@@ -168,8 +168,8 @@ impl SplatBwdOps for CubeBackend {
             match (hard_floats, stride) {
                 (true, 2) => launch_bwd!(HfAtomicAdd, 2u32),
                 (true, _) => launch_bwd!(HfAtomicAdd, 1u32),
-                (false, 2) => launch_bwd!(CasAtomicAdd, 2u32),
-                (false, _) => launch_bwd!(CasAtomicAdd, 1u32),
+                (false, 2) => launch_bwd!(ExchangeAtomicAdd, 2u32),
+                (false, _) => launch_bwd!(ExchangeAtomicAdd, 1u32),
             }
         });
 

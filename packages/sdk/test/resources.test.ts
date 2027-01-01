@@ -88,6 +88,7 @@ const { usage } = await import("../src/resources/usage.ts");
 
 test("GPU memory counts until it is destroyed or its device is lost", async () => {
   const before = usage.read().gpu!.bytes;
+  const { destroyed } = usage;
   const device = new GPUDevice();
   const a = device.createBuffer({ size: 1000 });
   device.createBuffer({ size: 500 });
@@ -98,6 +99,8 @@ test("GPU memory counts until it is destroyed or its device is lost", async () =
   a.destroy();
   texture.destroy();
   assert.equal(usage.read().gpu!.bytes - before, 500);
+  // Destroyed once each: what Safari may still hold.
+  assert.equal(usage.destroyed - destroyed, 1000 + 40 * 8);
   device.lose();
   await device.lost;
   assert.equal(usage.read().gpu!.bytes, before);

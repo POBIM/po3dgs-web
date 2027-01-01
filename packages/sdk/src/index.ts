@@ -9,6 +9,7 @@ export * from "./formats";
 export * from "./projects";
 export * from "./resources/types";
 export { resourceMonitor } from "./resources/monitor";
+export { HANDHELD } from "./resources/device";
 export * from "./trainer";
 export * from "./viewer";
 export type { DepthOptions, DepthSettings } from "./depth";
