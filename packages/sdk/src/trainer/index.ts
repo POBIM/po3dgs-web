@@ -3,9 +3,10 @@ import { prepareLenses, preparePanoramas, type LensOptions, type PanoramaOptions
 import { webGlCardName } from "../gpu-choice";
 import type { PipelineListener } from "../pipeline";
 import { DEVICE_PROFILES, unsupportedReason } from "../profile";
+import { HANDHELD } from "../resources/device";
 import { PHOTO_MEMORY, pictureRoom } from "../resources/room";
 import { reconstructFromLenses, reconstructFromPanoramas, reconstructFromPhotoFiles, type SfmOptions } from "../sfm";
-import type { AdapterSummary, Evaluation, SfmReconstruction, StepStats, TrainConfig, TrainPlan } from "../types";
+import type { AdapterSummary, Evaluation, ImageFile, SfmReconstruction, StepStats, TrainConfig, TrainPlan } from "../types";
 import { extractSharpFramesFromVideo, type Sampling, type VideoExtractOptions } from "../video";
 import type { SplatCloud } from "../viewer/types";
 import type { Model, ModelFile } from "./engine";
@@ -77,7 +78,7 @@ export interface PhotoPipelineOptions {
 type CaptureSettings<T> = Omit<T, "maxDim" | "roomBytes" | "signal" | "onProgress" | "onEvents" | "onSampling">;
 
 /** The least long edge of the pictures of a 360 degree capture: the cameras are placed with them too. */
-const CAPTURE_MIN_DIM = 1280;
+const CAPTURE_MIN_DIM = HANDHELD ? 1024 : 1280;
 
 /** The options for taking the pictures, which is `share` of the whole, and those for all that follows. */
 async function inTwoParts(options: PhotoPipelineOptions, share: number) {
@@ -156,11 +157,16 @@ export class GaussianTrainer {
   static async createFromSfm(sfm: SfmReconstruction, options: TrainerOptions = {}): Promise<GaussianTrainer> {
     const { maxDim = DEFAULT_MAX_DIM, config, photoMemory = PHOTO_MEMORY } = options;
     return GaussianTrainer.create(async (link) => {
-      // The reconstruction stays with the caller, so the trainer gets a copy, one photo at a time.
-      const add = async (kind: "photo" | "mask", names: string[], blobs: Uint8Array[]) => {
+      // A blob is only a reference, and the trainer reads it when it needs it. Of bytes it gets a copy,
+      // one photo at a time, as they stay with the caller.
+      const add = async (kind: "photo" | "mask", names: string[], blobs: ImageFile[]) => {
         for (const [i, name] of names.entries()) {
-          const bytes = blobs[i].slice();
-          await link.call("addFile", [kind, name, bytes], [bytes.buffer]);
+          const picture = blobs[i];
+          if (picture instanceof Blob) await link.call("addFile", [kind, name, picture]);
+          else {
+            const bytes = picture.slice();
+            await link.call("addFile", [kind, name, bytes], [bytes.buffer]);
+          }
         }
       };
       await add("photo", sfm.imageNames, sfm.imageBlobs);
@@ -191,7 +197,7 @@ export class GaussianTrainer {
     { maxDim, trainConfig, photoMemory, signal, onProgress, onEvents, sfm: sfmOptions }: PhotoPipelineOptions
   ): Promise<{ trainer: GaussianTrainer; sfm: SfmReconstruction }> {
     const sfm = await place({
-      photoMaxDim: Math.max(1920, maxDim ?? 0),
+      photoMaxDim: Math.max(HANDHELD ? CAPTURE_MIN_DIM : 1920, maxDim ?? 0),
       ...sfmOptions,
       signal,
       onEvents,

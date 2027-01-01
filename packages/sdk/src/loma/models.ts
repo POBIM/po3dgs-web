@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { HANDHELD } from "../resources/device";
 
 export interface ModelFile {
   file: string;
@@ -85,14 +86,16 @@ export async function download(url: URL, size: number, onBytes: (count: number) 
  * The manifest of the folder `base` and the files it names, from the browser's cache where they
  * are there already. File names carry their hash, so a new model version is a new cache entry; old
  * ones are dropped. Every file is cached as soon as it is complete, so a visit that was cut off is
- * not lost.
+ * not lost. What `use` makes of a file takes its place, and the memory of its bytes is given back at
+ * once; on a phone the next file only follows then.
  */
-export async function loadFiles<Manifest>(
+export async function loadFiles<Manifest, Used = Uint8Array<ArrayBuffer>>(
   base: URL,
   filesOf: (manifest: Manifest) => ModelFile[],
   onProgress?: (loadedBytes: number, totalBytes: number) => void,
-  signal?: AbortSignal
-): Promise<{ manifest: Manifest; data: Uint8Array<ArrayBuffer>[] }> {
+  signal?: AbortSignal,
+  use?: (data: Uint8Array<ArrayBuffer>) => Promise<Used>
+): Promise<{ manifest: Manifest; data: Used[] }> {
   const manifest = (await (await request(new URL("manifest.json", base), { signal, cache: "no-cache" })).json()) as Manifest;
   const files = filesOf(manifest);
   const total = files.reduce((sum, file) => sum + file.bytes, 0);
@@ -120,7 +123,19 @@ export async function loadFiles<Manifest>(
     await cache?.put(url, new Response(data)).catch(() => undefined);
     return data;
   };
-  const data = await Promise.all(files.map(load));
+  const take = async (entry: ModelFile): Promise<Used> => {
+    const data = await load(entry);
+    if (!use) return data as Used;
+    try {
+      return await use(data);
+    } finally {
+      // Without this the bytes stay until the browser looks for what is no longer used.
+      (data.buffer as ArrayBuffer & { transfer?(length: number): ArrayBuffer }).transfer?.(0);
+    }
+  };
+  const data: Used[] = [];
+  if (HANDHELD) for (const file of files) data.push(await take(file));
+  else data.push(...(await Promise.all(files.map(take))));
 
   const wanted = new Set(files.map(({ file }) => new URL(file, base).href));
   const folder = new URL(".", base).href;
@@ -130,13 +145,14 @@ export async function loadFiles<Manifest>(
   return { manifest, data };
 }
 
-/** The LoMa networks from the folder `base`. */
-export async function loadModels(
+/** The LoMa networks from the folder `base`, with what `use` makes of every file. */
+export async function loadModels<Used = Uint8Array<ArrayBuffer>>(
   base: URL,
   onProgress?: (loadedBytes: number, totalBytes: number) => void,
-  signal?: AbortSignal
-): Promise<Models> {
-  const { manifest, data } = await loadFiles<Models<ModelFile>>(base, ({ matcher, network }) => [...matcher.parts, ...network.parts], onProgress, signal);
+  signal?: AbortSignal,
+  use?: (data: Uint8Array<ArrayBuffer>) => Promise<Used>
+): Promise<Models<Used>> {
+  const { manifest, data } = await loadFiles<Models<ModelFile>, Used>(base, ({ matcher, network }) => [...matcher.parts, ...network.parts], onProgress, signal, use);
   const { matcher, network } = manifest;
   const split = matcher.parts.length;
   return { matcher: { ...matcher, parts: data.slice(0, split) }, network: { ...network, parts: data.slice(split) } };

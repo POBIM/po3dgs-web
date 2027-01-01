@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
+import { HANDHELD } from "./device";
+
 /** How many workers to have for photos: each holds one in full size, and phones have little memory for that. */
 export function photoWorkers(photos: number): number {
   const { hardwareConcurrency = 2, deviceMemory = 4 } = navigator as Navigator & { deviceMemory?: number };
-  return Math.max(1, Math.min(photos, hardwareConcurrency - 1, deviceMemory, 8));
+  return Math.max(1, Math.min(photos, hardwareConcurrency - 1, deviceMemory, HANDHELD ? 2 : 8));
 }
 
 /** A few workers that answer every message with one of their own. A request goes to the next one that is free. */

@@ -15,6 +15,6 @@ pub mod trainer;
 pub mod training;
 
 pub use gpu::capabilities::smoke;
-pub use gpu::context::{AdapterSummary, Context, initialize};
+pub use gpu::context::{AdapterSummary, Context, initialize, reclaim_gpu_memory_at};
 pub use trainer::WebTrainerCore;
 pub use training::{Options as TrainConfig, StepReport as StepStats};

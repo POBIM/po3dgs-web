@@ -68,6 +68,8 @@ interface Held {
 }
 
 class Usage {
+  /** Bytes of all GPU buffers and textures destroyed so far. */
+  destroyed = 0;
   private watching = false;
   private asked = 0;
   private clock: Worker | null = null;
@@ -170,7 +172,10 @@ class Usage {
       const { destroy } = prototype;
       prototype.destroy = function (this: GPUBuffer & GPUTexture) {
         const held = usage.held.get(this);
-        if (held) usage.letGo(held);
+        if (held) {
+          usage.destroyed += held.bytes;
+          usage.letGo(held);
+        }
         return destroy.call(this);
       };
     }
@@ -278,5 +283,5 @@ class Usage {
 }
 
 // One for the thread, also when a development server loads this file again.
-const shared = globalThis as { po3dgsUsage?: Pick<Usage, "watch" | "read"> };
+const shared = globalThis as { po3dgsUsage?: Pick<Usage, "watch" | "read" | "destroyed"> };
 export const usage = (shared.po3dgsUsage ??= new Usage());

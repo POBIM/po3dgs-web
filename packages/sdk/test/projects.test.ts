@@ -149,6 +149,12 @@ function cameras(photos = 3, masks = 1): SfmReconstruction {
 }
 const model = (n: number, seed = 1) => Uint8Array.from({ length: n }, (_, i) => i * seed);
 const bytesOf = async (file: Blob | null) => file && new Uint8Array(await file.arrayBuffer());
+/** A saved reconstruction with its photos read, as they come as references to the file. */
+async function readSfm(saved: Promise<SfmReconstruction | null>) {
+  const sfm = await saved;
+  const read = (files: SfmReconstruction["imageBlobs"]) => Promise.all(files.map((file) => bytesOf(file as Blob)));
+  return sfm && { ...sfm, imageBlobs: await read(sfm.imageBlobs), maskBlobs: await read(sfm.maskBlobs!) };
+}
 const numbers = { splats: 10, steps: 20, psnr: 30.5 };
 const report = { steps: { matching: 12 }, trainMs: 5, training: [], refines: [], cameras: [1, 2, 3], up: null };
 
@@ -159,7 +165,7 @@ test("a project comes back as it was saved", async () => {
   const made = await store.create({ name: "Lobby", source: "video" }, sfm);
   assert.deepEqual([made.name, made.source, made.state, made.photos, made.splats], ["Lobby", "video", "cameras", 4, null]);
   assert.equal(disk.persisted, 1, "asks to keep the storage");
-  assert.deepEqual(await store.openSfm(made.id), sfm);
+  assert.deepEqual(await readSfm(store.openSfm(made.id)), sfm);
   assert.deepEqual([await store.openModel(made.id), await store.openReport(made.id), await store.thumbnail(made.id)], [null, null, null]);
 
   const ply = model(5000);
@@ -178,7 +184,7 @@ test("a project comes back as it was saved", async () => {
   assert.deepEqual(await later.openReport(made.id), report);
   const image = await later.thumbnail(made.id);
   assert.deepEqual([image?.type, await image?.text()], ["image/jpeg", "picture"]);
-  assert.deepEqual(await later.openSfm(made.id), sfm);
+  assert.deepEqual(await readSfm(later.openSfm(made.id)), sfm);
   const light = (await later.openCameras(made.id))!;
   assert.deepEqual([light.stats, light.cameras, light.points3dBin], [sfm.stats, sfm.cameras, sfm.points3dBin]);
   assert.deepEqual(light.photos.map((photo) => photo.name), sfm.imageNames);
@@ -236,7 +242,7 @@ test("a tab closed at any moment of a first save leaves a whole project or none"
       const store = reopen();
       const list = await store.list();
       if (finished) assert.equal(list.length, 1);
-      for (const { id } of list) assert.deepEqual(await store.openSfm(id), sfm);
+      for (const { id } of list) assert.deepEqual(await readSfm(store.openSfm(id)), sfm);
       assert.equal(folders().length, list.length, "nothing half-written is left");
     }
   );
@@ -374,7 +380,7 @@ test("the session saved by earlier versions becomes a project, once", async () =
   assert.equal(others.length, 0);
   assert.deepEqual([project.name, project.source, project.state], ["lobby.mp4", "video", "cameras"]);
   assert.equal(new Date(project.created).toISOString(), saved?.savedAtIso);
-  assert.deepEqual(await store.openSfm(project.id), sfm);
+  assert.deepEqual(await readSfm(store.openSfm(project.id)), sfm);
   assert.equal(await getOpfsSessionMeta(), null, "the session is not kept twice");
 
   // Deleted means deleted, and the old functions go on working until the app no longer uses them.
@@ -394,7 +400,7 @@ test("a tab closed at any moment of taking over the session loses nothing", asyn
       const store = reopen();
       const list = await store.list();
       assert.equal(list.length, 1);
-      assert.deepEqual(await store.openSfm(list[0].id), sfm);
+      assert.deepEqual(await readSfm(store.openSfm(list[0].id)), sfm);
     }
   );
 });

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /// <reference types="@webgpu/types" />
+import { sweep } from "../resources/sweep";
 import { LomaUnsupportedError } from "./types";
 
 /** Limits the networks make use of when the adapter offers more than the WebGPU minimum. */
@@ -45,8 +46,8 @@ export class LomaGpu {
     }
   }
 
-  /** Runs GPU work; anything that goes wrong there means this GPU cannot run the networks. */
-  async run<T>(what: string, work: () => Promise<T>): Promise<T> {
+  /** Runs GPU work; anything that goes wrong there means this GPU cannot run the networks. `waste` is for `sweep`. */
+  async run<T>(what: string, work: () => Promise<T>, waste = 1): Promise<T> {
     let result: T;
     try {
       result = await work();
@@ -54,6 +55,7 @@ export class LomaGpu {
       const reason = this.failure ?? (cause instanceof Error ? cause.message : String(cause));
       throw new LomaUnsupportedError(`The GPU could not ${what}: ${reason}`, { cause });
     }
+    sweep(waste);
     // Out-of-memory and validation errors do not reject the run; its output would be garbage.
     if (this.failure) throw new LomaUnsupportedError(`The GPU could not ${what}: ${this.failure}`);
     return result;

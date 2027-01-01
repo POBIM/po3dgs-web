@@ -6,6 +6,7 @@ import type { MapSnapshot, PipelineListener } from "../pipeline";
 import type { SfmReconstruction } from "../types";
 import type { MappingOptions, SfmOutput, SfmPhoto } from "./reconstruct";
 import type { SfmRequest, SfmResponse, SfmSetup } from "./sfm.worker";
+import { HANDHELD } from "../resources/device";
 import { workerName } from "../resources/names";
 
 const PHOTO = /\.(jpe?g|png|webp)$/i;
@@ -90,7 +91,7 @@ async function addMasks(photos: SfmPhoto[], options: SfmOptions): Promise<string
 
 /**
  * Starts the mapper, which loads its networks at once, and returns the call that gives it the photos.
- * So the networks load while the masks are made.
+ * So the networks can load while the masks are made.
  */
 function startMapper(setup: SfmSetup, { signal, onProgress, onEvents }: SfmOptions): (photos: SfmPhoto[]) => Promise<SfmOutput> {
   let begin = (_photos: SfmPhoto[]): void => undefined;
@@ -180,7 +181,7 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
       options.onEvents!(events);
     }),
   };
-  const map = startMapper(
+  const start = () => startMapper(
     {
       mapping: { photoMaxDim: options.photoMaxDim ?? 1920, focal35mm: options.focal35mm, fieldOfView: options.fieldOfView, ...camera },
       lomaModelUrl: options.lomaModelUrl,
@@ -191,17 +192,18 @@ async function place(chosen: File[], options: SfmOptions, camera: Pick<MappingOp
     },
     within(watched, share, 1 - added)
   );
+  // A phone has no memory for these networks while it still holds the one that makes the masks.
+  const early = HANDHELD ? null : start();
   const problem = camera.panoramas ? whyNoPanoramaMasks(options) : await addMasks(photos, within(options, 0, share));
-  const { photos: straight, ...placed } = await map(photos);
+  const { photos: straight, ...placed } = await (early ?? start())(photos);
   const model = options.depth ? await addDepthPoints(placed, straight, shown, { ...within(options, 1 - added, 1), ...options.depth }) : placed;
   if (problem) model.stats.warnings.unshift(`People and sky were not taken out (${problem}).`);
-  const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
   const masked = straight.filter((p) => p.mask);
   return {
     ...model,
     imageNames: straight.map((p) => p.name),
-    imageBlobs: await Promise.all(straight.map((p) => bytes(p.file))),
+    imageBlobs: straight.map((p) => p.file),
     maskNames: masked.map((p) => p.name),
-    maskBlobs: await Promise.all(masked.map((p) => bytes(p.mask!))),
+    maskBlobs: masked.map((p) => p.mask!),
   };
 }

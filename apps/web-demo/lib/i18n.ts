@@ -248,9 +248,14 @@ const STRINGS = {
     "ยิ่งละเอียดยิ่งสวยแต่ใช้เวลานานขึ้น — เริ่มจาก “สมดุล” ได้เลยถ้าไม่แน่ใจ",
     "More detail looks better but takes longer — start with “Balanced” if unsure",
   ],
+  "quality.mobile": ["มือถือ (Mobile)", "Mobile"],
+  "quality.mobile.hint": [
+    "สำหรับ iPhone, iPad และ Android ใช้หน่วยความจำน้อยที่สุด เหมาะกับซีนง่าย ๆ",
+    "iPhone, iPad and Android (least memory, for simple scenes)",
+  ],
   "quality.lite": ["เบา (Lite)", "Lite"],
   "quality.lite.hint": [
-    "เหมาะกับ GPU ในตัวหรือมือถือ เทรนไวและประหยัดหน่วยความจำ",
+    "เหมาะกับ GPU ในตัว เทรนไวและประหยัดหน่วยความจำ",
     "Low-VRAM / integrated GPUs (fast & safe)",
   ],
   "quality.balanced": ["สมดุล (Balanced)", "Balanced"],
@@ -468,6 +473,10 @@ const STRINGS = {
   "error.model_damaged": ["ไฟล์เสียหายหรือไม่ครบ", "The file is damaged or incomplete"],
   "error.model_empty": ["ไม่มี splat เหลือในโมเดล", "There are no splats in the model"],
   "error.model_too-large": ["หน่วยความจำไม่พอสำหรับโมเดลนี้", "There is not enough memory for this model"],
+  "handheld.ended": [
+    "ครั้งก่อนเบราว์เซอร์ปิดหน้านี้ตอน “{0}” ส่วนใหญ่เป็นเพราะหน่วยความจำเต็ม ลองปิดแอปอื่น ลดจำนวนภาพ หรือเลือกโปรไฟล์ “มือถือ”",
+    "The browser closed this page last time at “{0}”, most likely because memory ran out. Close other apps, take fewer photos, or choose the “Mobile” profile",
+  ],
   "toast.profile_switched": ["เปลี่ยนโปรไฟล์เป็น {0}", "Switched profile to {0}"],
 } as const satisfies Strings;
 

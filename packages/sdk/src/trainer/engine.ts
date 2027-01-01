@@ -4,8 +4,11 @@
  * The WASM trainer behind calls that can be sent to another thread. It runs in `trainer.worker.ts`,
  * or on the page itself where workers have no WebGPU.
  */
-import initSplatWasm, { decodePhoto, initWebGpu, runSmokeTest, WebTrainer } from "../../pkg/splat_wasm.js";
+import initSplatWasm, { decodePhoto, initWebGpu, reclaimGpuMemoryAt, runSmokeTest, WebTrainer } from "../../pkg/splat_wasm.js";
 import type { AdapterSummary, Evaluation, StepStats, TrainPlan } from "../types";
+import { HANDHELD } from "../resources/device";
+import { sweep } from "../resources/sweep";
+import { usage } from "../resources/usage";
 import { freeStorage, openPhotoFile, type PhotoFile } from "../resources/room";
 import type { SplatCloud } from "../viewer/types";
 import { PhotoDecoder, type PhotoFiles } from "./photos";
@@ -26,6 +29,12 @@ export interface Model {
   splats: number;
 }
 
+/** GPU memory in MiB that the trainer of a phone may keep for later steps. */
+const HANDHELD_GPU_MIB = 256;
+/** Steps between two calls of `sweep`. */
+const SWEEP_STEPS = 10;
+/** Safari holds the memory of destroyed buffers, too, until it looks: no more than this. */
+const SWEEP_BYTES = 128 * 2 ** 20;
 /** While it trains by itself, a trainer reports its steps this often. */
 const BATCH_MS = 100;
 
@@ -52,6 +61,9 @@ export class TrainerEngine {
   /** The call that was made last: the WASM trainer can only do one thing at a time. */
   private last: Promise<unknown> = Promise.resolve();
   private stopped = false;
+  /** Steps since this engine began, and the bytes that were destroyed up to the last `sweep`. */
+  private steps = 0;
+  private swept = 0;
   private readonly onSteps: (steps: StepStats[]) => void;
   private readonly onPhoto: (done: number, total: number) => void;
 
@@ -63,6 +75,7 @@ export class TrainerEngine {
   /** Load the WASM module. False when this thread finds no GPU. */
   async load(): Promise<boolean> {
     await initSplatWasm();
+    if (HANDHELD) reclaimGpuMemoryAt(HANDHELD_GPU_MIB);
     return Boolean(await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" }).catch(() => null));
   }
 
@@ -155,6 +168,11 @@ export class TrainerEngine {
   }
 
   step(): Promise<StepStats> {
+    const many = usage.destroyed - this.swept > SWEEP_BYTES;
+    if (++this.steps % SWEEP_STEPS === 0 || many) {
+      this.swept = usage.destroyed;
+      sweep(many ? 16 : 2);
+    }
     return this.next((t) => t.step() as Promise<StepStats>);
   }
 

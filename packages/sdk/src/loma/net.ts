@@ -3,6 +3,7 @@
 /// <reference types="@webgpu/types" />
 import * as wgsl from "./shaders";
 import type { Stored } from "./models";
+import { HANDHELD } from "../resources/device";
 import { DESCRIPTOR_NORMALIZATION, DETECTOR_NORMALIZATION, type Normalization } from "./preprocess";
 import { DESCRIPTOR_SIDE, type DescriptorTaps } from "./taps";
 import { Transformer } from "./transformer";
@@ -10,15 +11,6 @@ import { TOKEN_WIDTH, VIT_HEADS, VIT_LAYERS } from "./vit";
 
 /** The weights of a network on the GPU, and those of them that were woven already. */
 export type Weights = Stored<GPUBuffer> & { woven: Map<string, Promise<void>> };
-
-export function uploadWeights(device: GPUDevice, { index, parts }: Stored<Uint8Array<ArrayBuffer>>): Weights {
-  const buffers = parts.map((data) => {
-    const buffer = device.createBuffer({ size: data.length, usage: USAGE.STORAGE | USAGE.COPY_DST });
-    device.queue.writeBuffer(buffer, 0, data);
-    return buffer;
-  });
-  return { index, parts: buffers, woven: new Map() };
-}
 
 /** A feature map: `c` groups of four channels. */
 export interface Map2 {
@@ -47,7 +39,7 @@ interface Pass {
 
 export const USAGE = { STORAGE: 0x80, UNIFORM: 0x40, COPY_SRC: 4, COPY_DST: 8, MAP_READ: 1, QUERY_RESOLVE: 0x200 };
 /** Memory for one half of the numbers between the steps of a Winograd convolution. */
-const STRIP_BYTES = 48e6;
+const STRIP_BYTES = HANDHELD ? 12e6 : 48e6;
 /** Strips of the detector's largest maps, and the rows beyond a strip that its three 5x5 convolutions reach, rounded up. */
 const STRIPS = 4;
 const REACH = 8;
@@ -199,17 +191,21 @@ export class Program {
     this.strips ??= { in: this.take(STRIP_BYTES), out: this.take(STRIP_BYTES) };
     const high = min(down, floor(STRIP_BYTES / (36 * 8 * max(c, outputs) * across + 36 * 8 * 16 * max(c, outputs))));
     const tiles = wgsl.padded(high * across);
-    const matrices = this.buffer(36 * c * outputs * 32);
-    this.prepared.push({ kind: "weights", code: wgsl.winogradWeights(c, outputs, this.tile), bindings: [this.weight(`${name}.w`, c * outputs * 36), { buffer: matrices }], groups: [ceil((c * outputs) / 64), 1, 1] });
+    const size = 36 * c * outputs * 32;
+    // A phone makes them again in every run, which takes little time, so that all layers can share the memory.
+    const matrices = HANDHELD ? this.take(size) : this.buffer(size);
+    const made: Pass = { kind: "weights", code: wgsl.winogradWeights(c, outputs, this.tile), bindings: [this.weight(`${name}.w`, c * outputs * 36), { buffer: matrices, size }], groups: [ceil((c * outputs) / 64), 1, 1] };
+    (HANDHELD ? this.passes : this.prepared).push(made);
     for (let first = 0; first < down; first += high) {
       const strip = this.strip(first);
       const rows = min(high, down - first);
       const [input, output] = [{ buffer: this.strips.in, size: 36 * 8 * tiles * c }, { buffer: this.strips.out, size: 36 * 8 * tiles * outputs }];
       // One invocation makes one tile of one group of channels.
       this.add("3x3 in", wgsl.winogradIn(w, h, c, tiles, this.tile, before), [from, input, strip], c / 8, across / 8, rows);
-      this.add("3x3 mul", wgsl.dense({ count: tiles, inputs: [c], outputs, batch: 36 }, this.tile), [{ buffer: matrices }, input, output], ...wgsl.productGroups(outputs, wgsl.padded(rows * across), this.tile), 36);
+      this.add("3x3 mul", wgsl.dense({ count: tiles, inputs: [c], outputs, batch: 36 }, this.tile), [{ buffer: matrices, size }, input, output], ...wgsl.productGroups(outputs, wgsl.padded(rows * across), this.tile), 36);
       this.add("3x3 out", wgsl.winogradOut(w, h, outputs, tiles, this.tile, relu, plus.length), [output, to, strip, this.weight(`${name}.b`, outputs), ...plus], outputs / 8, across / 8, rows);
     }
+    if (HANDHELD) this.idle.push(matrices);
     return to;
   }
 

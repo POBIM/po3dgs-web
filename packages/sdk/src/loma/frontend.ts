@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from POMap (POMap/src/loma.rs: extract_impl, write_body).
+import { HANDHELD } from "../resources/device";
 import { LomaGpu } from "./gpu";
 import { decodeKeypoints, type Detections } from "./keypoints";
 import { mutualMatches, normalizedKeypoints } from "./matches";
 import { MatcherNet } from "./matcher";
 import { loadModels } from "./models";
-import { DescriptorNet, DetectorNet, Room, uploadWeights, type Weights } from "./net";
+import { DescriptorNet, DetectorNet, Room, type Weights } from "./net";
 import { detectorSize, resizeRgba } from "./preprocess";
 import { DESCRIPTOR_SIDE, descriptorTaps } from "./taps";
 import { DESCRIPTOR_LENGTH, type LomaFeatures, type LomaMatches, type RgbaImage } from "./types";
+import { uploadPart } from "./upload";
 
 export interface LomaOptions {
   /** Folder that serves `manifest.json` and the model files (tools/loma-bench/convert.py). */
   modelUrl: string | URL;
   /** Most features per photo (desktop: 2048). */
   cap?: number;
-  /** Long side of the detector's input in pixels (desktop: 1600). */
+  /** Long side of the detector's input in pixels (desktop: 1600; on a phone 1024 by default). */
   maxImageSize?: number;
   /** Matches below this score are dropped (desktop: 0.2). */
   minScore?: number;
@@ -58,9 +60,8 @@ export class LomaFrontend {
     try {
       const base = new URL(options.modelUrl, globalThis.location?.href);
       if (!base.pathname.endsWith("/")) base.pathname += "/";
-      const { network, matcher } = await loadModels(base, options.onProgress, options.signal);
-      const weights = await gpu.run("load the LoMa networks", async () => [network, matcher].map((stored) => uploadWeights(gpu.device, stored)));
-      return new LomaFrontend(gpu, { ...weights[0], grid: network.grid }, weights[1], options.cap ?? 2048, options.maxImageSize ?? 1600, options.minScore ?? 0.2);
+      const { network, matcher } = await loadModels(base, options.onProgress, options.signal, (data) => gpu.run("load the LoMa networks", () => uploadPart(gpu.device, data)));
+      return new LomaFrontend(gpu, { ...network, woven: new Map() }, { ...matcher, woven: new Map() }, options.cap ?? 2048, options.maxImageSize ?? (HANDHELD ? 1024 : 1600), options.minScore ?? 0.2);
     } catch (error) {
       gpu.device.destroy();
       throw error;
@@ -83,9 +84,12 @@ export class LomaFrontend {
     const small = resizeRgba(resized, DESCRIPTOR_SIDE, DESCRIPTOR_SIDE);
     // While the GPU has work, this thread is free.
     const logits = await this.gpu.run("detect keypoints", async () => {
+      // The shaders of the descriptor are ready the sooner; what fails there is told where it is used.
+      const descriptor = () => void this.descriptorNet().catch(() => undefined);
+      // The network that comes second makes do with the maps of the first. On a phone, where photos are small, the descriptor has the larger ones.
+      if (HANDHELD) descriptor();
       const detector = this.detectorFor(w, h);
-      // Its shaders are ready the sooner; what fails there is told where it is used.
-      void this.descriptorNet().catch(() => undefined);
+      descriptor();
       return (await detector).run(resized.data);
     });
     const detections = decodeKeypoints(logits, w, h, this.cap);
