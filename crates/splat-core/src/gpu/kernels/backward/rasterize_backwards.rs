@@ -91,7 +91,7 @@ fn zero_grad() -> SplatGrad {
 }
 
 /// f32-atomic-add abstraction so a single kernel covers both the native
-/// `Atomic<f32>::fetch_add` path and the `Atomic<u32>` CAS fallback.
+/// `Atomic<f32>::fetch_add` path and the `Atomic<u32>` fallback of the browsers.
 #[cube]
 pub trait AtomicAddF32: Send + Sync + 'static {
     type Storage: Numeric;
@@ -101,8 +101,10 @@ pub trait AtomicAddF32: Send + Sync + 'static {
 #[derive(CubeType)]
 pub struct HfAtomicAdd;
 
+/// Adds by exchange. A compare-and-exchange loop would be the usual way, but WebKit (macOS 27) makes
+/// Metal code of `atomicCompareExchangeWeak` that does not compile, so Safari had no gradients.
 #[derive(CubeType)]
-pub struct CasAtomicAdd;
+pub struct ExchangeAtomicAdd;
 
 #[cube]
 impl AtomicAddF32 for HfAtomicAdd {
@@ -113,18 +115,20 @@ impl AtomicAddF32 for HfAtomicAdd {
 }
 
 #[cube]
-impl AtomicAddF32 for CasAtomicAdd {
+impl AtomicAddF32 for ExchangeAtomicAdd {
     type Storage = u32;
     fn add(target: &Atomic<u32>, val: f32) {
-        let mut old_value = Atomic::load(target);
+        // Takes the sum out, adds to it and puts it back. What another thread has put there
+        // meanwhile comes out then, and is what has to be added next, so that nothing is lost.
+        let mut held = val;
         let mut done = false;
         while !done {
-            let new_bits = u32::reinterpret(f32::reinterpret(old_value) + val);
-            let actual = Atomic::compare_exchange_weak(target, old_value, new_bits);
-            if actual == old_value {
+            let sum = f32::reinterpret(Atomic::exchange(target, 0u32)) + held;
+            let left = Atomic::exchange(target, u32::reinterpret(sum));
+            if left == 0u32 {
                 done = true;
             } else {
-                old_value = actual;
+                held = f32::reinterpret(left);
             }
         }
     }
